@@ -145,7 +145,7 @@ export class InputHandler {
   private recentCompositionCommit: { text: string; at: number } | null = null;
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
-  private suppressNextTouchLineBreak = false;
+  private pendingTouchEnter: string | null = null;
   private touchValue = "";
   private mouseButtons = 0;
   private lastMouseMotion: {
@@ -256,7 +256,7 @@ export class InputHandler {
       this.composing = false;
       this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
-      this.suppressNextTouchLineBreak = false;
+      this.flushTouchEnter();
       this.hideComposition();
       this.textarea.value = "";
       this.touchValue = "";
@@ -354,7 +354,7 @@ export class InputHandler {
   private handleKeyDown(e: KeyboardEvent): void {
     const keyId = e.code || e.key;
     if (e.key !== "Backspace") this.suppressNextTouchDeleteInput = false;
-    if (e.key !== "Enter") this.suppressNextTouchLineBreak = false;
+    this.flushTouchEnter();
     const physicalModifier = /^(Shift|Control|Alt|Meta)(Left|Right)$/.test(
       e.code,
     );
@@ -509,14 +509,14 @@ export class InputHandler {
       if (seq) {
         if (!physicalModifier) this.selectionActions?.clearSelection();
         if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
-        else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
-        else {
+        else if (!nativeTouchEnter) {
           e.preventDefault();
           this.resetTouchInput();
         }
         e.stopPropagation();
         this.deliveredKeys.add(keyId);
-        this.onData(seq, physicalModifier);
+        if (nativeTouchEnter) this.pendingTouchEnter = seq;
+        else this.onData(seq, physicalModifier);
       }
       return;
     }
@@ -524,17 +524,18 @@ export class InputHandler {
     if (seq) {
       this.selectionActions?.clearSelection();
       if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
-      else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
-      else {
+      else if (!nativeTouchEnter) {
         e.preventDefault();
         this.resetTouchInput();
       }
       e.stopPropagation();
-      this.onData(seq);
+      if (nativeTouchEnter) this.pendingTouchEnter = seq;
+      else this.onData(seq);
     }
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
+    if (e.key === "Enter") this.flushTouchEnter();
     const keyId = e.code || e.key;
     this.pressedModifiers.delete(e.code);
     const delivered = this.deliveredKeys.delete(keyId);
@@ -568,6 +569,7 @@ export class InputHandler {
     if (!text) return;
     e.preventDefault();
     this.sendPaste(text);
+    this.resetTouchInput();
   }
 
   /** Encode a key press with the rules a physical keydown would use. */
@@ -711,6 +713,12 @@ export class InputHandler {
     if (this.touchPrimary && !this.composing) this.resetInputValue();
   }
 
+  private flushTouchEnter(): void {
+    const seq = this.pendingTouchEnter;
+    this.pendingTouchEnter = null;
+    if (seq) this.onData(seq);
+  }
+
   private syncTouchInput(inputType: string | null): void {
     const value = this.textarea.value;
     const hadPlaceholder = this.touchValue.startsWith(TOUCH_INPUT_PLACEHOLDER);
@@ -735,15 +743,15 @@ export class InputHandler {
       this.suppressNextTouchDeleteInput = false;
     }
     const lineBreak = inputType === "insertFromPaste" ? -1 : text.indexOf("\n");
+    let enter: string | null = null;
     if (lineBreak !== -1) {
       deletes = Math.max(
         0,
         deletes - countCharacters(text.slice(lineBreak + 1)),
       );
-      text =
-        text.slice(0, lineBreak) +
-        (this.suppressNextTouchLineBreak ? "" : "\r");
-      this.suppressNextTouchLineBreak = false;
+      text = text.slice(0, lineBreak);
+      enter = this.pendingTouchEnter ?? "\r";
+      this.pendingTouchEnter = null;
     }
     if (deletes > 0) this.sendTouchDeletes(deletes);
     if (text) {
@@ -753,9 +761,9 @@ export class InputHandler {
         this.onData(text);
       }
     }
+    if (enter) this.onData(enter);
     if (this.composing) return;
     this.suppressNextTouchDeleteInput = false;
-    this.suppressNextTouchLineBreak = false;
     if (
       value.includes("\n") ||
       (value.length > TOUCH_INPUT_LIMIT && /\s$/.test(value))

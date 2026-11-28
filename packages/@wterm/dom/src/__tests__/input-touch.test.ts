@@ -166,6 +166,44 @@ describe("touch input", () => {
     expect(textarea.value).toBe("\u200b");
   });
 
+  it("sends a correction that arrives with the line break before Enter", () => {
+    edit("\u200bteh", "insertText");
+    keydown("Enter");
+    edit("\u200bthe\n", "insertLineBreak");
+    expect(received).toEqual(["teh", "\x7f\x7f", "he", "\r"]);
+  });
+
+  it("sends Enter on keyup when no line break arrives", () => {
+    keydown("Enter");
+    expect(received).toEqual([]);
+    textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
+    expect(received).toEqual(["\r"]);
+  });
+
+  it("sends a Kitty Enter press before its release", () => {
+    bridge = {
+      kittyKeyboardFlags: () => 31,
+      cursorKeysApp: () => false,
+    } as TerminalCore;
+    keydown("Enter");
+    edit("\u200b\n", "insertLineBreak");
+    textarea.dispatchEvent(
+      new KeyboardEvent("keyup", { key: "Enter", code: "Enter" }),
+    );
+    expect(received).toEqual(["\x1b[13u", "\x1b[13;1:3u"]);
+  });
+
+  it("forgets typed text after an intercepted paste", () => {
+    edit("\u200bgi", "insertText");
+    const paste = new Event("paste", { cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { getData: () => "t status" },
+    });
+    textarea.dispatchEvent(paste);
+    expect(textarea.value).toBe("\u200b");
+    expect(received).toEqual(["gi", "t status"]);
+  });
+
   it("sends nothing more when Enter splits the typed text", () => {
     edit("\u200bls -la", "insertText");
     keydown("Enter");
