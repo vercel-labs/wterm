@@ -197,6 +197,43 @@ describe("touch input", () => {
     expect(received).toEqual(["\x1b[13u", "\x1b[13;1:3u"]);
   });
 
+  it("sends multi-line text from the keyboard as a paste", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    edit("\u200bab\ncd", "insertText");
+    expect(received).toEqual(["\x1b[200~ab\ncd\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("sends a line break without an Enter key or line-break input as a paste", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    edit("\u200bls\n", "insertText");
+    expect(received).toEqual(["\x1b[200~ls\n\x1b[201~"]);
+  });
+
+  it("sends Enter typed inside a composition as Enter", () => {
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    edit("\u200bhi", "insertCompositionText");
+    textarea.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        code: "Enter",
+        isComposing: true,
+        cancelable: true,
+      }),
+    );
+    edit("\u200bhi\n", "insertCompositionText");
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "hi" }),
+    );
+    expect(received).toEqual(["hi", "\r"]);
+  });
+
+  it("sends dropped text as a paste", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    edit("\u200bhi", "insertFromDrop");
+    expect(received).toEqual(["\x1b[200~hi\x1b[201~"]);
+  });
+
   it("forgets typed text after an intercepted paste", () => {
     edit("\u200bgi", "insertText");
     const paste = new Event("paste", { cancelable: true });

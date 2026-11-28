@@ -736,7 +736,8 @@ export class InputHandler {
       common++;
     const lastCommon = before.charCodeAt(common - 1);
     if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) common--;
-    let deletes = countCharacters(before.slice(common));
+    const removed = before.slice(common);
+    let deletes = countCharacters(removed);
     if (deletes === 0 && hadPlaceholder && !hasPlaceholder) deletes = 1;
     let text = after.slice(common);
     this.touchValue = value;
@@ -744,20 +745,30 @@ export class InputHandler {
       deletes--;
       this.suppressNextTouchDeleteInput = false;
     }
-    const lineBreak = inputType === "insertFromPaste" ? -1 : text.indexOf("\n");
+    const lineBreak = text.indexOf("\n");
+    const displaced = text.slice(lineBreak + 1);
+    const keyboardLineBreak =
+      lineBreak !== -1 &&
+      removed.endsWith(displaced) &&
+      (this.pendingTouchEnter !== null ||
+        inputType === "insertLineBreak" ||
+        inputType === "insertParagraph" ||
+        inputType === "insertCompositionText");
+    const pasted =
+      !keyboardLineBreak &&
+      (lineBreak !== -1 ||
+        inputType === "insertFromPaste" ||
+        inputType === "insertFromDrop");
     let enter: string | null = null;
-    if (lineBreak !== -1) {
-      deletes = Math.max(
-        0,
-        deletes - countCharacters(text.slice(lineBreak + 1)),
-      );
+    if (keyboardLineBreak) {
+      deletes = Math.max(0, deletes - countCharacters(displaced));
       text = text.slice(0, lineBreak);
       enter = this.pendingTouchEnter ?? "\r";
       this.pendingTouchEnter = null;
     }
     if (deletes > 0) this.sendTouchDeletes(deletes);
     if (text) {
-      if (inputType === "insertFromPaste") this.sendPaste(text);
+      if (pasted) this.sendPaste(text);
       else {
         this.selectionActions?.clearSelection();
         this.onData(text);
