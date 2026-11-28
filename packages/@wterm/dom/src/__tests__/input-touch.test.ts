@@ -174,10 +174,14 @@ describe("touch input", () => {
   });
 
   it("sends Enter on keyup when no line break arrives", () => {
+    edit("\u200bls", "insertText");
     keydown("Enter");
-    expect(received).toEqual([]);
+    expect(received).toEqual(["ls"]);
     textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
-    expect(received).toEqual(["\r"]);
+    expect(received).toEqual(["ls", "\r"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["ls", "\r", "x"]);
   });
 
   it("sends a Kitty Enter press before its release", () => {

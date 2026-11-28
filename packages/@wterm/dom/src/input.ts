@@ -715,8 +715,10 @@ export class InputHandler {
 
   private flushTouchEnter(): void {
     const seq = this.pendingTouchEnter;
+    if (!seq) return;
     this.pendingTouchEnter = null;
-    if (seq) this.onData(seq);
+    this.onData(seq);
+    this.resetTouchInput();
   }
 
   private syncTouchInput(inputType: string | null): void {
