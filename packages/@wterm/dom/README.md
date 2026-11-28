@@ -302,9 +302,9 @@ such as Control+Shift+E apart from Control+E.
 
 Browser keyboard events do not expose every native field the protocol can carry. WTerm reports physical functional and modifier keys from `KeyboardEvent.code`, text from `KeyboardEvent.key`, and shifted alternates when available. It does not invent the base-layout alternate, cannot synthesize release events the browser never delivers, and limits associated text to the current press event.
 
-During IME composition, tentative text appears at the terminal cursor in the
-browser's input field. The connected application receives only the committed
-text. When composition starts while reading scrollback, WTerm returns to the
+Except on touch-first devices, tentative IME text appears at the terminal cursor
+in the browser's input field and the connected application receives only the
+committed text. When composition starts while reading scrollback, WTerm returns to the
 live viewport so the text and candidate window stay near the cursor.
 
 On touch-first devices, the transparent input target stays at the terminal

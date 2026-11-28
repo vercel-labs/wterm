@@ -96,6 +96,17 @@ const COMPOSITION_INPUT_DEDUP_MS = 250;
 const SCROLLBACK_BOTTOM_TOLERANCE = 5;
 // iOS needs a deletable value to keep emitting input events for held Backspace.
 const TOUCH_INPUT_PLACEHOLDER = "\u200b";
+const TOUCH_INPUT_LIMIT = 256;
+const Segmenter = (
+  Intl as unknown as {
+    Segmenter?: new () => { segment(text: string): Iterable<unknown> };
+  }
+).Segmenter;
+const graphemes = Segmenter ? new Segmenter() : null;
+
+function countCharacters(text: string): number {
+  return Array.from(graphemes ? graphemes.segment(text) : text).length;
+}
 
 function isAltGraphTextInput(
   event: KeyboardEvent,
@@ -135,8 +146,6 @@ export class InputHandler {
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
   private suppressNextTouchLineBreak = false;
-  // On touch the textarea keeps what the keyboard typed, so the keyboard's
-  // view of the field matches the DOM and each edit is sent as a diff.
   private touchValue = "";
   private mouseButtons = 0;
   private lastMouseMotion: {
@@ -501,7 +510,10 @@ export class InputHandler {
         if (!physicalModifier) this.selectionActions?.clearSelection();
         if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
         else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
-        else e.preventDefault();
+        else {
+          e.preventDefault();
+          this.resetTouchInput();
+        }
         e.stopPropagation();
         this.deliveredKeys.add(keyId);
         this.onData(seq, physicalModifier);
@@ -513,7 +525,10 @@ export class InputHandler {
       this.selectionActions?.clearSelection();
       if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
       else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
-      else e.preventDefault();
+      else {
+        e.preventDefault();
+        this.resetTouchInput();
+      }
       e.stopPropagation();
       this.onData(seq);
     }
@@ -604,7 +619,6 @@ export class InputHandler {
     this.prepareComposition();
     this.composing = true;
     this.recentCompositionCommit = null;
-    // Touch keyboards compose ordinary words; their text is sent as it changes.
     if (this.touchPrimary) return;
     this.suppressNextTouchDeleteInput = false;
     this.positionTextarea();
@@ -693,10 +707,16 @@ export class InputHandler {
     this.touchValue = this.textarea.value;
   }
 
+  resetTouchInput(): void {
+    if (this.touchPrimary && !this.composing) this.resetInputValue();
+  }
+
   private syncTouchInput(inputType: string | null): void {
     const value = this.textarea.value;
-    const before = Array.from(this.touchValue);
-    const after = Array.from(value);
+    const hadPlaceholder = this.touchValue.startsWith(TOUCH_INPUT_PLACEHOLDER);
+    const hasPlaceholder = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
+    const before = hadPlaceholder ? this.touchValue.slice(1) : this.touchValue;
+    const after = hasPlaceholder ? value.slice(1) : value;
     let common = 0;
     while (
       common < before.length &&
@@ -704,30 +724,44 @@ export class InputHandler {
       before[common] === after[common]
     )
       common++;
-    let deletes = before.length - common;
-    let text = after.slice(common).join("");
+    const lastCommon = before.charCodeAt(common - 1);
+    if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) common--;
+    let deletes = countCharacters(before.slice(common));
+    if (deletes === 0 && hadPlaceholder && !hasPlaceholder) deletes = 1;
+    let text = after.slice(common);
     this.touchValue = value;
     if (deletes > 0 && this.suppressNextTouchDeleteInput) {
       deletes--;
       this.suppressNextTouchDeleteInput = false;
     }
-    if (this.suppressNextTouchLineBreak && text.includes("\n")) {
-      text = text.replace("\n", "");
+    const lineBreak = inputType === "insertFromPaste" ? -1 : text.indexOf("\n");
+    if (lineBreak !== -1) {
+      deletes = Math.max(
+        0,
+        deletes - countCharacters(text.slice(lineBreak + 1)),
+      );
+      text =
+        text.slice(0, lineBreak) +
+        (this.suppressNextTouchLineBreak ? "" : "\r");
       this.suppressNextTouchLineBreak = false;
     }
-    for (let i = 0; i < deletes; i++) this.sendTouchDelete();
+    if (deletes > 0) this.sendTouchDeletes(deletes);
     if (text) {
       if (inputType === "insertFromPaste") this.sendPaste(text);
       else {
         this.selectionActions?.clearSelection();
-        this.onData(text.replace(/\n/g, "\r"));
+        this.onData(text);
       }
     }
     if (this.composing) return;
     this.suppressNextTouchDeleteInput = false;
     this.suppressNextTouchLineBreak = false;
-    if (value.endsWith("\n")) this.resetInputValue();
-    else if (!value.startsWith(TOUCH_INPUT_PLACEHOLDER)) {
+    if (
+      value.includes("\n") ||
+      (value.length > TOUCH_INPUT_LIMIT && /\s$/.test(value))
+    )
+      this.resetInputValue();
+    else if (!hasPlaceholder) {
       const caret = this.textarea.selectionStart;
       this.textarea.value = TOUCH_INPUT_PLACEHOLDER + value;
       this.textarea.setSelectionRange(caret + 1, caret + 1);
@@ -735,7 +769,7 @@ export class InputHandler {
     }
   }
 
-  private sendTouchDelete(): void {
+  private sendTouchDeletes(count: number): void {
     this.selectionActions?.clearSelection();
     const bridge = this.getBridge();
     const flags = bridge?.kittyKeyboardFlags?.() ?? 0;
@@ -751,7 +785,7 @@ export class InputHandler {
           bridge?.cursorKeysApp?.() ?? false,
         )
       : "\x7f";
-    if (seq) this.onData(seq);
+    if (seq) this.onData(seq.repeat(count));
   }
 
   private handleInput(event: Event): void {

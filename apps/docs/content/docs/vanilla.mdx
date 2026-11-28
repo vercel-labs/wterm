@@ -106,8 +106,9 @@ such as Control+Shift+E apart from Control+E.
 
 Browsers do not expose every native keyboard field. WTerm uses `KeyboardEvent.code` for functional and modifier identity, `KeyboardEvent.key` for text, and reports shifted alternates when available. It does not invent a base-layout alternate, synthesize missing release events, or retain associated text beyond the current press.
 
-IME composition displays tentative text at the terminal cursor and sends only
-the committed text to `onData`. If you are viewing scrollback when composition
+Except on touch-first devices, IME composition displays tentative text at the
+terminal cursor and sends only the committed text to `onData`. If you are
+viewing scrollback when composition
 starts, WTerm returns to the live viewport so the browser's candidate window
 appears by the current input.
 

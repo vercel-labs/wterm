@@ -55,6 +55,16 @@ describe("touch input", () => {
     textarea.dispatchEvent(new InputEvent("input", { inputType }));
   }
 
+  function keydown(key: string): KeyboardEvent {
+    const event = new KeyboardEvent("keydown", {
+      key,
+      code: key,
+      cancelable: true,
+    });
+    textarea.dispatchEvent(event);
+    return event;
+  }
+
   it("keeps a touchable input target at the cursor", () => {
     expect(textarea.style.left).toBe("0px");
     expect(textarea.style.opacity).toBe("1");
@@ -66,13 +76,7 @@ describe("touch input", () => {
   });
 
   it("reports the initial Backspace once and each input-only repeat", () => {
-    const keydown = new KeyboardEvent("keydown", {
-      key: "Backspace",
-      code: "Backspace",
-      cancelable: true,
-    });
-    textarea.dispatchEvent(keydown);
-    expect(keydown.defaultPrevented).toBe(false);
+    expect(keydown("Backspace").defaultPrevented).toBe(false);
     expect(received).toEqual(["\x7f"]);
 
     deleteInput();
@@ -91,24 +95,14 @@ describe("touch input", () => {
     deleteInput();
     expect(received).toEqual(["\x1b[127u"]);
 
-    const keydown = new KeyboardEvent("keydown", {
-      key: "Backspace",
-      code: "Backspace",
-      cancelable: true,
-    });
-    textarea.dispatchEvent(keydown);
+    const backspace = keydown("Backspace");
     deleteInput();
-    expect(keydown.defaultPrevented).toBe(false);
+    expect(backspace.defaultPrevented).toBe(false);
     expect(received).toEqual(["\x1b[127u", "\x1b[127u"]);
   });
 
   it("lets unmapped keys reach the textarea and keeps what they insert", () => {
-    const keydown = new KeyboardEvent("keydown", {
-      key: "Unidentified",
-      cancelable: true,
-    });
-    textarea.dispatchEvent(keydown);
-    expect(keydown.defaultPrevented).toBe(false);
+    expect(keydown("Unidentified").defaultPrevented).toBe(false);
     edit("\u200bhello", "insertText");
     expect(received).toEqual(["hello"]);
     expect(textarea.value).toBe("\u200bhello");
@@ -135,20 +129,72 @@ describe("touch input", () => {
     textarea.dispatchEvent(
       new CompositionEvent("compositionend", { data: "the" }),
     );
-    expect(received).toEqual(["t", "e", "h", "\x7f", "\x7f", "he"]);
+    expect(received).toEqual(["t", "e", "h", "\x7f\x7f", "he"]);
+  });
+
+  it("deletes typed text one character per Backspace", () => {
+    edit("\u200bls", "insertText");
+    edit("\u200bl", "deleteContentBackward");
+    expect(received).toEqual(["ls", "\x7f"]);
+  });
+
+  it("deletes an emoji with its variation selector as one character", () => {
+    edit("\u200b\u2764\ufe0f", "insertText");
+    edit("\u200b", "deleteContentBackward");
+    expect(received).toEqual(["\u2764\ufe0f", "\x7f"]);
+  });
+
+  it("does not count the placeholder when a selection is replaced", () => {
+    edit("\u200bhello", "insertText");
+    edit("x", "insertReplacementText");
+    expect(received).toEqual(["hello", "\x7f\x7f\x7f\x7f\x7f", "x"]);
+    expect(textarea.value).toBe("\u200bx");
   });
 
   it("sends Enter once when the keyboard inserts its line break", () => {
     edit("\u200bls", "insertText");
-    const keydown = new KeyboardEvent("keydown", {
-      key: "Enter",
-      code: "Enter",
-      cancelable: true,
-    });
-    textarea.dispatchEvent(keydown);
-    expect(keydown.defaultPrevented).toBe(false);
+    expect(keydown("Enter").defaultPrevented).toBe(false);
     edit("\u200bls\n", "insertLineBreak");
     expect(received).toEqual(["ls", "\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("sends a line break without an Enter key as Enter", () => {
+    edit("\u200bls", "insertText");
+    edit("\u200bls\n", "insertLineBreak");
+    expect(received).toEqual(["ls", "\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("sends nothing more when Enter splits the typed text", () => {
+    edit("\u200bls -la", "insertText");
+    keydown("Enter");
+    edit("\u200bls\n -la", "insertLineBreak");
+    expect(received).toEqual(["ls -la", "\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("forgets typed text after a key the terminal handles", () => {
+    edit("\u200bgi", "insertText");
+    expect(keydown("Tab").defaultPrevented).toBe(true);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bt", "insertText");
+    expect(received).toEqual(["gi", "\t", "t"]);
+  });
+
+  it("forgets typed text on blur", () => {
+    edit("\u200bls", "insertText");
+    textarea.blur();
+    handler.focus();
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["ls", "x"]);
+  });
+
+  it("starts over after a long line ends in a space", () => {
+    const word = "a".repeat(300);
+    edit(`\u200b${word} `, "insertText");
+    expect(received).toEqual([`${word} `]);
     expect(textarea.value).toBe("\u200b");
   });
 
@@ -171,13 +217,6 @@ describe("touch input", () => {
       new CompositionEvent("compositionend", { data: "日本語" }),
     );
     edit("\u200b日本語", "insertText");
-    expect(received).toEqual([
-      "にほんご",
-      "\x7f",
-      "\x7f",
-      "\x7f",
-      "\x7f",
-      "日本語",
-    ]);
+    expect(received).toEqual(["にほんご", "\x7f\x7f\x7f\x7f", "日本語"]);
   });
 });
