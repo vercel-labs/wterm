@@ -114,6 +114,10 @@ appears by the current input.
 On touch-first devices, the transparent input target stays at the cursor for
 soft-keyboard focus and the native paste menu. Holding Backspace sends repeated
 deletions, and pasted text follows the application's bracketed-paste mode.
+Soft keyboards compose ordinary words and rewrite them on space or Enter, so
+the input target keeps what the keyboard typed and WTerm sends each change as
+it happens: a correction arrives as deletions followed by the new text, and a
+recomposed word is not sent twice.
 
 Application-provided OSC 8 hyperlinks render as native anchors across both the active viewport and scrollback. Only absolute HTTP and HTTPS URIs become clickable; invalid, relative, and executable schemes remain ordinary terminal text.
 

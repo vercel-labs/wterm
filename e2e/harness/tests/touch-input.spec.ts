@@ -91,7 +91,7 @@ for (const core of ["builtin", "ghostty"]) {
       );
       const paste = new Event("paste", { bubbles: true, cancelable: true });
       textarea.dispatchEvent(paste);
-      textarea.value = "\u200bpasted";
+      textarea.value = "\u200bhellopasted";
       textarea.dispatchEvent(
         new InputEvent("input", {
           inputType: "insertFromPaste",
@@ -109,7 +109,7 @@ for (const core of ["builtin", "ghostty"]) {
     expect(edits.backspacePrevented).toBe(false);
     expect(edits.unidentifiedPrevented).toBe(false);
     expect(edits.pastePrevented).toBe(false);
-    expect(edits.value).toBe("\u200b");
+    expect(edits.value).toBe("\u200bhellopasted");
     expect(edits.responses).toEqual([
       "\x7f",
       "\x7f",
@@ -122,6 +122,6 @@ for (const core of ["builtin", "ghostty"]) {
     expect(
       await page.evaluate(() => window.ptyHarness.snapshot().responses),
     ).toEqual([...edits.responses, "\x7f"]);
-    await expect(textarea).toHaveValue("\u200b");
+    await expect(textarea).toHaveValue("\u200bhellopaste");
   });
 }

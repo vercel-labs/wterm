@@ -50,6 +50,11 @@ describe("touch input", () => {
     );
   }
 
+  function edit(value: string, inputType: string): void {
+    textarea.value = value;
+    textarea.dispatchEvent(new InputEvent("input", { inputType }));
+  }
+
   it("keeps a touchable input target at the cursor", () => {
     expect(textarea.style.left).toBe("0px");
     expect(textarea.style.opacity).toBe("1");
@@ -97,18 +102,53 @@ describe("touch input", () => {
     expect(received).toEqual(["\x1b[127u", "\x1b[127u"]);
   });
 
-  it("lets unmapped keys reach the textarea and strips the placeholder", () => {
+  it("lets unmapped keys reach the textarea and keeps what they insert", () => {
     const keydown = new KeyboardEvent("keydown", {
       key: "Unidentified",
       cancelable: true,
     });
     textarea.dispatchEvent(keydown);
     expect(keydown.defaultPrevented).toBe(false);
-    textarea.value = "\u200bhello";
-    textarea.dispatchEvent(
-      new InputEvent("input", { inputType: "insertText" }),
-    );
+    edit("\u200bhello", "insertText");
     expect(received).toEqual(["hello"]);
+    expect(textarea.value).toBe("\u200bhello");
+  });
+
+  it("does not resend a word the keyboard recomposes before a space", () => {
+    edit("\u200bl", "insertText");
+    edit("\u200bls", "insertText");
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    edit("\u200bls", "insertCompositionText");
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "ls" }),
+    );
+    edit("\u200bls ", "insertText");
+    expect(received).toEqual(["l", "s", " "]);
+  });
+
+  it("sends a keyboard's correction as deletes and the corrected text", () => {
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    edit("\u200bt", "insertCompositionText");
+    edit("\u200bte", "insertCompositionText");
+    edit("\u200bteh", "insertCompositionText");
+    edit("\u200bthe", "insertCompositionText");
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "the" }),
+    );
+    expect(received).toEqual(["t", "e", "h", "\x7f", "\x7f", "he"]);
+  });
+
+  it("sends Enter once when the keyboard inserts its line break", () => {
+    edit("\u200bls", "insertText");
+    const keydown = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      cancelable: true,
+    });
+    textarea.dispatchEvent(keydown);
+    expect(keydown.defaultPrevented).toBe(false);
+    edit("\u200bls\n", "insertLineBreak");
+    expect(received).toEqual(["ls", "\r"]);
     expect(textarea.value).toBe("\u200b");
   });
 
@@ -117,31 +157,27 @@ describe("touch input", () => {
     const paste = new Event("paste", { cancelable: true });
     textarea.dispatchEvent(paste);
     expect(paste.defaultPrevented).toBe(false);
-    textarea.value = "\u200bhello\x1b[201~";
-    textarea.dispatchEvent(
-      new InputEvent("input", { inputType: "insertFromPaste" }),
-    );
+    edit("\u200bhello\x1b[201~", "insertFromPaste");
     expect(received).toEqual(["\x1b[200~hello[201~\x1b[201~"]);
-    expect(textarea.value).toBe("\u200b");
   });
 
-  it("clears the placeholder for preedit and restores it after commit", () => {
+  it("sends preedit as it changes and replaces it on conversion", () => {
     textarea.dispatchEvent(new CompositionEvent("compositionstart"));
-    expect(textarea.value).toBe("");
-    textarea.value = "にほんご";
-    textarea.dispatchEvent(
-      new InputEvent("input", { inputType: "insertCompositionText" }),
-    );
-    expect(received).toEqual([]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bにほんご", "insertCompositionText");
+    expect(received).toEqual(["にほんご"]);
+    edit("\u200b日本語", "insertCompositionText");
     textarea.dispatchEvent(
       new CompositionEvent("compositionend", { data: "日本語" }),
     );
-    expect(received).toEqual(["日本語"]);
-    expect(textarea.value).toBe("\u200b");
-    textarea.value = "\u200b日本語";
-    textarea.dispatchEvent(
-      new InputEvent("input", { inputType: "insertText" }),
-    );
-    expect(received).toEqual(["日本語"]);
+    edit("\u200b日本語", "insertText");
+    expect(received).toEqual([
+      "にほんご",
+      "\x7f",
+      "\x7f",
+      "\x7f",
+      "\x7f",
+      "日本語",
+    ]);
   });
 });

@@ -134,6 +134,10 @@ export class InputHandler {
   private recentCompositionCommit: { text: string; at: number } | null = null;
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
+  private suppressNextTouchLineBreak = false;
+  // On touch the textarea keeps what the keyboard typed, so the keyboard's
+  // view of the field matches the DOM and each edit is sent as a diff.
+  private touchValue = "";
   private mouseButtons = 0;
   private lastMouseMotion: {
     mode: number;
@@ -243,8 +247,10 @@ export class InputHandler {
       this.composing = false;
       this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
+      this.suppressNextTouchLineBreak = false;
       this.hideComposition();
       this.textarea.value = "";
+      this.touchValue = "";
       this.element.classList.remove("focused");
       this.stopMouseCapture();
       this.lastMouseMotion = null;
@@ -339,6 +345,7 @@ export class InputHandler {
   private handleKeyDown(e: KeyboardEvent): void {
     const keyId = e.code || e.key;
     if (e.key !== "Backspace") this.suppressNextTouchDeleteInput = false;
+    if (e.key !== "Enter") this.suppressNextTouchLineBreak = false;
     const physicalModifier = /^(Shift|Control|Alt|Meta)(Left|Right)$/.test(
       e.code,
     );
@@ -475,6 +482,13 @@ export class InputHandler {
       !e.altKey &&
       !e.ctrlKey &&
       !e.metaKey;
+    const nativeTouchEnter =
+      this.touchPrimary &&
+      e.key === "Enter" &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey;
     if (kittyFlags !== 0) {
       const seq = encodeKittyKey(
         e,
@@ -486,6 +500,7 @@ export class InputHandler {
       if (seq) {
         if (!physicalModifier) this.selectionActions?.clearSelection();
         if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
+        else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
         else e.preventDefault();
         e.stopPropagation();
         this.deliveredKeys.add(keyId);
@@ -497,6 +512,7 @@ export class InputHandler {
     if (seq) {
       this.selectionActions?.clearSelection();
       if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
+      else if (nativeTouchEnter) this.suppressNextTouchLineBreak = true;
       else e.preventDefault();
       e.stopPropagation();
       this.onData(seq);
@@ -588,10 +604,9 @@ export class InputHandler {
     this.prepareComposition();
     this.composing = true;
     this.recentCompositionCommit = null;
+    // Touch keyboards compose ordinary words; their text is sent as it changes.
+    if (this.touchPrimary) return;
     this.suppressNextTouchDeleteInput = false;
-    if (this.touchPrimary && this.textarea.value === TOUCH_INPUT_PLACEHOLDER) {
-      this.textarea.value = "";
-    }
     this.positionTextarea();
     const s = this.textarea.style;
     s.opacity = "1";
@@ -602,6 +617,10 @@ export class InputHandler {
 
   private handleCompositionEnd(e: CompositionEvent): void {
     this.composing = false;
+    if (this.touchPrimary) {
+      this.syncTouchInput(null);
+      return;
+    }
     this.hideComposition();
     this.resetInputValue();
     if (e.data) {
@@ -671,6 +690,49 @@ export class InputHandler {
   private resetInputValue(): void {
     this.textarea.value = this.touchPrimary ? TOUCH_INPUT_PLACEHOLDER : "";
     if (this.touchPrimary) this.textarea.setSelectionRange(1, 1);
+    this.touchValue = this.textarea.value;
+  }
+
+  private syncTouchInput(inputType: string | null): void {
+    const value = this.textarea.value;
+    const before = Array.from(this.touchValue);
+    const after = Array.from(value);
+    let common = 0;
+    while (
+      common < before.length &&
+      common < after.length &&
+      before[common] === after[common]
+    )
+      common++;
+    let deletes = before.length - common;
+    let text = after.slice(common).join("");
+    this.touchValue = value;
+    if (deletes > 0 && this.suppressNextTouchDeleteInput) {
+      deletes--;
+      this.suppressNextTouchDeleteInput = false;
+    }
+    if (this.suppressNextTouchLineBreak && text.includes("\n")) {
+      text = text.replace("\n", "");
+      this.suppressNextTouchLineBreak = false;
+    }
+    for (let i = 0; i < deletes; i++) this.sendTouchDelete();
+    if (text) {
+      if (inputType === "insertFromPaste") this.sendPaste(text);
+      else {
+        this.selectionActions?.clearSelection();
+        this.onData(text.replace(/\n/g, "\r"));
+      }
+    }
+    if (this.composing) return;
+    this.suppressNextTouchDeleteInput = false;
+    this.suppressNextTouchLineBreak = false;
+    if (value.endsWith("\n")) this.resetInputValue();
+    else if (!value.startsWith(TOUCH_INPUT_PLACEHOLDER)) {
+      const caret = this.textarea.selectionStart;
+      this.textarea.value = TOUCH_INPUT_PLACEHOLDER + value;
+      this.textarea.setSelectionRange(caret + 1, caret + 1);
+      this.touchValue = this.textarea.value;
+    }
   }
 
   private sendTouchDelete(): void {
@@ -694,28 +756,19 @@ export class InputHandler {
 
   private handleInput(event: Event): void {
     this.tabExitArmed = false;
+    const inputType = (event as InputEvent).inputType;
+    if (this.touchPrimary) {
+      this.syncTouchInput(inputType);
+      return;
+    }
     if (this.composing) {
       this.sizeComposition();
       return;
     }
-    const inputType = (event as InputEvent).inputType;
-    const rawValue = this.textarea.value;
-    const value =
-      this.touchPrimary && rawValue.startsWith(TOUCH_INPUT_PLACEHOLDER)
-        ? rawValue.slice(TOUCH_INPUT_PLACEHOLDER.length)
-        : rawValue;
+    const value = this.textarea.value;
     this.resetInputValue();
     const recent = this.recentCompositionCommit;
     this.recentCompositionCommit = null;
-    if (this.touchPrimary && inputType === "deleteContentBackward") {
-      if (this.suppressNextTouchDeleteInput) {
-        this.suppressNextTouchDeleteInput = false;
-      } else {
-        this.sendTouchDelete();
-      }
-      return;
-    }
-    this.suppressNextTouchDeleteInput = false;
     if (!value) return;
     // Some browsers emit the committed text again as an ordinary input
     // event immediately after compositionend, with varying inputType values.
