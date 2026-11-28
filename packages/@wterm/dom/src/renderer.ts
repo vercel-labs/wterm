@@ -24,6 +24,11 @@ import {
 const DEFAULT_COLOR = 256;
 const DEFAULT_FG_CSS = "var(--term-app-fg, var(--term-fg))";
 const DEFAULT_BG_CSS = "var(--term-app-bg, var(--term-bg))";
+// The part of a block element its glyph leaves empty, on the default
+// background. A host can make only that part transparent; text drawn in the
+// default background color, such as inverse cells, keeps --term-bg.
+const DEFAULT_BLOCK_BG_CSS =
+  "var(--term-app-bg, var(--term-block-bg, var(--term-bg)))";
 const FLAG_BOLD = 0x01;
 const FLAG_DIM = 0x02;
 const FLAG_ITALIC = 0x04;
@@ -959,7 +964,11 @@ export class Renderer {
           cell.bgRgb,
         );
         const cls = col === cursorCol ? "term-block term-cursor" : "term-block";
-        const bg = getBlockBackground(cp, colors.fg, colors.bg);
+        const bg = getBlockBackground(
+          cp,
+          colors.fg,
+          colors.bg === DEFAULT_BG_CSS ? DEFAULT_BLOCK_BG_CSS : colors.bg,
+        );
         const style =
           buildCellStyle(cell) + `color:${colors.fg};background:${bg};`;
         appendStyledSpan(

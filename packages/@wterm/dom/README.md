@@ -496,6 +496,17 @@ element.classList.add("theme-monokai");
 
 All colors use CSS custom properties (`--term-fg`, `--term-bg`, `--term-color-0` through `--term-color-15`, etc.) so you can define your own theme with plain CSS.
 
+In the DOM renderer, `--term-block-bg` sets the background color of single-cell block elements (`▀` through `▟`) that use the default background. It falls back to `--term-bg`, and an application background set with OSC 11 takes precedence. To let the page show through a translucent terminal, set both:
+
+```css
+#terminal {
+  background: transparent;
+  --term-block-bg: transparent;
+}
+```
+
+Inverse text and the text under a focused block cursor keep `--term-bg`. Live WebGL output uses an opaque canvas.
+
 Ghostty applications can set the default foreground, background, and cursor
 colors with OSC `10`, `11`, and `12`. OSC `110`, `111`, and `112` reset the
 corresponding color to the current CSS theme, including theme changes made

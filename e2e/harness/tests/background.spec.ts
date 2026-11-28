@@ -156,6 +156,33 @@ for (const core of ["builtin", "ghostty"]) {
     ]);
   });
 
+  test(`${core} shows the page through block elements with --term-block-bg`, async ({
+    page,
+  }) => {
+    await page.goto(`/?core=${core}&mode=replay`);
+    await expect(page.locator("#status")).toHaveText("Replay ready");
+    await page.evaluate(() => window.ptyHarness.resize(20, 3));
+    await page.locator("#terminal").evaluate((el) => {
+      el.parentElement!.style.background = "rgb(0, 255, 0)";
+      el.style.background = "transparent";
+      el.style.setProperty("--term-bg", "rgb(0, 0, 0)");
+      el.style.setProperty("--term-block-bg", "transparent");
+    });
+    // Default background, explicit blue background, inverse on the default.
+    await write(
+      page,
+      "\x1b[?25l\x1b[38;2;255;0;0m▀\x1b[48;2;0;0;255m▄\x1b[49;7m▀\x1b[0m",
+    );
+    await expectBackgrounds(page, [
+      { row: 0, col: 0, color: "rgb(255, 0, 0)" },
+      { row: 0, col: 0, bottom: true, color: "rgb(0, 255, 0)" },
+      { row: 0, col: 1, color: "rgb(0, 0, 255)" },
+      { row: 0, col: 1, bottom: true, color: "rgb(255, 0, 0)" },
+      { row: 0, col: 2, color: "rgb(0, 0, 0)" },
+      { row: 0, col: 2, bottom: true, color: "rgb(255, 0, 0)" },
+    ]);
+  });
+
   test(`${core} preserves history backgrounds across screen changes and resize`, async ({
     page,
   }) => {

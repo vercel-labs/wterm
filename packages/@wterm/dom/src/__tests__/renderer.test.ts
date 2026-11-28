@@ -1266,6 +1266,37 @@ describe("Renderer", () => {
       expect(span?.getAttribute("style")).toContain("color:");
     });
 
+    it("draws the empty part of a block on the default background with --term-block-bg", () => {
+      const FLAG_REVERSE = 0x20;
+      const grid = [
+        [
+          makeCell("▐"),
+          makeCell("▐", 256, 4),
+          makeCell("▐", 256, 256, FLAG_REVERSE),
+        ],
+      ];
+      const bridge = createMockBridge(3, 1, grid);
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      const renderer = new Renderer(container);
+      renderer.render(bridge as any);
+
+      const styles = Array.from(
+        container.querySelectorAll(".term-block"),
+        (el) => el.getAttribute("style") ?? "",
+      );
+      expect(styles).toHaveLength(3);
+      const block = "var(--term-app-bg, var(--term-block-bg, var(--term-bg)))";
+      // Default background: the empty half takes --term-block-bg.
+      expect(styles[0]).toContain(`linear-gradient(to right,${block} 50%`);
+      // An explicit background stays the cell's.
+      expect(styles[1]).toContain(
+        "linear-gradient(to right,var(--term-color-4) 50%",
+      );
+      // Inverse: the default background is the glyph's color, not an empty part.
+      expect(styles[2]).not.toContain("--term-block-bg");
+      expect(styles[2]).toContain("var(--term-app-bg, var(--term-bg)) 50%");
+    });
+
     it("applies bold style via flags", () => {
       const FLAG_BOLD = 0x01;
       const grid = [[makeCell("B", 256, 256, FLAG_BOLD)]];
