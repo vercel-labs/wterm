@@ -1,5 +1,5 @@
 import type { TerminalCore } from "@wterm/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InputHandler } from "../input.js";
 
 describe("touch input", () => {
@@ -34,6 +34,7 @@ describe("touch input", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     handler.destroy();
     container.remove();
     if (matchMediaDescriptor) {
@@ -76,6 +77,7 @@ describe("touch input", () => {
   });
 
   it("reports the initial Backspace once and each input-only repeat", () => {
+    vi.useFakeTimers();
     expect(keydown("Backspace").defaultPrevented).toBe(false);
     expect(received).toEqual(["\x7f"]);
 
@@ -83,22 +85,54 @@ describe("touch input", () => {
     expect(received).toEqual(["\x7f"]);
     deleteInput();
     deleteInput();
+    vi.advanceTimersByTime(100);
     expect(received).toEqual(["\x7f", "\x7f", "\x7f"]);
     expect(textarea.value).toBe("\u200b");
   });
 
   it("accepts input-only deletion and preserves Kitty encoding", () => {
+    vi.useFakeTimers();
     bridge = {
       kittyKeyboardFlags: () => 31,
       cursorKeysApp: () => false,
     } as TerminalCore;
     deleteInput();
+    vi.advanceTimersByTime(100);
     expect(received).toEqual(["\x1b[127u"]);
 
     const backspace = keydown("Backspace");
     deleteInput();
     expect(backspace.defaultPrevented).toBe(false);
     expect(received).toEqual(["\x1b[127u", "\x1b[127u"]);
+  });
+
+  it("waits briefly before sending an input-only deletion of the placeholder", () => {
+    vi.useFakeTimers();
+    deleteInput();
+    expect(received).toEqual([]);
+    vi.advanceTimersByTime(100);
+    expect(received).toEqual(["\x7f"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("sends a waiting deletion before the next input", () => {
+    deleteInput();
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["\x7f", "x"]);
+  });
+
+  it("ignores the placeholder a keyboard deletes as trailing space before Enter", () => {
+    vi.useFakeTimers();
+    const paste = new Event("paste", { cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { getData: () => "git status" },
+    });
+    textarea.dispatchEvent(paste);
+    deleteInput();
+    keydown("Enter");
+    edit("\u200b\n", "insertLineBreak");
+    vi.advanceTimersByTime(1000);
+    expect(received).toEqual(["git status", "\r"]);
   });
 
   it("lets unmapped keys reach the textarea and keeps what they insert", () => {

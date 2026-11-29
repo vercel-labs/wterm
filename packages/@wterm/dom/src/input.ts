@@ -97,6 +97,7 @@ const SCROLLBACK_BOTTOM_TOLERANCE = 5;
 // iOS needs a deletable value to keep emitting input events for held Backspace.
 const TOUCH_INPUT_PLACEHOLDER = "\u200b";
 const TOUCH_INPUT_LIMIT = 256;
+const TOUCH_DELETE_DELAY = 100;
 const Segmenter = (
   Intl as unknown as {
     Segmenter?: new () => { segment(text: string): Iterable<unknown> };
@@ -146,6 +147,7 @@ export class InputHandler {
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
   private pendingTouchEnter: string | null = null;
+  private pendingPlaceholderDelete: ReturnType<typeof setTimeout> | null = null;
   private touchValue = "";
   private mouseButtons = 0;
   private lastMouseMotion: {
@@ -256,6 +258,7 @@ export class InputHandler {
       this.composing = false;
       this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
+      this.flushPlaceholderDelete();
       this.flushTouchEnter();
       this.hideComposition();
       this.textarea.value = "";
@@ -348,12 +351,15 @@ export class InputHandler {
     this.stopMouseCapture();
     this.element.removeEventListener("wheel", this._onWheel);
     this.element.classList.remove("focused");
+    this.dropPlaceholderDelete();
     this.textarea.remove();
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
     const keyId = e.code || e.key;
     if (e.key !== "Backspace") this.suppressNextTouchDeleteInput = false;
+    if (e.key === "Enter") this.dropPlaceholderDelete();
+    else this.flushPlaceholderDelete();
     this.flushTouchEnter();
     const physicalModifier = /^(Shift|Control|Alt|Meta)(Left|Right)$/.test(
       e.code,
@@ -563,6 +569,7 @@ export class InputHandler {
     this.tabExitArmed = false;
     this.recentCompositionCommit = null;
     this.suppressNextTouchDeleteInput = false;
+    this.flushPlaceholderDelete();
     const text = e.clipboardData?.getData("text");
     // Some mobile browsers leave clipboardData empty but insert the paste
     // into the textarea. Let that input event carry the text instead.
@@ -710,7 +717,28 @@ export class InputHandler {
   }
 
   resetTouchInput(): void {
+    this.flushPlaceholderDelete();
     if (this.touchPrimary && !this.composing) this.resetInputValue();
+  }
+
+  private deferPlaceholderDelete(): void {
+    this.flushPlaceholderDelete();
+    this.pendingPlaceholderDelete = setTimeout(
+      () => this.flushPlaceholderDelete(),
+      TOUCH_DELETE_DELAY,
+    );
+  }
+
+  private flushPlaceholderDelete(): void {
+    if (this.pendingPlaceholderDelete === null) return;
+    this.dropPlaceholderDelete();
+    this.sendTouchDeletes(1);
+  }
+
+  private dropPlaceholderDelete(): void {
+    if (this.pendingPlaceholderDelete === null) return;
+    clearTimeout(this.pendingPlaceholderDelete);
+    this.pendingPlaceholderDelete = null;
   }
 
   private flushTouchEnter(): void {
@@ -722,6 +750,7 @@ export class InputHandler {
   }
 
   private syncTouchInput(inputType: string | null): void {
+    this.flushPlaceholderDelete();
     const value = this.textarea.value;
     const hadPlaceholder = this.touchValue.startsWith(TOUCH_INPUT_PLACEHOLDER);
     const hasPlaceholder = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
@@ -737,8 +766,9 @@ export class InputHandler {
     const lastCommon = before.charCodeAt(common - 1);
     if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) common--;
     const removed = before.slice(common);
+    const placeholderDeleted = hadPlaceholder && !hasPlaceholder;
     let deletes = countCharacters(removed);
-    if (deletes === 0 && hadPlaceholder && !hasPlaceholder) deletes = 1;
+    if (deletes === 0 && placeholderDeleted) deletes = 1;
     let text = after.slice(common);
     this.touchValue = value;
     if (deletes > 0 && this.suppressNextTouchDeleteInput) {
@@ -766,7 +796,9 @@ export class InputHandler {
       enter = this.pendingTouchEnter ?? "\r";
       this.pendingTouchEnter = null;
     }
-    if (deletes > 0) this.sendTouchDeletes(deletes);
+    if (deletes === 1 && placeholderDeleted && !removed && !text)
+      this.deferPlaceholderDelete();
+    else if (deletes > 0) this.sendTouchDeletes(deletes);
     if (text) {
       if (pasted) this.sendPaste(text);
       else {
