@@ -131,6 +131,8 @@ export class InputHandler {
   private readonly touchPrimary: boolean;
   private composing = false;
   private compositionWidth = 0;
+  // The buffer row (scrollback included) the textarea was last placed on.
+  private placedRow: number | null = null;
   private recentCompositionCommit: { text: string; at: number } | null = null;
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
@@ -308,7 +310,23 @@ export class InputHandler {
   }
 
   syncInputPosition(): void {
-    if (this.composing || this.touchPrimary) this.positionTextarea();
+    if (this.composing || this.touchPrimary || this.placedPastEnd())
+      this.positionTextarea();
+  }
+
+  /**
+   * The textarea stays where it was placed while nothing is typed, but the
+   * buffer can shrink under it (a clear with `ESC[3J`, a TUI redrawing a
+   * shorter transcript, a reflow). Left below the new last row, it holds the
+   * scroll area open past the rows. Reads no layout.
+   */
+  private placedPastEnd(): boolean {
+    const bridge = this.getBridge();
+    return (
+      this.placedRow !== null &&
+      bridge !== null &&
+      this.placedRow >= bridge.getScrollbackCount() + bridge.getRows()
+    );
   }
 
   destroy(): void {
@@ -642,6 +660,7 @@ export class InputHandler {
     const cursor = bridge.getCursor();
     const col = Math.max(0, Math.min(cursor.col, bridge.getCols() - 1));
     const row = Math.max(0, Math.min(cursor.row, bridge.getRows() - 1));
+    this.placedRow = bridge.getScrollbackCount() + row;
     const hostRect = this.element.getBoundingClientRect();
     const rowRect = firstRow.getBoundingClientRect();
     const s = this.textarea.style;

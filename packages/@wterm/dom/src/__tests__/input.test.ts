@@ -190,6 +190,51 @@ describe("InputHandler", () => {
     });
   });
 
+  describe("placement after the buffer shrinks", () => {
+    it("moves the textarea back to the cursor once the scrollback under it is gone", () => {
+      handler.destroy();
+      let scrollback = 600;
+      bridgeMock = {
+        getCursor: () => ({ row: 9, col: 2, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => scrollback,
+      } as any;
+      // The grid's first row sits below the scrollback rows in the scroll content.
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      const rowRect = vi.fn(
+        () =>
+          ({
+            top: scrollback * 17,
+            left: 0,
+            width: 640,
+            height: 17,
+          }) as DOMRect,
+      );
+      firstRow.getBoundingClientRect = rowRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight: 17 }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      expect(ta.style.top).toBe(`${(600 + 9) * 17}px`);
+
+      // Nothing shrank: the render's sync reads no layout.
+      rowRect.mockClear();
+      handler.syncInputPosition();
+      expect(rowRect).not.toHaveBeenCalled();
+
+      scrollback = 0;
+      handler.syncInputPosition();
+      expect(ta.style.top).toBe(`${9 * 17}px`);
+    });
+  });
+
   describe("focus", () => {
     it("focuses the textarea", () => {
       const ta = getTextarea();
