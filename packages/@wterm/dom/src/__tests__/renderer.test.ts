@@ -352,45 +352,53 @@ describe("Renderer", () => {
       });
     });
 
-    it("keeps cursor, themed, dim, invisible, decorated, linked, wide, and other blocks in the DOM", () => {
-      const { context } = mockCanvas();
-      const cells = [
-        opaque,
-        makeCell("█"),
-        makeCell("█", 1, 16),
-        makeCell("▀", 16, 1),
-        { ...opaque, flags: 0x02 },
-        { ...opaque, flags: 0x40 },
-        { ...opaque, flags: 0x08 },
-        { ...opaque, flags: 0x80 },
-        { ...opaque, linkUri: "https://example.com", linkKey: "block" },
-        { ...opaque, width: 2 },
-        makeCell(" ", 256, 256, 0, 0),
-        { ...opaque, char: 0x2591 },
-        opaque,
-      ];
-      const bridge = createMockBridge(cells.length, 1, [cells]);
-      new Renderer(container).render(bridge, viewport);
+    const blockCases: { name: string; block: CellData; cursor?: boolean }[] = [
+      { name: "cursor", block: opaque, cursor: true },
+      { name: "default foreground", block: makeCell("█") },
+      { name: "palette foreground", block: makeCell("█", 1, 16) },
+      { name: "palette background", block: makeCell("▀", 16, 1) },
+      { name: "dim", block: { ...opaque, flags: 0x02 } },
+      { name: "invisible", block: { ...opaque, flags: 0x40 } },
+      { name: "underlined", block: { ...opaque, flags: 0x08 } },
+      { name: "struck through", block: { ...opaque, flags: 0x80 } },
+      {
+        name: "linked",
+        block: { ...opaque, linkUri: "https://example.com", linkKey: "block" },
+      },
+      {
+        name: "wide",
+        block: { ...opaque, char: 0x259b, chars: "▛\uFE0F", width: 2 },
+      },
+      { name: "shaded", block: { ...opaque, char: 0x2591 } },
+    ];
+    it.each(blockCases)(
+      "keeps a $name block and its neighbors in the DOM",
+      ({ block, cursor }) => {
+        const { context } = mockCanvas();
+        const cells = [opaque, block, opaque];
+        if (block.width === 2)
+          cells.splice(2, 0, makeCell(" ", 256, 256, 0, 0));
+        const bridge = createMockBridge(cells.length, 1, [cells]);
+        bridge.getCursor = () => ({ row: 0, col: 1, visible: cursor === true });
+        new Renderer(container).render(bridge, viewport);
 
-      const row = container.querySelector(".term-row")!;
-      expect(row.textContent).toBe("███▀██████░█");
-      expect(row.querySelector(".term-cursor")?.textContent).toBe("█");
-      expect(row.querySelector("a.term-link")?.getAttribute("href")).toBe(
-        "https://example.com/",
-      );
-      expect(row.querySelector(".term-wide")?.textContent).toBe("█");
-      expect(row.querySelectorAll(".term-canvas-run")).toHaveLength(1);
-      expect(row.querySelector(".term-canvas-run")?.textContent).toBe("█");
-
-      const image = context.createImageData.mock.results[0].value;
-      cells.forEach((_, col) => {
-        const expected =
-          col === cells.length - 1 ? [17, 34, 51, 255] : [0, 0, 0, 0];
-        for (const y of [0, viewport.rowHeight - 1]) {
-          expect(pixel(image, center(col), y)).toEqual(expected);
-        }
-      });
-    });
+        const row = container.querySelector(".term-row")!;
+        // A block the canvas does not paint keeps the whole row out of it, so
+        // the block and its neighbors share the browser's own edge snapping.
+        expect(row.querySelector(".term-canvas-run")).toBeNull();
+        expect(context.createImageData).not.toHaveBeenCalled();
+        const glyph = block.chars ?? String.fromCodePoint(block.char);
+        expect(row.textContent).toBe("█" + glyph + "█");
+        if (cursor)
+          expect(row.querySelector(".term-cursor")?.textContent).toBe(glyph);
+        if (block.width === 2)
+          expect(row.querySelector(".term-wide")?.textContent).toBe(glyph);
+        if (block.linkUri)
+          expect(row.querySelector("a.term-link")?.getAttribute("href")).toBe(
+            "https://example.com/",
+          );
+      },
+    );
 
     it("paints a full block from its foreground when the theme supplies the background", () => {
       const { context } = mockCanvas();
@@ -403,6 +411,90 @@ describe("Renderer", () => {
       expect(container.querySelector(".term-canvas-run")?.textContent).toBe(
         "█",
       );
+    });
+
+    it.each([
+      ["quadrant", "▛"],
+      ["half", "▐"],
+      ["lower quarter", "▂"],
+    ])(
+      "keeps a row with a %s block out of the canvas and clears its band",
+      (_, glyph) => {
+        const { context } = mockCanvas();
+        const cells = [opaque, opaque];
+        const bridge = createMockBridge(2, 1, [cells]);
+        bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+        const renderer = new Renderer(container);
+        renderer.setup(2, 1);
+        renderer.render(bridge, viewport);
+        const image = context.createImageData.mock.results[0].value;
+        expect(pixel(image, center(1), 0)).toEqual([17, 34, 51, 255]);
+
+        context.putImageData.mockClear();
+        cells[0] = { ...opaque, char: glyph.codePointAt(0)! };
+        bridge.isDirtyRow = () => true;
+        renderer.render(bridge, viewport);
+
+        // The whole row moves to DOM cells, band included.
+        expect(container.querySelector(".term-canvas-run")).toBeNull();
+        expect(
+          Array.from(
+            container.querySelectorAll(".term-block"),
+            (el) => el.textContent,
+          ),
+        ).toEqual([glyph, "█"]);
+        expect(pixel(image, center(1), 0)).toEqual([0, 0, 0, 0]);
+        expect(context.putImageData).toHaveBeenCalledWith(
+          image,
+          0,
+          0,
+          0,
+          0,
+          image.width,
+          image.height,
+        );
+
+        cells[0] = opaque;
+        renderer.render(bridge, viewport);
+        expect(container.querySelector(".term-canvas-run")?.textContent).toBe(
+          "██",
+        );
+        expect(pixel(image, center(1), 0)).toEqual([17, 34, 51, 255]);
+      },
+    );
+
+    it("keeps each block's background in its own cell of a DOM block row", () => {
+      mockCanvas();
+      const cells: CellData[] = Array.from({ length: 4 }, () => ({
+        ...makeCell(" "),
+        fgRgb: 0xd77757,
+        bgRgb: 0x14283c,
+      }));
+      cells[0] = { ...cells[0], char: 0x259b };
+      cells[1] = { ...cells[1], char: 0x2588 };
+      const bridge = createMockBridge(4, 1, [cells]);
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      const renderer = new Renderer(container);
+      renderer.setup(4, 1);
+      renderer.render(bridge, viewport);
+
+      expect(container.querySelector(".term-canvas-run")).toBeNull();
+      const blocks = Array.from(
+        container.querySelectorAll<HTMLElement>(".term-block"),
+      );
+      expect(blocks.map((span) => span.textContent)).toEqual(["▛", "█"]);
+      // Each block paints its own cell: the quadrant its gradient over the
+      // background, the full block its foreground.
+      expect(blocks[0].getAttribute("style")).toContain(
+        "background:conic-gradient(",
+      );
+      expect(blocks[1].getAttribute("style")).toContain(
+        "background:rgb(215,119,87);",
+      );
+      // A shared background still fills the unused width of the row.
+      expect(
+        container.querySelector<HTMLElement>(".term-row")!.style.background,
+      ).toBe("rgb(20, 40, 60)");
     });
 
     it("falls back without usable geometry or a 2D context", () => {
@@ -1266,6 +1358,60 @@ describe("Renderer", () => {
       expect(span?.getAttribute("style")).toContain("color:");
     });
 
+    it("draws the empty part of a block with --term-block-bg on the default background", () => {
+      const FLAG_REVERSE = 0x20;
+      const grid = [
+        [
+          makeCell("▐"),
+          makeCell("▐", 256, 4),
+          makeCell("▐", 256, 256, FLAG_REVERSE),
+        ],
+      ];
+      const bridge = createMockBridge(3, 1, grid);
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      new Renderer(container).render(bridge as any);
+
+      const styles = Array.from(
+        container.querySelectorAll(".term-block"),
+        (el) => el.getAttribute("style") ?? "",
+      );
+      expect(styles).toHaveLength(3);
+      const block = "var(--term-app-bg, var(--term-block-bg, var(--term-bg)))";
+      // Default background: the empty half takes --term-block-bg.
+      expect(styles[0]).toContain(`linear-gradient(to right,${block} 50%`);
+      // An explicit background stays the cell's own.
+      expect(styles[1]).toContain(
+        "linear-gradient(to right,var(--term-color-4) 50%",
+      );
+      // Inverse: the default background is the glyph's color, not an empty part.
+      expect(styles[2]).not.toContain("--term-block-bg");
+      expect(styles[2]).toContain("var(--term-app-bg, var(--term-bg)) 50%");
+    });
+
+    it("paints the quadrants of a block in one layer over the cell background", () => {
+      const cells = ["▖", "▛", "▞"].map((char) => ({
+        ...makeCell(char),
+        fgRgb: 0xd77757,
+        bgRgb: 0x000000,
+      }));
+      const bridge = createMockBridge(cells.length, 1, [cells]);
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      new Renderer(container).render(bridge as any);
+
+      const styles = Array.from(
+        container.querySelectorAll(".term-block"),
+        (el) => el.getAttribute("style") ?? "",
+      );
+      const fg = "rgb(215,119,87)";
+      const none = "transparent";
+      const quadrants = (tr: string, br: string, bl: string, tl: string) =>
+        `background:conic-gradient(${tr} 0 25%,${br} 0 50%,${bl} 0 75%,${tl} 0),rgb(0,0,0);`;
+      expect(styles).toHaveLength(3);
+      expect(styles[0]).toContain(quadrants(none, none, fg, none));
+      expect(styles[1]).toContain(quadrants(fg, none, fg, fg));
+      expect(styles[2]).toContain(quadrants(fg, none, fg, none));
+    });
+
     it("applies bold style via flags", () => {
       const FLAG_BOLD = 0x01;
       const grid = [[makeCell("B", 256, 256, FLAG_BOLD)]];
@@ -1695,16 +1841,21 @@ describe("Renderer", () => {
         container.querySelectorAll<HTMLElement>(".term-row > .term-box"),
       );
       expect(spans).toHaveLength(4);
-      expect(spans[0].style.backgroundSize).toBe(
+      // terminal.css paints these on the cell's ::before layer.
+      expect(spans[0].style.backgroundImage).toBe("");
+      expect(spans[0].style.getPropertyValue("--term-box-image")).toBe(
+        "linear-gradient(currentColor,currentColor),linear-gradient(currentColor,currentColor)",
+      );
+      expect(spans[0].style.getPropertyValue("--term-box-size")).toBe(
         "var(--term-box-stroke) calc(50% + var(--term-box-stroke) * 0.5),calc(50% + var(--term-box-stroke) * 0.5) var(--term-box-stroke)",
       );
-      expect(spans[1].style.backgroundSize).toBe(
+      expect(spans[1].style.getPropertyValue("--term-box-size")).toBe(
         "var(--term-box-stroke) calc(50% + var(--term-box-stroke) * 0.5),100% var(--term-box-stroke)",
       );
-      expect(spans[2].style.backgroundSize).toBe(
+      expect(spans[2].style.getPropertyValue("--term-box-size")).toBe(
         "var(--term-box-stroke) calc(50% + var(--term-box-stroke) * 0.5),calc(50% + var(--term-box-stroke) * 0.5) var(--term-box-stroke)",
       );
-      expect(spans[3].style.backgroundSize).toBe(
+      expect(spans[3].style.getPropertyValue("--term-box-size")).toBe(
         "var(--term-box-stroke) calc(50% + var(--term-box-stroke) * 0.5),calc(50% + var(--term-box-stroke) * 0.5) var(--term-box-stroke)",
       );
     });
