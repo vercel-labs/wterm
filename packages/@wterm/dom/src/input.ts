@@ -813,8 +813,9 @@ export class InputHandler {
     const placeholderDeleted = hadPlaceholder && !hasPlaceholder;
     let deletes = countCodePoints(removed);
     // Deleting the placeholder is the keyboard's way to delete one character
-    // of an otherwise empty line.
-    if (deletes === 0 && placeholderDeleted) deletes = 1;
+    // of an otherwise empty line. Replacing it with text is an insertion:
+    // counting it as a Backspace would delete real input before that text.
+    if (deletes === 0 && placeholderDeleted && !after) deletes = 1;
     let text = after.slice(common);
     this.touchValue = value;
     // The keydown already reported this deletion; the input event mirrors it.
@@ -851,9 +852,12 @@ export class InputHandler {
     if (deletes === 1 && placeholderDeleted && !removed && !text)
       this.deferPlaceholderDelete();
     else if (deletes > 0) this.sendTouchDeletes(deletes);
+    let deliveredPaste = false;
     if (text) {
-      if (pasted) this.sendPaste(text);
-      else {
+      if (pasted) {
+        this.sendPaste(text);
+        deliveredPaste = true;
+      } else {
         this.selectionActions?.clearSelection();
         this.onData(text);
       }
@@ -861,6 +865,13 @@ export class InputHandler {
     if (enter) this.onData(enter);
     if (this.composing) return;
     this.suppressNextTouchDeleteInput = false;
+    // A paste carries its own framing, so it never becomes the base for the
+    // next diff: keeping it there would send the pasted text again as ordinary
+    // input when a later edit lands before it.
+    if (deliveredPaste) {
+      this.resetInputValue();
+      return;
+    }
     // Keep the typed text as the base for the next diff, but start over once
     // the line is submitted or the word has grown long.
     if (

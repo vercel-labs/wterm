@@ -109,7 +109,7 @@ for (const core of ["builtin", "ghostty"]) {
     expect(edits.backspacePrevented).toBe(false);
     expect(edits.unidentifiedPrevented).toBe(false);
     expect(edits.pastePrevented).toBe(false);
-    expect(edits.value).toBe("\u200bhellopasted");
+    expect(edits.value).toBe("\u200b");
     expect(edits.responses).toEqual([
       "\x7f",
       "\x7f",
@@ -122,6 +122,6 @@ for (const core of ["builtin", "ghostty"]) {
     expect(
       await page.evaluate(() => window.ptyHarness.snapshot().responses),
     ).toEqual([...edits.responses, "\x7f"]);
-    await expect(textarea).toHaveValue("\u200bhellopaste");
+    await expect(textarea).toHaveValue("\u200b");
   });
 }

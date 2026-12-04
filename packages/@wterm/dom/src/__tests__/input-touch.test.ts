@@ -185,6 +185,19 @@ describe("touch input", () => {
     expect(received).toEqual([family, "\x7f".repeat(5)]);
   });
 
+  it("replaces the placeholder with inserted text without a Backspace", () => {
+    edit("hello", "insertText");
+    expect(received).toEqual(["hello"]);
+    expect(textarea.value).toBe("\u200bhello");
+
+    vi.useFakeTimers();
+    handler.resetTouchInput();
+    deleteInput();
+    expect(received).toEqual(["hello"]);
+    vi.advanceTimersByTime(100);
+    expect(received).toEqual(["hello", "\x7f"]);
+  });
+
   it("does not count the placeholder when a selection is replaced", () => {
     edit("\u200bhello", "insertText");
     edit("x", "insertReplacementText");
@@ -325,6 +338,20 @@ describe("touch input", () => {
     expect(paste.defaultPrevented).toBe(false);
     edit("\u200bhello\x1b[201~", "insertFromPaste");
     expect(received).toEqual(["\x1b[200~hello[201~\x1b[201~"]);
+  });
+
+  it("forgets a native paste before the next edit", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    const paste = new Event("paste", { cancelable: true });
+    textarea.dispatchEvent(paste);
+    expect(paste.defaultPrevented).toBe(false);
+    edit("\u200bsecret", "insertFromPaste");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~"]);
+    // The paste belongs to the terminal now, so the input target starts over
+    // and the next edit cannot diff against the pasted text.
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bhello", "insertText");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~", "hello"]);
   });
 
   it("sends preedit as it changes and replaces it on conversion", () => {
