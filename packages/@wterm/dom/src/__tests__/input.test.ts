@@ -190,6 +190,51 @@ describe("InputHandler", () => {
     });
   });
 
+  describe("placement after the buffer shrinks", () => {
+    it("moves the textarea back to the cursor once the scrollback under it is gone", () => {
+      handler.destroy();
+      let scrollback = 600;
+      bridgeMock = {
+        getCursor: () => ({ row: 9, col: 2, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => scrollback,
+      } as any;
+      // The grid's first row sits below the scrollback rows in the scroll content.
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      const rowRect = vi.fn(
+        () =>
+          ({
+            top: scrollback * 17,
+            left: 0,
+            width: 640,
+            height: 17,
+          }) as DOMRect,
+      );
+      firstRow.getBoundingClientRect = rowRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight: 17 }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      expect(ta.style.top).toBe(`${(600 + 9) * 17}px`);
+
+      // Nothing shrank: the render's sync reads no layout.
+      rowRect.mockClear();
+      handler.syncInputPosition();
+      expect(rowRect).not.toHaveBeenCalled();
+
+      scrollback = 0;
+      handler.syncInputPosition();
+      expect(ta.style.top).toBe(`${9 * 17}px`);
+    });
+  });
+
   describe("focus", () => {
     it("focuses the textarea", () => {
       const ta = getTextarea();
@@ -445,6 +490,75 @@ describe("InputHandler", () => {
       const ta = getTextarea();
       ta.dispatchEvent(createKeyboardEvent("z", { ctrlKey: true }));
       expect(received).toContain("\x1a");
+    });
+
+    describe("paste shortcut", () => {
+      function setPlatform(platform: string) {
+        return vi
+          .spyOn(window.navigator, "platform", "get")
+          .mockReturnValue(platform);
+      }
+
+      it("sends Ctrl+V to the application on macOS", () => {
+        const platform = setPlatform("MacIntel");
+        try {
+          const event = createKeyboardEvent("v", {
+            code: "KeyV",
+            ctrlKey: true,
+          });
+          getTextarea().dispatchEvent(event);
+          expect(received).toEqual(["\x16"]);
+          expect(event.defaultPrevented).toBe(true);
+        } finally {
+          platform.mockRestore();
+        }
+      });
+
+      it("sends the Kitty encoding of Ctrl+V on macOS", () => {
+        bridgeMock = { kittyKeyboardFlags: () => 1 } as any;
+        const platform = setPlatform("MacIntel");
+        try {
+          const event = createKeyboardEvent("v", {
+            code: "KeyV",
+            ctrlKey: true,
+          });
+          getTextarea().dispatchEvent(event);
+          expect(received).toEqual(["\x1b[118;5u"]);
+          expect(event.defaultPrevented).toBe(true);
+        } finally {
+          platform.mockRestore();
+        }
+      });
+
+      it("keeps Ctrl+V as the paste shortcut on other platforms", () => {
+        const platform = setPlatform("Win32");
+        try {
+          const event = createKeyboardEvent("v", {
+            code: "KeyV",
+            ctrlKey: true,
+          });
+          getTextarea().dispatchEvent(event);
+          expect(received).toEqual([]);
+          expect(event.defaultPrevented).toBe(false);
+        } finally {
+          platform.mockRestore();
+        }
+      });
+
+      it("keeps Cmd+V as the paste shortcut on macOS", () => {
+        const platform = setPlatform("MacIntel");
+        try {
+          const event = createKeyboardEvent("v", {
+            code: "KeyV",
+            metaKey: true,
+          });
+          getTextarea().dispatchEvent(event);
+          expect(received).toEqual([]);
+          expect(event.defaultPrevented).toBe(false);
+        } finally {
+          platform.mockRestore();
+        }
+      });
     });
 
     it.each([

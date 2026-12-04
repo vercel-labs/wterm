@@ -91,7 +91,7 @@ for (const core of ["builtin", "ghostty"]) {
       );
       const paste = new Event("paste", { bubbles: true, cancelable: true });
       textarea.dispatchEvent(paste);
-      textarea.value = "\u200bpasted";
+      textarea.value = "\u200bhellopasted";
       textarea.dispatchEvent(
         new InputEvent("input", {
           inputType: "insertFromPaste",

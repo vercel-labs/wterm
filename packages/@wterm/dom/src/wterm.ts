@@ -1073,6 +1073,7 @@ export class WTerm {
       shellIntegration: () => this._shellIntegration,
       sendText: (text) => {
         if (!this.input) return;
+        this.input.resetTouchInput();
         if (/[\r\n]/.test(text) && this.bridge?.bracketedPaste())
           this.input.sendPaste(text);
         else this._deliverInput(text.replace(/\r?\n/g, "\r"));
@@ -1080,6 +1081,7 @@ export class WTerm {
       sendKey: (key) => {
         const sequence = this.input?.encodeKey(key) ?? null;
         if (sequence === null) return false;
+        this.input?.resetTouchInput();
         this._deliverInput(sequence);
         return true;
       },

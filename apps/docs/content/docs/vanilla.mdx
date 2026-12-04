@@ -90,9 +90,11 @@ shortcut listeners. Control+K can reach the terminal instead of opening docs
 search.
 
 When Kitty keyboard mode is not negotiated, Control+Space sends NUL, Control+/
-sends US, Control+? sends DEL, and Control+Backspace sends BS. Browsers may reserve some shortcuts.
-Control+Alt printable input remains on the native text path in this mode for
-keyboard layouts that use AltGr.
+sends US, Control+? sends DEL, and Control+Backspace sends BS. On macOS,
+Command+V pastes and Control+V is sent to the application as `0x16`; elsewhere
+Control+V stays the browser paste shortcut. Browsers may reserve some
+shortcuts. Control+Alt printable input remains on the native text path in this
+mode for keyboard layouts that use AltGr.
 
 When an application enables xterm `modifyOtherKeys` level 2 (`CSI > 4 ; 2 m`)
 and Kitty keyboard mode is not negotiated, keys whose legacy encoding loses a
@@ -106,14 +108,18 @@ such as Control+Shift+E apart from Control+E.
 
 Browsers do not expose every native keyboard field. WTerm uses `KeyboardEvent.code` for functional and modifier identity, `KeyboardEvent.key` for text, and reports shifted alternates when available. It does not invent a base-layout alternate, synthesize missing release events, or retain associated text beyond the current press.
 
-IME composition displays tentative text at the terminal cursor and sends only
-the committed text to `onData`. If you are viewing scrollback when composition
-starts, WTerm returns to the live viewport so the browser's candidate window
-appears by the current input.
+Except on touch-first devices, IME composition displays tentative text at the
+terminal cursor and sends only the committed text to `onData`. If you are
+viewing scrollback when composition starts, WTerm returns to the live viewport
+so the browser's candidate window appears by the current input.
 
 On touch-first devices, the transparent input target stays at the cursor for
 soft-keyboard focus and the native paste menu. Holding Backspace sends repeated
-deletions, and pasted text follows the application's bracketed-paste mode.
+deletions, and pasted text follows the application's bracketed-paste mode. Soft
+keyboards compose ordinary words and rewrite them on space or Enter, so the
+input target keeps what the keyboard typed and WTerm sends each change as it
+happens: a correction arrives as deletions followed by the new text, and a
+recomposed word is not sent twice.
 
 Application-provided OSC 8 hyperlinks render as native anchors across both the active viewport and scrollback. Only absolute HTTP and HTTPS URIs become clickable; invalid, relative, and executable schemes remain ordinary terminal text.
 
