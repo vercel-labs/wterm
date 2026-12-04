@@ -24,6 +24,12 @@ import {
 const DEFAULT_COLOR = 256;
 const DEFAULT_FG_CSS = "var(--term-app-fg, var(--term-fg))";
 const DEFAULT_BG_CSS = "var(--term-app-bg, var(--term-bg))";
+// The part of a block element its glyph leaves empty on the default
+// background. A host can make only that part transparent; text drawn in the
+// default background color, such as inverse cells and the text under a block
+// cursor, keeps --term-bg.
+const DEFAULT_BLOCK_BG_CSS =
+  "var(--term-app-bg, var(--term-block-bg, var(--term-bg)))";
 const FLAG_BOLD = 0x01;
 const FLAG_DIM = 0x02;
 const FLAG_ITALIC = 0x04;
@@ -319,16 +325,11 @@ function getBlockBackground(cp: number, fg: string, bg: string): string {
       if (!q) return fg;
       const [tl, tr, bl, br] = q;
       if (tl && tr && bl && br) return fg;
-      const layers: string[] = [];
-      const POS = ["0 0", "100% 0", "0 100%", "100% 100%"];
-      q.forEach((filled, i) => {
-        if (filled)
-          layers.push(
-            `linear-gradient(${fg},${fg}) ${POS[i]}/50% 50% no-repeat`,
-          );
-      });
-      layers.push(bg);
-      return layers.join(",");
+      // One layer over the whole cell: 50% tiles leave the far edges of the
+      // cell partly uncovered when it is a fractional number of device pixels,
+      // which shows the background through beside a filled quadrant.
+      const layer = (filled: boolean) => (filled ? fg : "transparent");
+      return `conic-gradient(${layer(tr)} 0 25%,${layer(br)} 0 50%,${layer(bl)} 0 75%,${layer(tl)} 0),${bg}`;
     }
   }
 }
@@ -404,9 +405,12 @@ function addBoxStyles(
       if (arms.includes("r"))
         selected.push(["right center", `${horizontalLength} ${stroke}`]);
     }
+    // terminal.css paints these strokes on the cell's ::before layer, which
+    // overhangs the cell by a pixel so that cells at fractional offsets still
+    // meet without a seam.
     BOX_STYLES[Number(codepoint)] = {
       className,
-      style: `background-image:${selected.map(() => "linear-gradient(currentColor,currentColor)").join(",")};background-position:${selected.map(([position]) => position).join(",")};background-size:${selected.map(([, size]) => size).join(",")};background-repeat:no-repeat;`,
+      style: `--term-box-image:${selected.map(() => "linear-gradient(currentColor,currentColor)").join(",")};--term-box-position:${selected.map(([position]) => position).join(",")};--term-box-size:${selected.map(([, size]) => size).join(",")};`,
     };
   }
 }
@@ -556,8 +560,9 @@ export class Renderer {
   }
 
   /**
-   * Sizes the live-row color canvas to the grid. Cell edges sit on whole CSS
-   * pixels, matching where the browser paints DOM cell backgrounds.
+   * Sizes the live-row color canvas to the grid and rounds column edges to
+   * whole CSS pixels. A row holding a block the canvas cannot paint is drawn
+   * in DOM cells instead, where the browser snaps every edge itself.
    */
   private syncCellCanvas(viewport?: RenderViewport): boolean {
     const rowHeight = viewport?.rowHeight ?? 0;
@@ -664,12 +669,17 @@ export class Renderer {
     );
   }
 
+  /**
+   * Writes one row as parts. A block the canvas cannot paint sends the whole
+   * row to the DOM, so the browser snaps every edge in it the same way.
+   */
   private _buildRowContent(
     rowEl: HTMLDivElement,
     getCell: (col: number) => CellData,
     lineLen: number,
     cursorCol: number,
     rowIndex: number,
+    forceDom = false,
   ): void {
     // Each part is one direct child: a cell span, text run, or complete link.
     // Keeping their boundaries lets a redraw preserve unchanged Unicode cells.
@@ -708,6 +718,11 @@ export class Renderer {
       canvasTop.fill(0);
       canvasBottom.fill(0);
     }
+    // The canvas rounds column edges to whole CSS pixels, while the browser
+    // rounds the DOM cells of a block row to device pixels. Mixing the two in
+    // one row leaves a seam beside the block at a fractional cell width, so a
+    // forced row keeps its canvas band cleared and draws everything as cells.
+    const canvasCells = canvasTop && !forceDom ? canvasTop : null;
     let canvasUsed = false;
     let canvasText = "";
     let canvasCols = 0;
@@ -792,9 +807,10 @@ export class Renderer {
       const width = inBounds ? (cell.width ?? 1) : 1;
       const cellLinkKey = inBounds ? linkIdentity(cell) : "";
       const cellLinkUri = inBounds ? cell.linkUri : undefined;
+      const block = inBounds && cp >= 0x2580 && cp <= 0x259f;
 
       if (
-        canvasTop &&
+        canvasCells &&
         inBounds &&
         width === 1 &&
         col !== cursorCol &&
@@ -815,7 +831,7 @@ export class Renderer {
           (cp === 0x2588 || background !== undefined)
         ) {
           flushRun(col);
-          canvasTop[col] = cp === 0x2584 ? background! : foreground;
+          canvasCells[col] = cp === 0x2584 ? background! : foreground;
           canvasBottom[col] = cp === 0x2580 ? background! : foreground;
           canvasUsed = true;
           const text = cell.chars ?? String.fromCodePoint(cp);
@@ -827,18 +843,31 @@ export class Renderer {
           continue;
         }
       }
+      // The blocks left over (quadrants, partial blocks, and any the canvas
+      // skips) paint gradients the canvas cannot reproduce, so hand the row to
+      // the DOM as a whole rather than mixing snapped and rounded edges in it.
+      if (canvasCells && block && width !== 0) {
+        return this._buildRowContent(
+          rowEl,
+          getCell,
+          lineLen,
+          cursorCol,
+          rowIndex,
+          true,
+        );
+      }
       const canvasBackground =
-        canvasTop &&
+        canvasCells &&
         inBounds &&
         width === 1 &&
         col !== cursorCol &&
         !cellLinkKey &&
         !(cell.flags & (FLAG_DIM | FLAG_INVISIBLE)) &&
-        !(cp >= 0x2580 && cp <= 0x259f)
+        !block
           ? cellBackgroundPixel(cell)
           : undefined;
-      if (canvasTop && canvasBackground !== undefined) {
-        canvasTop[col] = canvasBackground;
+      if (canvasCells && canvasBackground !== undefined) {
+        canvasCells[col] = canvasBackground;
         canvasBottom[col] = canvasBackground;
         canvasUsed = true;
       }
@@ -946,7 +975,7 @@ export class Renderer {
         continue;
       }
 
-      if (inBounds && cp >= 0x2580 && cp <= 0x259f) {
+      if (block) {
         flushRun(col);
         const ch = cell.chars ?? String.fromCodePoint(cp);
         recordText(ch, col);
@@ -959,7 +988,11 @@ export class Renderer {
           cell.bgRgb,
         );
         const cls = col === cursorCol ? "term-block term-cursor" : "term-block";
-        const bg = getBlockBackground(cp, colors.fg, colors.bg);
+        const bg = getBlockBackground(
+          cp,
+          colors.fg,
+          colors.bg === DEFAULT_BG_CSS ? DEFAULT_BLOCK_BG_CSS : colors.bg,
+        );
         const style =
           buildCellStyle(cell) + `color:${colors.fg};background:${bg};`;
         appendStyledSpan(
