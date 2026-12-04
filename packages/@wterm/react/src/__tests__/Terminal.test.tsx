@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import React, { createRef } from "react";
+import type { WTerm } from "@wterm/dom";
 import type { TerminalHandle } from "../Terminal.js";
 import { useTerminal } from "../useTerminal.js";
 
@@ -242,6 +243,102 @@ describe("Terminal component", () => {
     expect(instance.destroy).toHaveBeenCalled();
   });
 
+  it("mounts and unmounts in StrictMode without React ref warnings", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { unmount } = render(
+        <React.StrictMode>
+          <Terminal />
+        </React.StrictMode>,
+      );
+      await act(async () => {});
+      unmount();
+      // React 18 warns once when a host element receives a ref it does not
+      // expect; a clean mount and teardown says the ref contract holds there.
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("ignores an in-flight init that settles after unmount", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    let settle!: (error: Error) => void;
+    (WTerm as any).mockImplementationOnce(function (
+      this: any,
+      el: HTMLElement,
+    ) {
+      this.element = el;
+      this.bridge = null;
+      this.onData = null;
+      this.onBinary = null;
+      this.write = vi.fn();
+      this.resize = vi.fn();
+      this.focus = vi.fn();
+      this.destroy = vi.fn();
+      this.setOutputAnnouncements = vi.fn();
+      this.setRenderingPaused = vi.fn();
+      this.setWebMCP = vi.fn();
+      this.init = vi.fn(
+        () => new Promise((_resolve, reject) => (settle = reject)),
+      );
+      lastWTermInstance = this;
+    });
+
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = render(
+      <Terminal onReady={onReady} onError={onError} />,
+    );
+    const instance = lastWTermInstance;
+    unmount();
+    expect(instance.destroy).toHaveBeenCalled();
+
+    settle(new Error("initialization finished too late"));
+    await act(async () => {});
+    expect(onReady).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("keeps one terminal after the StrictMode setup and cleanup cycle", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    const onReady = vi.fn();
+    const { unmount } = render(
+      <React.StrictMode>
+        <Terminal onReady={onReady} />
+      </React.StrictMode>,
+    );
+    await act(async () => {});
+
+    const instances = vi.mocked(WTerm).mock.instances as any[];
+    expect(instances).toHaveLength(2);
+    expect(instances[0].destroy).toHaveBeenCalledTimes(1);
+    expect(instances[1].destroy).not.toHaveBeenCalled();
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledWith(instances[1]);
+
+    unmount();
+    expect(instances[1].destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rebuilds the terminal when a lifecycle prop changes", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    const { rerender } = render(<Terminal wasmUrl="/first.wasm" />);
+    const first = lastWTermInstance;
+
+    rerender(<Terminal wasmUrl="/second.wasm" />);
+    expect(lastWTermInstance).not.toBe(first);
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(WTerm)).toHaveBeenCalledTimes(2);
+  });
+
   it("exposes imperative handle via ref", async () => {
     const ref = createRef<TerminalHandle>();
     const Terminal = (await import("../Terminal.js")).default;
@@ -252,6 +349,28 @@ describe("Terminal component", () => {
     expect(typeof ref.current!.write).toBe("function");
     expect(typeof ref.current!.resize).toBe("function");
     expect(typeof ref.current!.focus).toBe("function");
+  });
+
+  it("attaches a forwarded callback ref to a live terminal", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const instancesAtAttach: (WTerm | null)[] = [];
+    const handles: TerminalHandle[] = [];
+    render(
+      <Terminal
+        ref={(handle) => {
+          if (!handle) return;
+          handles.push(handle);
+          instancesAtAttach.push(handle.instance);
+          handle.write("REF_INIT");
+        }}
+      />,
+    );
+
+    expect(handles.length).toBeGreaterThan(0);
+    expect(instancesAtAttach[0]).not.toBeNull();
+    expect(instancesAtAttach[0]).toBe(lastWTermInstance);
+    expect(lastWTermInstance.write).toHaveBeenCalledWith("REF_INIT");
+    expect(handles[0].instance).toBe(lastWTermInstance);
   });
 
   it("delegates write through imperative handle", async () => {

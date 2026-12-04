@@ -1,6 +1,5 @@
 import {
   useRef,
-  useCallback,
   useImperativeHandle,
   useLayoutEffect,
   forwardRef,
@@ -132,6 +131,90 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   autoResizeRef.current = autoResize;
   latestSizeRef.current = { cols, rows };
 
+  // React 18 ignores cleanup functions returned by callback refs and calls the
+  // ref with null, so the terminal lifecycle lives in a layout effect that both
+  // React majors run on unmount. The ref only tracks the host element.
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Re-run when the WASM source, image sizing or renderer change.
+  //
+  // This effect is declared before useImperativeHandle on purpose: React runs
+  // layout effects in declaration order, and the host ref is attached before
+  // any of them run. Creating the terminal first means a forwarded callback ref
+  // (ref={(handle) => ...}) is attached to a handle whose instance is already
+  // live, so it can write on attach instead of dropping the data.
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const wt = new WTerm(el, {
+      cols,
+      rows,
+      core,
+      wasmUrl,
+      autoResize: autoResizeRef.current,
+      maxImageWidth,
+      maxImageHeight,
+      renderer,
+      cursorBlink,
+      announceOutput,
+      renderingPaused,
+      scrollbackLines,
+      webmcp,
+      debug,
+      onData: callbacksRef.current.onData
+        ? (data: string) => callbacksRef.current.onData?.(data)
+        : undefined,
+      onBinary: callbacksRef.current.onBinary
+        ? (data: Uint8Array) => callbacksRef.current.onBinary?.(data)
+        : undefined,
+      onTitle: (title: string) => callbacksRef.current.onTitle?.(title),
+      onWorkingDirectory: (uri: string) =>
+        callbacksRef.current.onWorkingDirectory?.(uri),
+      onBell: (count: number) => callbacksRef.current.onBell?.(count),
+      onClipboardWrite: (text: string) =>
+        callbacksRef.current.onClipboardWrite?.(text),
+      onShellIntegration: (state: ShellIntegrationState) =>
+        callbacksRef.current.onShellIntegration?.(state),
+      onResize: (c: number, r: number) => callbacksRef.current.onResize?.(c, r),
+    });
+
+    wtermRef.current = wt;
+    requestedSizeRef.current = { cols, rows };
+    let live = true;
+
+    wt.init()
+      .then(() => {
+        if (!live) return;
+        const requested = latestSizeRef.current;
+        if (
+          !autoResizeRef.current &&
+          (requestedSizeRef.current.cols !== requested.cols ||
+            requestedSizeRef.current.rows !== requested.rows)
+        ) {
+          wt.resize(requested.cols, requested.rows);
+          requestedSizeRef.current = requested;
+        }
+        callbacksRef.current.onReady?.(wt);
+      })
+      .catch((err: unknown) => {
+        if (!live) return;
+        if (callbacksRef.current.onError) {
+          callbacksRef.current.onError(err);
+        } else {
+          console.error(err);
+        }
+      });
+
+    return () => {
+      live = false;
+      if (wtermRef.current === wt) wtermRef.current = null;
+      wt.destroy();
+    };
+    // Only the constructor inputs matter; props are synced to the live instance.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [core, wasmUrl, maxImageWidth, maxImageHeight, renderer]);
+
   useImperativeHandle(ref, () => ({
     write(data: string | Uint8Array) {
       wtermRef.current?.write(data);
@@ -146,80 +229,6 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
       return wtermRef.current;
     },
   }));
-
-  // React 19 callback ref with cleanup — replaces useEffect for
-  // imperative, non-React library init that requires a DOM element.
-  const containerRef = useCallback(
-    (el: HTMLDivElement | null) => {
-      if (!el) return;
-
-      const wt = new WTerm(el, {
-        cols,
-        rows,
-        core,
-        wasmUrl,
-        autoResize: autoResizeRef.current,
-        maxImageWidth,
-        maxImageHeight,
-        renderer,
-        cursorBlink,
-        announceOutput,
-        renderingPaused,
-        scrollbackLines,
-        webmcp,
-        debug,
-        onData: callbacksRef.current.onData
-          ? (data: string) => callbacksRef.current.onData?.(data)
-          : undefined,
-        onBinary: callbacksRef.current.onBinary
-          ? (data: Uint8Array) => callbacksRef.current.onBinary?.(data)
-          : undefined,
-        onTitle: (title: string) => callbacksRef.current.onTitle?.(title),
-        onWorkingDirectory: (uri: string) =>
-          callbacksRef.current.onWorkingDirectory?.(uri),
-        onBell: (count: number) => callbacksRef.current.onBell?.(count),
-        onClipboardWrite: (text: string) =>
-          callbacksRef.current.onClipboardWrite?.(text),
-        onShellIntegration: (state: ShellIntegrationState) =>
-          callbacksRef.current.onShellIntegration?.(state),
-        onResize: (c: number, r: number) =>
-          callbacksRef.current.onResize?.(c, r),
-      });
-
-      wtermRef.current = wt;
-      requestedSizeRef.current = { cols, rows };
-
-      wt.init()
-        .then(() => {
-          if (wtermRef.current !== wt) return;
-          const requested = latestSizeRef.current;
-          if (
-            !autoResizeRef.current &&
-            (requestedSizeRef.current.cols !== requested.cols ||
-              requestedSizeRef.current.rows !== requested.rows)
-          ) {
-            wt.resize(requested.cols, requested.rows);
-            requestedSizeRef.current = requested;
-          }
-          callbacksRef.current.onReady?.(wt);
-        })
-        .catch((err: unknown) => {
-          if (callbacksRef.current.onError) {
-            callbacksRef.current.onError(err);
-          } else {
-            console.error(err);
-          }
-        });
-
-      return () => {
-        wt.destroy();
-        wtermRef.current = null;
-      };
-    },
-    // Re-run when the WASM source, image sizing or renderer change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [core, wasmUrl, maxImageWidth, maxImageHeight, renderer],
-  );
 
   // Sync props to the existing instance (render-time checks)
   const wt = wtermRef.current;
