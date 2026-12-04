@@ -96,6 +96,24 @@ const COMPOSITION_INPUT_DEDUP_MS = 250;
 const SCROLLBACK_BOTTOM_TOLERANCE = 5;
 // iOS needs a deletable value to keep emitting input events for held Backspace.
 const TOUCH_INPUT_PLACEHOLDER = "\u200b";
+// Soft keyboards rewrite the word they are typing, so the input target keeps
+// what the keyboard typed and each change is sent as a diff. Bounding it at a
+// word boundary keeps that diff small.
+const TOUCH_INPUT_LIMIT = 256;
+// A placeholder deletion can be the keyboard's own trailing-space edit, so
+// wait for the next event before reporting it as a Backspace.
+const TOUCH_DELETE_DELAY = 100;
+
+// A terminal application deletes one code point per Backspace, so deleted text
+// is counted the same way. Grapheme clusters would undercount sequences such
+// as a heart with its variation selector.
+function countCodePoints(text: string): number {
+  return Array.from(text).length;
+}
+
+function isMacPlatform(view: Window | null): boolean {
+  return (view?.navigator ?? navigator).platform.startsWith("Mac");
+}
 
 function isAltGraphTextInput(
   event: KeyboardEvent,
@@ -131,9 +149,17 @@ export class InputHandler {
   private readonly touchPrimary: boolean;
   private composing = false;
   private compositionWidth = 0;
+  // The buffer row (scrollback included) the textarea was last placed on.
+  private placedRow: number | null = null;
   private recentCompositionCommit: { text: string; at: number } | null = null;
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
+  // What the touch input target holds, so each keyboard edit can be sent as a
+  // diff instead of resending the whole word.
+  private touchValue = "";
+  private pendingPlaceholderDelete: ReturnType<typeof setTimeout> | null = null;
+  // Enter is sent when the keyboard's line break arrives, or on keyup if none.
+  private pendingTouchEnter: string | null = null;
   private mouseButtons = 0;
   private lastMouseMotion: {
     mode: number;
@@ -243,8 +269,11 @@ export class InputHandler {
       this.composing = false;
       this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
+      this.flushPlaceholderDelete();
+      this.flushTouchEnter();
       this.hideComposition();
       this.textarea.value = "";
+      this.touchValue = "";
       this.element.classList.remove("focused");
       this.stopMouseCapture();
       this.lastMouseMotion = null;
@@ -308,10 +337,28 @@ export class InputHandler {
   }
 
   syncInputPosition(): void {
-    if (this.composing || this.touchPrimary) this.positionTextarea();
+    if (this.composing || this.touchPrimary || this.placedPastEnd())
+      this.positionTextarea();
+  }
+
+  /**
+   * The textarea stays where it was placed while nothing is typed, but the
+   * buffer can shrink under it (a clear with `ESC[3J`, a TUI redrawing a
+   * shorter transcript, a reflow). Left below the new last row, it holds the
+   * scroll area open past the rows. Reads no layout.
+   */
+  private placedPastEnd(): boolean {
+    const bridge = this.getBridge();
+    return (
+      this.placedRow !== null &&
+      bridge !== null &&
+      this.placedRow >= (bridge.getScrollbackCount?.() ?? 0) + bridge.getRows()
+    );
   }
 
   destroy(): void {
+    this.dropPlaceholderDelete();
+    this.pendingTouchEnter = null;
     this.accessibility.destroy();
     this.textarea.removeEventListener("keydown", this._onKeyDown);
     this.textarea.removeEventListener("keyup", this._onKeyUp);
@@ -339,6 +386,9 @@ export class InputHandler {
   private handleKeyDown(e: KeyboardEvent): void {
     const keyId = e.code || e.key;
     if (e.key !== "Backspace") this.suppressNextTouchDeleteInput = false;
+    if (e.key === "Enter") this.dropPlaceholderDelete();
+    else this.flushPlaceholderDelete();
+    this.flushTouchEnter();
     const physicalModifier = /^(Shift|Control|Alt|Meta)(Left|Right)$/.test(
       e.code,
     );
@@ -443,9 +493,13 @@ export class InputHandler {
       }
     }
     if (!delivered && (e.metaKey || e.ctrlKey) && e.key === "v") {
-      this.suppressedKeyUps.add(keyId);
-      this.textarea.focus();
-      return;
+      // macOS pastes with Cmd+V, so Control+V must reach the application.
+      // Other platforms paste with Control+V and keep the browser shortcut.
+      if (e.metaKey || !isMacPlatform(this.element.ownerDocument.defaultView)) {
+        this.suppressedKeyUps.add(keyId);
+        this.textarea.focus();
+        return;
+      }
     }
     if (!delivered && !kittyOwnsModifier && e.metaKey && !e.ctrlKey) {
       this.suppressedKeyUps.add(keyId);
@@ -475,6 +529,15 @@ export class InputHandler {
       !e.altKey &&
       !e.ctrlKey &&
       !e.metaKey;
+    // A soft keyboard's Enter also inserts a line break into the input target.
+    // Leave that native edit alone and send the press with the line break.
+    const nativeTouchEnter =
+      this.touchPrimary &&
+      e.key === "Enter" &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey;
     if (kittyFlags !== 0) {
       const seq = encodeKittyKey(
         e,
@@ -486,10 +549,14 @@ export class InputHandler {
       if (seq) {
         if (!physicalModifier) this.selectionActions?.clearSelection();
         if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
-        else e.preventDefault();
+        else if (!nativeTouchEnter) {
+          e.preventDefault();
+          this.resetTouchInput();
+        }
         e.stopPropagation();
         this.deliveredKeys.add(keyId);
-        this.onData(seq, physicalModifier);
+        if (nativeTouchEnter) this.pendingTouchEnter = seq;
+        else this.onData(seq, physicalModifier);
       }
       return;
     }
@@ -497,13 +564,18 @@ export class InputHandler {
     if (seq) {
       this.selectionActions?.clearSelection();
       if (nativeTouchDelete) this.suppressNextTouchDeleteInput = true;
-      else e.preventDefault();
+      else if (!nativeTouchEnter) {
+        e.preventDefault();
+        this.resetTouchInput();
+      }
       e.stopPropagation();
-      this.onData(seq);
+      if (nativeTouchEnter) this.pendingTouchEnter = seq;
+      else this.onData(seq);
     }
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
+    if (e.key === "Enter") this.flushTouchEnter();
     const keyId = e.code || e.key;
     this.pressedModifiers.delete(e.code);
     const delivered = this.deliveredKeys.delete(keyId);
@@ -531,12 +603,14 @@ export class InputHandler {
     this.tabExitArmed = false;
     this.recentCompositionCommit = null;
     this.suppressNextTouchDeleteInput = false;
+    this.flushPlaceholderDelete();
     const text = e.clipboardData?.getData("text");
     // Some mobile browsers leave clipboardData empty but insert the paste
     // into the textarea. Let that input event carry the text instead.
     if (!text) return;
     e.preventDefault();
     this.sendPaste(text);
+    this.resetTouchInput();
   }
 
   /** Encode a key press with the rules a physical keydown would use. */
@@ -588,10 +662,10 @@ export class InputHandler {
     this.prepareComposition();
     this.composing = true;
     this.recentCompositionCommit = null;
+    // A touch keyboard's preedit is sent as it changes, and its input target
+    // keeps the placeholder, so leave it in place.
+    if (this.touchPrimary) return;
     this.suppressNextTouchDeleteInput = false;
-    if (this.touchPrimary && this.textarea.value === TOUCH_INPUT_PLACEHOLDER) {
-      this.textarea.value = "";
-    }
     this.positionTextarea();
     const s = this.textarea.style;
     s.opacity = "1";
@@ -603,6 +677,10 @@ export class InputHandler {
   private handleCompositionEnd(e: CompositionEvent): void {
     this.composing = false;
     this.hideComposition();
+    if (this.touchPrimary) {
+      this.syncTouchInput(null);
+      return;
+    }
     this.resetInputValue();
     if (e.data) {
       this.recentCompositionCommit = { text: e.data, at: performance.now() };
@@ -642,6 +720,7 @@ export class InputHandler {
     const cursor = bridge.getCursor();
     const col = Math.max(0, Math.min(cursor.col, bridge.getCols() - 1));
     const row = Math.max(0, Math.min(cursor.row, bridge.getRows() - 1));
+    this.placedRow = (bridge.getScrollbackCount?.() ?? 0) + row;
     const hostRect = this.element.getBoundingClientRect();
     const rowRect = firstRow.getBoundingClientRect();
     const s = this.textarea.style;
@@ -671,9 +750,133 @@ export class InputHandler {
   private resetInputValue(): void {
     this.textarea.value = this.touchPrimary ? TOUCH_INPUT_PLACEHOLDER : "";
     if (this.touchPrimary) this.textarea.setSelectionRange(1, 1);
+    this.touchValue = this.textarea.value;
   }
 
-  private sendTouchDelete(): void {
+  /** Forget what the touch input target typed, after input the terminal sent. */
+  resetTouchInput(): void {
+    this.flushPlaceholderDelete();
+    if (this.touchPrimary && !this.composing) this.resetInputValue();
+  }
+
+  private deferPlaceholderDelete(): void {
+    this.flushPlaceholderDelete();
+    this.pendingPlaceholderDelete = setTimeout(
+      () => this.flushPlaceholderDelete(),
+      TOUCH_DELETE_DELAY,
+    );
+  }
+
+  private flushPlaceholderDelete(): void {
+    if (this.pendingPlaceholderDelete === null) return;
+    this.dropPlaceholderDelete();
+    this.sendTouchDeletes(1);
+  }
+
+  private dropPlaceholderDelete(): void {
+    if (this.pendingPlaceholderDelete === null) return;
+    clearTimeout(this.pendingPlaceholderDelete);
+    this.pendingPlaceholderDelete = null;
+  }
+
+  private flushTouchEnter(): void {
+    const seq = this.pendingTouchEnter;
+    if (!seq) return;
+    this.pendingTouchEnter = null;
+    this.onData(seq);
+    this.resetTouchInput();
+  }
+
+  /**
+   * Send what a soft keyboard changed in the input target since the last
+   * event. Keyboards compose ordinary words and rewrite them before a space or
+   * Enter, so the whole value cannot be sent again; only the edited tail can.
+   */
+  private syncTouchInput(inputType: string | null): void {
+    this.flushPlaceholderDelete();
+    const value = this.textarea.value;
+    const hadPlaceholder = this.touchValue.startsWith(TOUCH_INPUT_PLACEHOLDER);
+    const hasPlaceholder = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
+    const before = hadPlaceholder ? this.touchValue.slice(1) : this.touchValue;
+    const after = hasPlaceholder ? value.slice(1) : value;
+    let common = 0;
+    while (
+      common < before.length &&
+      common < after.length &&
+      before[common] === after[common]
+    )
+      common++;
+    // Never split a surrogate pair: its halves must stay one edit.
+    const lastCommon = before.charCodeAt(common - 1);
+    if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) common--;
+    const removed = before.slice(common);
+    const placeholderDeleted = hadPlaceholder && !hasPlaceholder;
+    let deletes = countCodePoints(removed);
+    // Deleting the placeholder is the keyboard's way to delete one character
+    // of an otherwise empty line.
+    if (deletes === 0 && placeholderDeleted) deletes = 1;
+    let text = after.slice(common);
+    this.touchValue = value;
+    // The keydown already reported this deletion; the input event mirrors it.
+    if (deletes > 0 && this.suppressNextTouchDeleteInput) {
+      deletes--;
+      this.suppressNextTouchDeleteInput = false;
+    }
+    // Enter splits the line at the caret, so the input event carries the line
+    // break followed by text moved after it. The break is the pending Enter,
+    // not part of the text.
+    const lineBreak = text.indexOf("\n");
+    const displaced = text.slice(lineBreak + 1);
+    const keyboardLineBreak =
+      lineBreak !== -1 &&
+      removed.endsWith(displaced) &&
+      (this.pendingTouchEnter !== null ||
+        inputType === "insertLineBreak" ||
+        inputType === "insertParagraph" ||
+        inputType === "insertCompositionText");
+    const pasted =
+      !keyboardLineBreak &&
+      (lineBreak !== -1 ||
+        inputType === "insertFromPaste" ||
+        inputType === "insertFromDrop");
+    let enter: string | null = null;
+    if (keyboardLineBreak) {
+      deletes = Math.max(0, deletes - countCodePoints(displaced));
+      text = text.slice(0, lineBreak);
+      enter = this.pendingTouchEnter ?? "\r";
+      this.pendingTouchEnter = null;
+    }
+    // Some keyboards delete the placeholder as their own trailing-space edit.
+    // Wait for the next event before reporting it as a Backspace.
+    if (deletes === 1 && placeholderDeleted && !removed && !text)
+      this.deferPlaceholderDelete();
+    else if (deletes > 0) this.sendTouchDeletes(deletes);
+    if (text) {
+      if (pasted) this.sendPaste(text);
+      else {
+        this.selectionActions?.clearSelection();
+        this.onData(text);
+      }
+    }
+    if (enter) this.onData(enter);
+    if (this.composing) return;
+    this.suppressNextTouchDeleteInput = false;
+    // Keep the typed text as the base for the next diff, but start over once
+    // the line is submitted or the word has grown long.
+    if (
+      value.includes("\n") ||
+      (value.length > TOUCH_INPUT_LIMIT && /\s$/.test(value))
+    )
+      this.resetInputValue();
+    else if (!hasPlaceholder) {
+      const caret = this.textarea.selectionStart;
+      this.textarea.value = TOUCH_INPUT_PLACEHOLDER + value;
+      this.textarea.setSelectionRange(caret + 1, caret + 1);
+      this.touchValue = this.textarea.value;
+    }
+  }
+
+  private sendTouchDeletes(count: number): void {
     this.selectionActions?.clearSelection();
     const bridge = this.getBridge();
     const flags = bridge?.kittyKeyboardFlags?.() ?? 0;
@@ -689,33 +892,24 @@ export class InputHandler {
           bridge?.cursorKeysApp?.() ?? false,
         )
       : "\x7f";
-    if (seq) this.onData(seq);
+    if (seq) this.onData(seq.repeat(count));
   }
 
   private handleInput(event: Event): void {
     this.tabExitArmed = false;
+    const inputType = (event as InputEvent).inputType ?? null;
+    if (this.touchPrimary) {
+      this.syncTouchInput(inputType);
+      return;
+    }
     if (this.composing) {
       this.sizeComposition();
       return;
     }
-    const inputType = (event as InputEvent).inputType;
-    const rawValue = this.textarea.value;
-    const value =
-      this.touchPrimary && rawValue.startsWith(TOUCH_INPUT_PLACEHOLDER)
-        ? rawValue.slice(TOUCH_INPUT_PLACEHOLDER.length)
-        : rawValue;
+    const value = this.textarea.value;
     this.resetInputValue();
     const recent = this.recentCompositionCommit;
     this.recentCompositionCommit = null;
-    if (this.touchPrimary && inputType === "deleteContentBackward") {
-      if (this.suppressNextTouchDeleteInput) {
-        this.suppressNextTouchDeleteInput = false;
-      } else {
-        this.sendTouchDelete();
-      }
-      return;
-    }
-    this.suppressNextTouchDeleteInput = false;
     if (!value) return;
     // Some browsers emit the committed text again as an ordinary input
     // event immediately after compositionend, with varying inputType values.
