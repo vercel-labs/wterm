@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WasmBridge } from "@wterm/core";
 import { GhosttyCore } from "../../../ghostty/src/ghostty-core.js";
 import { WTerm } from "../wterm.js";
 
@@ -368,6 +369,70 @@ describe("terminal selection text", () => {
     expect(element.querySelectorAll(".term-row").length).toBeLessThan(200);
     expect(term.getSelectionText()).toBeNull();
     expect(copy().event.defaultPrevented).toBe(false);
+  });
+
+  it("copies wrapped history between two mounted selection endpoints", async () => {
+    Object.defineProperty(element, "clientHeight", { value: 68 });
+    Object.defineProperty(element, "scrollHeight", {
+      get: () => (core.getScrollbackCount() + core.getRows()) * 17,
+    });
+    const lines = Array.from(
+      { length: 100 },
+      (_, index) => `a${index} bcdefghij`,
+    );
+    await write([...lines, "end"].join("\r\n"));
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event("scroll"));
+    await vi.runAllTimersAsync();
+
+    const mounted = element.querySelectorAll(".term-row");
+    expect(mounted.length).toBeLessThan(
+      core.getScrollbackCount() + core.getRows(),
+    );
+    select(0, 1, mounted.length - 1, 2);
+    const expected = [lines[0].slice(1), ...lines.slice(1), "en"].join("\n");
+    expect(copy().clipboardData.setData).toHaveBeenCalledExactlyOnceWith(
+      "text/plain",
+      expected,
+    );
+    expect(element.querySelectorAll(".term-row")).toHaveLength(mounted.length);
+  });
+
+  it("clips virtualized history to the mounted selection width after resize", async () => {
+    term.destroy();
+    const bridge = await WasmBridge.load();
+    term = new WTerm(element, {
+      core: bridge,
+      cols: 6,
+      rows: 4,
+      autoResize: false,
+    });
+    await term.init();
+    Object.defineProperty(element, "clientHeight", { value: 68 });
+    Object.defineProperty(element, "scrollHeight", {
+      get: () => (bridge.getScrollbackCount() + bridge.getRows()) * 17,
+    });
+    await write("abcdef\r\nabc界!\r\n".repeat(30) + "end");
+    // Resizing in the alternate screen leaves primary history unreflowed.
+    await write("\x1b[?1049h");
+    term.resize(4, 4);
+    await write("\x1b[?1049l");
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event("scroll"));
+    await vi.runAllTimersAsync();
+
+    const mounted = element.querySelectorAll(".term-row");
+    expect(mounted.length).toBeLessThan(
+      bridge.getScrollbackCount() + bridge.getRows(),
+    );
+    expect(bridge.getScrollbackLineLen(20)).toBe(6);
+    select(0, 0, mounted.length - 1, 2);
+    const { event, clipboardData } = copy();
+    expect(event.defaultPrevented).toBe(true);
+    expect(clipboardData.setData).toHaveBeenCalledExactlyOnceWith(
+      "text/plain",
+      "abcd\nabc\n".repeat(30) + "en",
+    );
   });
 
   it("owns a wrap snapshot even when a custom core reuses a metadata object", async () => {
