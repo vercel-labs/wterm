@@ -131,27 +131,18 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   autoResizeRef.current = autoResize;
   latestSizeRef.current = { cols, rows };
 
-  useImperativeHandle(ref, () => ({
-    write(data: string | Uint8Array) {
-      wtermRef.current?.write(data);
-    },
-    resize(c: number, r: number) {
-      wtermRef.current?.resize(c, r);
-    },
-    focus() {
-      wtermRef.current?.focus();
-    },
-    get instance() {
-      return wtermRef.current;
-    },
-  }));
-
   // React 18 ignores cleanup functions returned by callback refs and calls the
   // ref with null, so the terminal lifecycle lives in a layout effect that both
   // React majors run on unmount. The ref only tracks the host element.
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   // Re-run when the WASM source, image sizing or renderer change.
+  //
+  // This effect is declared before useImperativeHandle on purpose: React runs
+  // layout effects in declaration order, and the host ref is attached before
+  // any of them run. Creating the terminal first means a forwarded callback ref
+  // (ref={(handle) => ...}) is attached to a handle whose instance is already
+  // live, so it can write on attach instead of dropping the data.
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -223,6 +214,21 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
     // Only the constructor inputs matter; props are synced to the live instance.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [core, wasmUrl, maxImageWidth, maxImageHeight, renderer]);
+
+  useImperativeHandle(ref, () => ({
+    write(data: string | Uint8Array) {
+      wtermRef.current?.write(data);
+    },
+    resize(c: number, r: number) {
+      wtermRef.current?.resize(c, r);
+    },
+    focus() {
+      wtermRef.current?.focus();
+    },
+    get instance() {
+      return wtermRef.current;
+    },
+  }));
 
   // Sync props to the existing instance (render-time checks)
   const wt = wtermRef.current;

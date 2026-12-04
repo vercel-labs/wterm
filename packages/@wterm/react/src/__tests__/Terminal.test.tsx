@@ -1,24 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import React, { createRef } from "react";
+import type { WTerm } from "@wterm/dom";
 import type { TerminalHandle } from "../Terminal.js";
 import { useTerminal } from "../useTerminal.js";
 
 let lastWTermInstance: any = null;
-
-/**
- * The ref React attached to a host element. React 18 ignores cleanup functions
- * returned by callback refs, so the component must not depend on them.
- */
-function hostRef(el: Element): unknown {
-  const key = Object.keys(el).find((name) => name.startsWith("__reactProps$"));
-  const props = key ? (el as any)[key] : null;
-  if (props && "ref" in props) return props.ref;
-  const fiberKey = Object.keys(el).find((name) =>
-    name.startsWith("__reactFiber$"),
-  );
-  return fiberKey ? (el as any)[fiberKey]?.memoizedProps?.ref : null;
-}
 
 vi.mock("@wterm/dom", () => {
   const mockWTerm = vi.fn().mockImplementation(function (
@@ -256,12 +243,26 @@ describe("Terminal component", () => {
     expect(instance.destroy).toHaveBeenCalled();
   });
 
-  it("does not depend on callback ref cleanup, which React 18 ignores", async () => {
-    const { container } = await renderTerminal();
-    const host = container.querySelector("[role='group']") as HTMLElement;
-    const ref = hostRef(host);
-    expect(ref).not.toBeInstanceOf(Function);
-    expect(ref).toMatchObject({ current: host });
+  it("mounts and unmounts in StrictMode without React ref warnings", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { unmount } = render(
+        <React.StrictMode>
+          <Terminal />
+        </React.StrictMode>,
+      );
+      await act(async () => {});
+      unmount();
+      // React 18 warns once when a host element receives a ref it does not
+      // expect; a clean mount and teardown says the ref contract holds there.
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it("ignores an in-flight init that settles after unmount", async () => {
@@ -348,6 +349,28 @@ describe("Terminal component", () => {
     expect(typeof ref.current!.write).toBe("function");
     expect(typeof ref.current!.resize).toBe("function");
     expect(typeof ref.current!.focus).toBe("function");
+  });
+
+  it("attaches a forwarded callback ref to a live terminal", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const instancesAtAttach: (WTerm | null)[] = [];
+    const handles: TerminalHandle[] = [];
+    render(
+      <Terminal
+        ref={(handle) => {
+          if (!handle) return;
+          handles.push(handle);
+          instancesAtAttach.push(handle.instance);
+          handle.write("REF_INIT");
+        }}
+      />,
+    );
+
+    expect(handles.length).toBeGreaterThan(0);
+    expect(instancesAtAttach[0]).not.toBeNull();
+    expect(instancesAtAttach[0]).toBe(lastWTermInstance);
+    expect(lastWTermInstance.write).toHaveBeenCalledWith("REF_INIT");
+    expect(handles[0].instance).toBe(lastWTermInstance);
   });
 
   it("delegates write through imperative handle", async () => {
