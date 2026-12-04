@@ -6,6 +6,20 @@ import { useTerminal } from "../useTerminal.js";
 
 let lastWTermInstance: any = null;
 
+/**
+ * The ref React attached to a host element. React 18 ignores cleanup functions
+ * returned by callback refs, so the component must not depend on them.
+ */
+function hostRef(el: Element): unknown {
+  const key = Object.keys(el).find((name) => name.startsWith("__reactProps$"));
+  const props = key ? (el as any)[key] : null;
+  if (props && "ref" in props) return props.ref;
+  const fiberKey = Object.keys(el).find((name) =>
+    name.startsWith("__reactFiber$"),
+  );
+  return fiberKey ? (el as any)[fiberKey]?.memoizedProps?.ref : null;
+}
+
 vi.mock("@wterm/dom", () => {
   const mockWTerm = vi.fn().mockImplementation(function (
     this: any,
@@ -240,6 +254,88 @@ describe("Terminal component", () => {
     const instance = lastWTermInstance;
     unmount();
     expect(instance.destroy).toHaveBeenCalled();
+  });
+
+  it("does not depend on callback ref cleanup, which React 18 ignores", async () => {
+    const { container } = await renderTerminal();
+    const host = container.querySelector("[role='group']") as HTMLElement;
+    const ref = hostRef(host);
+    expect(ref).not.toBeInstanceOf(Function);
+    expect(ref).toMatchObject({ current: host });
+  });
+
+  it("ignores an in-flight init that settles after unmount", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    let settle!: (error: Error) => void;
+    (WTerm as any).mockImplementationOnce(function (
+      this: any,
+      el: HTMLElement,
+    ) {
+      this.element = el;
+      this.bridge = null;
+      this.onData = null;
+      this.onBinary = null;
+      this.write = vi.fn();
+      this.resize = vi.fn();
+      this.focus = vi.fn();
+      this.destroy = vi.fn();
+      this.setOutputAnnouncements = vi.fn();
+      this.setRenderingPaused = vi.fn();
+      this.setWebMCP = vi.fn();
+      this.init = vi.fn(
+        () => new Promise((_resolve, reject) => (settle = reject)),
+      );
+      lastWTermInstance = this;
+    });
+
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = render(
+      <Terminal onReady={onReady} onError={onError} />,
+    );
+    const instance = lastWTermInstance;
+    unmount();
+    expect(instance.destroy).toHaveBeenCalled();
+
+    settle(new Error("initialization finished too late"));
+    await act(async () => {});
+    expect(onReady).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("keeps one terminal after the StrictMode setup and cleanup cycle", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    const onReady = vi.fn();
+    const { unmount } = render(
+      <React.StrictMode>
+        <Terminal onReady={onReady} />
+      </React.StrictMode>,
+    );
+    await act(async () => {});
+
+    const instances = vi.mocked(WTerm).mock.instances as any[];
+    expect(instances).toHaveLength(2);
+    expect(instances[0].destroy).toHaveBeenCalledTimes(1);
+    expect(instances[1].destroy).not.toHaveBeenCalled();
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledWith(instances[1]);
+
+    unmount();
+    expect(instances[1].destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rebuilds the terminal when a lifecycle prop changes", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { WTerm } = await import("@wterm/dom");
+    const { rerender } = render(<Terminal wasmUrl="/first.wasm" />);
+    const first = lastWTermInstance;
+
+    rerender(<Terminal wasmUrl="/second.wasm" />);
+    expect(lastWTermInstance).not.toBe(first);
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(WTerm)).toHaveBeenCalledTimes(2);
   });
 
   it("exposes imperative handle via ref", async () => {
