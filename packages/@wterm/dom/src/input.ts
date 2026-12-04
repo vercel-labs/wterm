@@ -154,6 +154,9 @@ export class InputHandler {
   private recentCompositionCommit: { text: string; at: number } | null = null;
   // The first native deletion mirrors the Backspace already sent on keydown.
   private suppressNextTouchDeleteInput = false;
+  // Some browsers leave clipboardData empty and insert the paste themselves, so
+  // the next edit of the input target is the paste, whatever it reports.
+  private pendingNativePaste = false;
   // What the touch input target holds, so each keyboard edit can be sent as a
   // diff instead of resending the whole word.
   private touchValue = "";
@@ -258,6 +261,7 @@ export class InputHandler {
     this._onFocus = () => {
       if (this.focused) return;
       this.focused = true;
+      this.pendingNativePaste = false;
       if (this.touchPrimary && !this.textarea.value) this.resetInputValue();
       this.positionTextarea();
       this.element.classList.add("focused");
@@ -267,6 +271,7 @@ export class InputHandler {
       this.tabExitArmed = false;
       this.focused = false;
       this.composing = false;
+      this.pendingNativePaste = false;
       this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
       this.flushPlaceholderDelete();
@@ -385,6 +390,8 @@ export class InputHandler {
 
   private handleKeyDown(e: KeyboardEvent): void {
     const keyId = e.code || e.key;
+    // A key press replaces whatever the browser was inserting on its own.
+    this.pendingNativePaste = false;
     if (e.key !== "Backspace") this.suppressNextTouchDeleteInput = false;
     if (e.key === "Enter") this.dropPlaceholderDelete();
     else this.flushPlaceholderDelete();
@@ -607,7 +614,11 @@ export class InputHandler {
     const text = e.clipboardData?.getData("text");
     // Some mobile browsers leave clipboardData empty but insert the paste
     // into the textarea. Let that input event carry the text instead.
-    if (!text) return;
+    if (!text) {
+      this.pendingNativePaste = true;
+      return;
+    }
+    this.pendingNativePaste = false;
     e.preventDefault();
     this.sendPaste(text);
     this.resetTouchInput();
@@ -677,6 +688,9 @@ export class InputHandler {
   private handleCompositionEnd(e: CompositionEvent): void {
     this.composing = false;
     this.hideComposition();
+    // A paste the browser is inserting itself arrives as the next input event,
+    // and only that event may consume the pending native paste.
+    if (this.pendingNativePaste) return;
     if (this.touchPrimary) {
       this.syncTouchInput(null);
       return;
@@ -748,6 +762,7 @@ export class InputHandler {
   }
 
   private resetInputValue(): void {
+    this.pendingNativePaste = false;
     this.textarea.value = this.touchPrimary ? TOUCH_INPUT_PLACEHOLDER : "";
     if (this.touchPrimary) this.textarea.setSelectionRange(1, 1);
     this.touchValue = this.textarea.value;
@@ -755,6 +770,7 @@ export class InputHandler {
 
   /** Forget what the touch input target typed, after input the terminal sent. */
   resetTouchInput(): void {
+    this.pendingNativePaste = false;
     this.flushPlaceholderDelete();
     if (this.touchPrimary && !this.composing) this.resetInputValue();
   }
@@ -793,12 +809,20 @@ export class InputHandler {
    * Enter, so the whole value cannot be sent again; only the edited tail can.
    */
   private syncTouchInput(inputType: string | null): void {
-    this.flushPlaceholderDelete();
+    // A paste whose clipboardData was unavailable reaches this handler as the
+    // browser's own edit of the input target. Everything it added is paste
+    // data, whatever inputType claims.
+    const nativePaste = this.pendingNativePaste;
+    this.pendingNativePaste = false;
     const value = this.textarea.value;
-    const hadPlaceholder = this.touchValue.startsWith(TOUCH_INPUT_PLACEHOLDER);
-    const hasPlaceholder = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
-    const before = hadPlaceholder ? this.touchValue.slice(1) : this.touchValue;
-    const after = hasPlaceholder ? value.slice(1) : value;
+    // A keyboard can insert characters before the placeholder, leaving it in
+    // the middle of the value (Enter at offset 0 turns "\u200b" into
+    // "\n\u200b"), so the sentinel is stripped wherever it sits.
+    const placeholderLeading = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
+    const placeholderPresent = value.includes(TOUCH_INPUT_PLACEHOLDER);
+    const hadPlaceholder = this.touchValue.includes(TOUCH_INPUT_PLACEHOLDER);
+    const before = this.touchValue.split(TOUCH_INPUT_PLACEHOLDER).join("");
+    const after = value.split(TOUCH_INPUT_PLACEHOLDER).join("");
     let common = 0;
     while (
       common < before.length &&
@@ -810,7 +834,7 @@ export class InputHandler {
     const lastCommon = before.charCodeAt(common - 1);
     if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) common--;
     const removed = before.slice(common);
-    const placeholderDeleted = hadPlaceholder && !hasPlaceholder;
+    const placeholderDeleted = hadPlaceholder && !placeholderPresent;
     let deletes = countCodePoints(removed);
     // Deleting the placeholder is the keyboard's way to delete one character
     // of an otherwise empty line. Replacing it with text is an insertion:
@@ -829,6 +853,7 @@ export class InputHandler {
     const lineBreak = text.indexOf("\n");
     const displaced = text.slice(lineBreak + 1);
     const keyboardLineBreak =
+      !nativePaste &&
       lineBreak !== -1 &&
       removed.endsWith(displaced) &&
       (this.pendingTouchEnter !== null ||
@@ -836,10 +861,11 @@ export class InputHandler {
         inputType === "insertParagraph" ||
         inputType === "insertCompositionText");
     const pasted =
-      !keyboardLineBreak &&
-      (lineBreak !== -1 ||
-        inputType === "insertFromPaste" ||
-        inputType === "insertFromDrop");
+      nativePaste ||
+      (!keyboardLineBreak &&
+        (lineBreak !== -1 ||
+          inputType === "insertFromPaste" ||
+          inputType === "insertFromDrop"));
     let enter: string | null = null;
     if (keyboardLineBreak) {
       deletes = Math.max(0, deletes - countCodePoints(displaced));
@@ -847,6 +873,11 @@ export class InputHandler {
       enter = this.pendingTouchEnter ?? "\r";
       this.pendingTouchEnter = null;
     }
+    // A queued placeholder deletion is a Backspace the keyboard already made,
+    // but an input-only Enter supersedes that edit: sending the Backspace
+    // first would put "\x7f" in front of the Enter the user asked for.
+    if (enter !== null && !text && deletes === 0) this.dropPlaceholderDelete();
+    else this.flushPlaceholderDelete();
     // Some keyboards delete the placeholder as their own trailing-space edit.
     // Wait for the next event before reporting it as a Backspace.
     if (deletes === 1 && placeholderDeleted && !removed && !text)
@@ -863,28 +894,41 @@ export class InputHandler {
       }
     }
     if (enter) this.onData(enter);
-    if (this.composing) return;
-    this.suppressNextTouchDeleteInput = false;
     // A paste carries its own framing, so it never becomes the base for the
     // next diff: keeping it there would send the pasted text again as ordinary
-    // input when a later edit lands before it.
-    if (deliveredPaste) {
+    // input when a later edit lands before it. The input target starts over
+    // even when the paste interrupts a composition or reports no bytes, so raw
+    // pasted content can never be diffed into a later edit.
+    if (nativePaste || deliveredPaste) {
+      this.finishInterruptedComposition();
+      this.suppressNextTouchDeleteInput = false;
       this.resetInputValue();
       return;
     }
+    if (this.composing) return;
+    this.suppressNextTouchDeleteInput = false;
     // Keep the typed text as the base for the next diff, but start over once
-    // the line is submitted or the word has grown long.
+    // the line is submitted, the placeholder is no longer leading, or the word
+    // has grown long.
     if (
       value.includes("\n") ||
+      (placeholderPresent && !placeholderLeading) ||
       (value.length > TOUCH_INPUT_LIMIT && /\s$/.test(value))
     )
       this.resetInputValue();
-    else if (!hasPlaceholder) {
+    else if (!placeholderLeading) {
       const caret = this.textarea.selectionStart;
       this.textarea.value = TOUCH_INPUT_PLACEHOLDER + value;
       this.textarea.setSelectionRange(caret + 1, caret + 1);
       this.touchValue = this.textarea.value;
     }
+  }
+
+  /** End a composition the browser replaced with a paste. */
+  private finishInterruptedComposition(): void {
+    if (!this.composing) return;
+    this.composing = false;
+    this.hideComposition();
   }
 
   private sendTouchDeletes(count: number): void {
@@ -911,6 +955,16 @@ export class InputHandler {
     const inputType = (event as InputEvent).inputType ?? null;
     if (this.touchPrimary) {
       this.syncTouchInput(inputType);
+      return;
+    }
+    if (this.pendingNativePaste) {
+      // clipboardData was unavailable, so the browser inserted the paste
+      // itself. Send it as a paste and start the input target over.
+      const pastedText = this.textarea.value;
+      this.pendingNativePaste = false;
+      this.finishInterruptedComposition();
+      this.resetInputValue();
+      if (pastedText) this.sendPaste(pastedText);
       return;
     }
     if (this.composing) {

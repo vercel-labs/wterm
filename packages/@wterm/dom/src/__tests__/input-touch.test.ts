@@ -66,6 +66,15 @@ describe("touch input", () => {
     return event;
   }
 
+  function paste(clipboardData?: { getData: () => string }): Event {
+    const event = new Event("paste", { cancelable: true });
+    if (clipboardData) {
+      Object.defineProperty(event, "clipboardData", { value: clipboardData });
+    }
+    textarea.dispatchEvent(event);
+    return event;
+  }
+
   it("keeps a touchable input target at the cursor", () => {
     expect(textarea.style.left).toBe("0px");
     expect(textarea.style.opacity).toBe("1");
@@ -307,6 +316,42 @@ describe("touch input", () => {
     expect(textarea.value).toBe("\u200b");
   });
 
+  it("sends only Enter when the line break lands before the placeholder", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    expect(keydown("Enter").defaultPrevented).toBe(false);
+    edit("\n\u200b", "insertLineBreak");
+    expect(received).toEqual(["\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("sends only Enter for a line break before the placeholder without a key press", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    edit("\n\u200b", "insertLineBreak");
+    expect(received).toEqual(["\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("drops a waiting placeholder deletion before an input-only line break", () => {
+    vi.useFakeTimers();
+    deleteInput();
+    expect(received).toEqual([]);
+    edit("\u200b\n", "insertLineBreak");
+    expect(received).toEqual(["\r"]);
+    vi.advanceTimersByTime(1000);
+    expect(received).toEqual(["\r"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("drops a waiting placeholder deletion before an input-only paragraph break", () => {
+    vi.useFakeTimers();
+    deleteInput();
+    expect(received).toEqual([]);
+    edit("\u200b\n", "insertParagraph");
+    expect(received).toEqual(["\r"]);
+    vi.advanceTimersByTime(1000);
+    expect(received).toEqual(["\r"]);
+  });
+
   it("forgets typed text after a key the terminal handles", () => {
     edit("\u200bgi", "insertText");
     expect(keydown("Tab").defaultPrevented).toBe(true);
@@ -352,6 +397,53 @@ describe("touch input", () => {
     expect(textarea.value).toBe("\u200b");
     edit("\u200bhello", "insertText");
     expect(received).toEqual(["\x1b[200~secret\x1b[201~", "hello"]);
+  });
+
+  it("sends a clipboardData-less paste during composition as a paste and starts over", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    expect(paste().defaultPrevented).toBe(false);
+    edit("\u200bpasted", "insertText");
+    expect(received).toEqual(["\x1b[200~pasted\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["\x1b[200~pasted\x1b[201~", "x"]);
+    expect(textarea.value).toBe("\u200bx");
+  });
+
+  it("sends a clipboardData-less paste that arrives as an insertText as a paste", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    expect(paste().defaultPrevented).toBe(false);
+    edit("\u200bsecret", "insertText");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~", "x"]);
+  });
+
+  it("keeps a clipboardData-less paste for the input that follows compositionend", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    expect(paste().defaultPrevented).toBe(false);
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "" }),
+    );
+    edit("\u200bsecret", "insertText");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["\x1b[200~secret\x1b[201~", "x"]);
+  });
+
+  it("starts the input target over when a clipboardData-less paste adds no text", () => {
+    edit("\u200bhi", "insertText");
+    expect(received).toEqual(["hi"]);
+    expect(paste({ getData: () => "" }).defaultPrevented).toBe(false);
+    edit("\u200bhi", "insertText");
+    expect(received).toEqual(["hi"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["hi", "x"]);
   });
 
   it("sends preedit as it changes and replaces it on conversion", () => {
