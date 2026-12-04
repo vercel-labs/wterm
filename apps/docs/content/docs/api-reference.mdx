@@ -671,7 +671,7 @@ Outside synchronized output, writes request the next animation frame directly. W
 
 ## Selection and Copy
 
-WTerm handles the browser's normal Copy action for a native terminal selection. It can read retained history between two mounted endpoints. Ghostty soft wraps join without a newline and explicit breaks remain `\n`. Cores with unknown wrap boundaries, including the built-in core, retain physical row breaks.
+WTerm handles the browser's normal Copy action for a native terminal selection. It can read retained history between two mounted endpoints. When a retained row is wider than the current grid, Copy includes only cells that fit and preserves the physical row break. Ghostty soft wraps join without a newline and explicit breaks remain `\n`. Cores with unknown wrap boundaries, including the built-in core, retain physical row breaks.
 
 `getSelectionText()` returns the same text without accessing the clipboard. Framework users call it through the WTerm instance received from `onReady` (React/Svelte), `ready` (Vue), or the instance ref.
 

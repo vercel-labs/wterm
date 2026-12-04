@@ -344,7 +344,7 @@ WTerm owns scrollback anchoring when old history is discarded. The package style
 
 ### Selecting and copying text
 
-Use the browser's normal selection and Copy action. WTerm can fill in retained history between two mounted selection endpoints. With Ghostty, confirmed soft wraps join, so a wrapped command copies as one line. Explicit newlines remain `\n`, and cores without row-wrap metadata, including the built-in core, keep physical row breaks.
+Use the browser's normal selection and Copy action. WTerm can fill in retained history between two mounted selection endpoints. When a retained row is wider than the current grid, Copy includes only cells that fit and preserves the physical row break. With Ghostty, confirmed soft wraps join, so a wrapped command copies as one line. Explicit newlines remain `\n`, and cores without row-wrap metadata, including the built-in core, keep physical row breaks.
 
 Copy preserves complete cell graphemes, emoji, CJK, block glyphs, and box-drawing characters. Selecting part of a multi-code-point cell copies that whole cell. Wide-cell continuations and flagged right-edge spacer heads add no text. Hyperlinks copy their displayed text without HTML or URLs. Trailing ASCII spaces are removed when selection reaches a hard row's right edge; spaces within text, across soft wraps, or at a partially selected row end are preserved.
 
