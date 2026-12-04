@@ -399,6 +399,32 @@ describe("touch input", () => {
     expect(received).toEqual(["\x1b[200~secret\x1b[201~", "hello"]);
   });
 
+  it("keeps pasted zero-width spaces when the paste follows the placeholder", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    expect(paste().defaultPrevented).toBe(false);
+    edit("\u200bfoo\u200bbar", "insertFromPaste");
+    expect(received).toEqual(["\x1b[200~foo\u200bbar\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
+  it("keeps pasted zero-width spaces when the paste replaces the placeholder", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    expect(paste().defaultPrevented).toBe(false);
+    edit("foo\u200bbar", "insertFromPaste");
+    expect(received).toEqual(["\x1b[200~foo\u200bbar\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+    edit("\u200bx", "insertText");
+    expect(received).toEqual(["\x1b[200~foo\u200bbar\x1b[201~", "x"]);
+  });
+
+  it("keeps pasted zero-width spaces when the placeholder trails the paste", () => {
+    bridge = { bracketedPaste: () => true } as TerminalCore;
+    expect(paste().defaultPrevented).toBe(false);
+    edit("foo\u200bbar\u200b", "insertFromPaste");
+    expect(received).toEqual(["\x1b[200~foo\u200bbar\x1b[201~"]);
+    expect(textarea.value).toBe("\u200b");
+  });
+
   it("sends a clipboardData-less paste during composition as a paste and starts over", () => {
     bridge = { bracketedPaste: () => true } as TerminalCore;
     textarea.dispatchEvent(new CompositionEvent("compositionstart"));

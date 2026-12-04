@@ -111,6 +111,20 @@ function countCodePoints(text: string): number {
   return Array.from(text).length;
 }
 
+/**
+ * Remove the input target's sentinel from one edge of a value. A keyboard can
+ * insert text before the sentinel and leave it at the end, so both edges count.
+ * Zero-width spaces elsewhere are content the user pasted and must stay.
+ */
+function stripTouchSentinel(text: string, hadSentinel: boolean): string {
+  if (!hadSentinel) return text;
+  if (text.startsWith(TOUCH_INPUT_PLACEHOLDER))
+    return text.slice(TOUCH_INPUT_PLACEHOLDER.length);
+  if (text.endsWith(TOUCH_INPUT_PLACEHOLDER))
+    return text.slice(0, -TOUCH_INPUT_PLACEHOLDER.length);
+  return text;
+}
+
 function isMacPlatform(view: Window | null): boolean {
   return (view?.navigator ?? navigator).platform.startsWith("Mac");
 }
@@ -815,14 +829,15 @@ export class InputHandler {
     const nativePaste = this.pendingNativePaste;
     this.pendingNativePaste = false;
     const value = this.textarea.value;
-    // A keyboard can insert characters before the placeholder, leaving it in
-    // the middle of the value (Enter at offset 0 turns "\u200b" into
-    // "\n\u200b"), so the sentinel is stripped wherever it sits.
+    // A keyboard can insert characters before the placeholder, leaving it at
+    // the end of the value (Enter at offset 0 turns "\u200b" into "\n\u200b"),
+    // so the single sentinel is stripped from either edge. Pasted zero-width
+    // spaces sit inside the value and are part of the text.
     const placeholderLeading = value.startsWith(TOUCH_INPUT_PLACEHOLDER);
     const placeholderPresent = value.includes(TOUCH_INPUT_PLACEHOLDER);
     const hadPlaceholder = this.touchValue.includes(TOUCH_INPUT_PLACEHOLDER);
-    const before = this.touchValue.split(TOUCH_INPUT_PLACEHOLDER).join("");
-    const after = value.split(TOUCH_INPUT_PLACEHOLDER).join("");
+    const before = stripTouchSentinel(this.touchValue, hadPlaceholder);
+    const after = stripTouchSentinel(value, hadPlaceholder);
     let common = 0;
     while (
       common < before.length &&
