@@ -7,6 +7,8 @@ export function* scanText(
   core: TerminalCore,
   limit = MAX_TEXT_LENGTH,
   startRow = 0,
+  endRow = core.getScrollbackCount() + core.getRows(),
+  maxHistoryCols = Infinity,
 ): Generator<void, string> {
   const history = core.getScrollbackCount();
   const parts: string[] = [];
@@ -26,17 +28,24 @@ export function* scanText(
       chunk = "";
     }
   };
-  for (let row = startRow; row < history + core.getRows(); row++) {
+  for (let row = startRow; row < endRow; row++) {
     const offset = history - row - 1;
-    const metadata =
-      row < history
-        ? core.getScrollbackRowMetadata?.(offset)
-        : core.getRowMetadata?.(row - history);
+    const inHistory = row < history;
+    const lineLen = inHistory
+      ? core.getScrollbackLineLen(offset)
+      : core.getCols();
+    // A history row keeps the width it was stored at, and a mounted row wider
+    // than the grid renders clipped, so it reads as a physical break.
+    const clipped = inHistory && lineLen > maxHistoryCols;
+    const metadata = inHistory
+      ? clipped
+        ? null
+        : core.getScrollbackRowMetadata?.(offset)
+      : core.getRowMetadata?.(row - history);
     if (row > startRow && !(previousWrap && metadata?.continuesPrevious))
       append("\n");
     previousWrap = metadata?.wrapsToNext ?? false;
-    const cols =
-      row < history ? core.getScrollbackLineLen(offset) : core.getCols();
+    const cols = clipped ? maxHistoryCols : lineLen;
     // Hold ASCII spaces until the row ends, so hard-line padding is omitted.
     let spaces = 0;
     for (let col = 0; col < cols; col++) {
@@ -44,11 +53,12 @@ export function* scanText(
         work = 0;
         yield;
       }
-      const cell =
-        row < history
-          ? core.getScrollbackCell(offset, col)
-          : core.getCell(row - history, col);
+      const cell = inHistory
+        ? core.getScrollbackCell(offset, col)
+        : core.getCell(row - history, col);
       if (cell.width === 0 || cell.spacerHead) continue;
+      // A mounted row leaves a blank where a wide cell crosses the clip edge.
+      if (clipped && cell.width === 2 && col + 1 === cols) continue;
       const text = cell.chars ?? String.fromCodePoint(cell.char || 32);
       if (/^ +$/.test(text)) {
         spaces += text.length;
@@ -75,6 +85,40 @@ export function* scanText(
   }
   parts.push(chunk);
   return parts.join("");
+}
+
+/**
+ * Read retained history rows between two mounted rows. Rows wider than the
+ * grid are clipped to the mounted width, so the text matches what the mounted
+ * rows show. Returns null for a range outside retained history or one that
+ * exceeds the remaining text budget.
+ */
+export function readHistoryText(
+  core: TerminalCore,
+  start: number,
+  end: number,
+  limit: number,
+) {
+  const history = core.getScrollbackCount();
+  if (start < 0 || end > history || start >= end) return null;
+  const cols = core.getCols();
+  const metadata = (offset: number) =>
+    core.getScrollbackLineLen(offset) <= cols
+      ? core.getScrollbackRowMetadata?.(offset)
+      : null;
+  const scan = scanText(core, limit, start, end, cols);
+  try {
+    let result = scan.next();
+    while (!result.done) result = scan.next();
+    return {
+      text: result.value,
+      continuesPrevious: metadata(history - start - 1)?.continuesPrevious,
+      wrapsToNext: metadata(history - end)?.wrapsToNext,
+    };
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
 }
 
 function aborted(message: string): DOMException {
