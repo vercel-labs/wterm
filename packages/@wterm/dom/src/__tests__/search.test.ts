@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GhosttyCore } from "../../../ghostty/src/ghostty-core.js";
-import { scanSearch, SearchController } from "../search.js";
+import { scanSearch, SearchController, type SearchState } from "../search.js";
 import { WTerm } from "../wterm.js";
 
 const wasm = readFileSync(
@@ -186,6 +186,217 @@ describe("search task scheduling", () => {
     expect(channels[0].port2.close).toHaveBeenCalledOnce();
   });
 
+  it("keeps a match chosen while a replacement scan is still running", () => {
+    const { pending } = tasks();
+    core.init(100, 20);
+    core.writeString("target ".repeat(20));
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const getCell = core.getCell.bind(core);
+    vi.spyOn(core, "getCell").mockImplementation((row, col) => {
+      clock += 0.01;
+      return getCell(row, col);
+    });
+    const controller = new SearchController(() => {});
+    controller.search("target", {});
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 20,
+      activeIndex: 0,
+      searching: false,
+    });
+
+    controller.navigate(1);
+    controller.refresh();
+    controller.resume(core);
+    pending.shift()!();
+    expect(controller.snapshot().searching).toBe(true);
+    controller.navigate(1);
+    expect(controller.snapshot().activeIndex).toBe(2);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 20,
+      activeIndex: 2,
+      searching: false,
+    });
+  });
+
+  it("keeps the selected match when scrollback eviction shifts its row", () => {
+    const { pending } = tasks();
+    core.init(6, 4);
+    core.writeString("lead\r\ntargA\r\nfiller\r\ntargB\r\nx\r\ny\r\nz");
+    expect(core.getScrollbackCount()).toBe(3);
+    const controller = new SearchController(() => {});
+    controller.search("targ", {});
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({ count: 2, activeIndex: 0 });
+    expect(controller.matches[0].start.row).toBe(1);
+
+    // Drop the line above the selected match: row 1 becomes row 0 and the old
+    // coordinate comparison would slide the selection onto targB.
+    core.setScrollbackLines(2);
+    expect(core.getScrollbackDiscardedCount()).toBe(1);
+    controller.refresh();
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: false,
+    });
+    expect(controller.matches[0].start.row).toBe(0);
+  });
+
+  it("shifts retained matches when eviction outruns the replacement scan", () => {
+    const { pending } = tasks();
+    core.init(6, 4);
+    core.writeString("lead\r\ntargA\r\nfiller\r\ntargB\r\nx\r\ny\r\nz");
+    expect(core.getScrollbackCount()).toBe(3);
+    const controller = new SearchController(() => {});
+    controller.search("targ", {});
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1, 3]);
+    const activeRow = () =>
+      controller.matches[controller.snapshot().activeIndex].start.row;
+
+    // Output evicts the line above targA while no replacement slice has run, so
+    // the retained rows still drive highlights and findNext()/findPrevious().
+    core.setScrollbackLines(2);
+    expect(core.getScrollbackDiscardedCount()).toBe(1);
+    controller.refresh(core);
+    expect(pending).toHaveLength(0);
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: true,
+    });
+    // targA moves from row 1 to row 0 and targB from row 3 to row 2.
+    expect(controller.matches.map((match) => match.start.row)).toEqual([0, 2]);
+    expect(activeRow()).toBe(0);
+    expect(controller.navigate(1)).toBe(true);
+    expect(activeRow()).toBe(2);
+    expect(controller.navigate(-1)).toBe(true);
+    expect(activeRow()).toBe(0);
+
+    // The replacement scan agrees with the rows the highlights already show.
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: false,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([0, 2]);
+
+    // Another line leaves history: targA scrolled out and only targB survives.
+    core.setScrollbackLines(1);
+    expect(core.getScrollbackDiscardedCount()).toBe(2);
+    controller.refresh(core);
+    expect(pending).toHaveLength(0);
+    expect(controller.snapshot()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: true,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1]);
+    expect(controller.navigate(1)).toBe(true);
+    expect(activeRow()).toBe(1);
+    expect(controller.navigate(-1)).toBe(true);
+    expect(activeRow()).toBe(1);
+
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1]);
+  });
+
+  it("never publishes a draft collected across a buffer change", () => {
+    const { pending } = tasks();
+    core.init(100, 20);
+    core.writeString("target ".repeat(20));
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const getCell = core.getCell.bind(core);
+    vi.spyOn(core, "getCell").mockImplementation((row, col) => {
+      clock += 0.01;
+      return getCell(row, col);
+    });
+    const controller = new SearchController(() => {});
+    controller.search("target", {});
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 20,
+      activeIndex: 0,
+      searching: false,
+    });
+
+    // A replacement scan reads part of the old buffer, then the buffer is
+    // replaced under it. The partial draft must never be published.
+    controller.refresh();
+    controller.resume(core);
+    pending.shift()!();
+    expect(controller.snapshot().count).toBe(20);
+    core.init(100, 20);
+    core.writeString("target");
+    controller.refresh();
+    // Every slice must either keep the last complete snapshot or publish one
+    // taken after the change; a count the buffer never held fails here.
+    while (pending.length) {
+      pending.shift()!();
+      expect(controller.snapshot().count).toBe(20);
+    }
+    expect(controller.snapshot().searching).toBe(true);
+
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+    });
+  });
+
+  it("completes a fresh scan once output stops invalidating it", () => {
+    const { pending } = tasks();
+    core.init(100, 20);
+    core.writeString("target ".repeat(20));
+    const expected = Array.from(scanSearch(core, "target", false)).filter(
+      (match) => match !== null,
+    ).length;
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const getCell = core.getCell.bind(core);
+    vi.spyOn(core, "getCell").mockImplementation((row, col) => {
+      clock += 0.01;
+      return getCell(row, col);
+    });
+    const controller = new SearchController(() => {});
+    controller.search("target", {});
+    controller.resume(core);
+    // Output invalidates the scan before each slice lands and the host resumes
+    // it after every paint; a fresh generation must still finish once the
+    // writes stop instead of starving behind them.
+    for (let writes = 0; writes < 40; writes++) {
+      controller.refresh();
+      while (pending.length) pending.shift()!();
+      controller.resume(core);
+    }
+    while (pending.length) pending.shift()!();
+    expect(expected).toBeGreaterThan(0);
+    expect(controller.snapshot()).toMatchObject({
+      count: expected,
+      searching: false,
+    });
+  });
+
   it.each(["cancel", "replace"])(
     "yields for input and honors reentrant %s without delivering stale tasks",
     (action) => {
@@ -313,6 +524,68 @@ describe("search lifecycle", () => {
     expect(term.getSearchState()).toMatchObject({ count: 0, searching: false });
   });
 
+  it("does not publish matches for a synchronized frame before it paints", async () => {
+    vi.useFakeTimers();
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const getCell = core.getCell.bind(core);
+    vi.spyOn(core, "getCell").mockImplementation((row, col) => {
+      clock += 0.01;
+      return getCell(row, col);
+    });
+    terminal = new WTerm(element, {
+      core,
+      cols: 100,
+      rows: 20,
+      autoResize: false,
+    });
+    await terminal.init();
+    const term = terminal;
+    term.write("target");
+    term.search("target");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 1, searching: false });
+
+    // Start a rescan, let exactly one slice land, then hold the frame.
+    term.write(" target");
+    await vi.advanceTimersToNextTimerAsync();
+    await vi.advanceTimersToNextTimerAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 1, searching: true });
+    term.write("\x1b[?2026h");
+    const published: SearchState[] = [];
+    term.onSearchChange = (state) => published.push(state);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(term.getSearchState().count).toBe(1);
+    expect(published.every((state) => state.count === 1)).toBe(true);
+
+    term.write("\x1b[?2026l");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: false,
+    });
+  });
+
+  it("drops match coordinates as soon as the alternate screen takes over", async () => {
+    const term = await mount();
+    term.write("target");
+    term.search("target");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 1, activeIndex: 0 });
+
+    // The switch is visible to the core before any paint, so primary-screen
+    // coordinates must not survive onto the alternate screen.
+    term.write("\x1b[?1049h");
+    expect(term.getSearchState()).toMatchObject({ count: 0, activeIndex: -1 });
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState().count).toBe(0);
+
+    term.write("\x1b[?1049l");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 1, activeIndex: 0 });
+  });
+
   it("limits result memory and rejects overlong queries without replacing the current search", async () => {
     vi.useFakeTimers();
     core.init(1000, 20);
@@ -345,5 +618,120 @@ describe("search lifecycle", () => {
       searching: false,
     });
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("retained search results", () => {
+  it("keeps the active match and navigation alive while output queues a rescan", async () => {
+    const term = await mount();
+    term.write("target\r\ntarget\r\ntarget");
+    term.search("target");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 3,
+      activeIndex: 0,
+      searching: false,
+    });
+    term.findNext();
+    expect(term.getSearchState().activeIndex).toBe(1);
+
+    term.write("more output\r\n");
+    expect(term.getSearchState()).toMatchObject({
+      count: 3,
+      activeIndex: 1,
+      searching: true,
+    });
+
+    const seen: SearchState[] = [];
+    term.onSearchChange = (state) => seen.push(state);
+    for (let i = 0; i < 25; i++) term.write(`output ${i}\r\n`);
+    expect(seen.some((state) => state.count === 0)).toBe(false);
+    expect(term.findNext()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(2);
+
+    term.onSearchChange = null;
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 3,
+      activeIndex: 2,
+      searching: false,
+    });
+  });
+
+  it("moves retained highlights when output evicts scrollback before the rescan", async () => {
+    const term = await mount();
+    term.write("lead\r\ntargA\r\nfiller\r\ntargB\r\nx\r\ny\r\nz");
+    term.search("targ");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 2, activeIndex: 0 });
+    expect(term.findNext()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(1);
+
+    // History shrinks, then the next write evicts targA's row. Nothing repaints
+    // or rescans before this call returns, so the retained matches must already
+    // describe the new rows.
+    core.setScrollbackLines(1);
+    term.write("\r\n");
+    expect(term.getSearchState()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: true,
+    });
+    expect(term.findNext()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(0);
+    expect(term.findPrevious()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(0);
+
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+    });
+  });
+
+  it("clears the previous query's results as soon as the query changes", async () => {
+    const term = await mount();
+    term.write("target");
+    term.search("target");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState().count).toBe(1);
+    term.search("absent");
+    expect(term.getSearchState()).toMatchObject({
+      query: "absent",
+      count: 0,
+      activeIndex: -1,
+      searching: true,
+    });
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 0,
+      activeIndex: -1,
+      searching: false,
+    });
+  });
+
+  it("resolves a lost active match in the last navigation direction", async () => {
+    vi.useFakeTimers();
+    core.init(6, 4);
+    core.writeString("a    a");
+    const controller = new SearchController(() => {});
+    controller.search("a", {});
+    controller.resume(core);
+    await vi.runAllTimersAsync();
+    expect(controller.snapshot()).toMatchObject({ count: 2, activeIndex: 0 });
+    controller.navigate(-1);
+    expect(controller.snapshot().activeIndex).toBe(1);
+
+    core.init(6, 4);
+    core.writeString("a a");
+    controller.refresh();
+    controller.resume(core);
+    await vi.runAllTimersAsync();
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 1,
+      searching: false,
+    });
   });
 });
