@@ -2129,6 +2129,85 @@ describe("WTerm", () => {
     });
   });
 
+  describe("search highlights", () => {
+    function searchCells(text: () => string) {
+      vi.mocked(mockBridge.getCell).mockImplementation((row, col) => ({
+        char: row === 0 && col < text().length ? text().charCodeAt(col) : 32,
+        fg: 256,
+        bg: 256,
+        flags: 0,
+      }));
+    }
+
+    async function settled(term: WTerm) {
+      for (let i = 0; i < 100 && term.getSearchState().searching; i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    it("publishes nothing until a held synchronized frame is released", async () => {
+      let synchronized = true;
+      vi.mocked(mockBridge.synchronizedOutput).mockImplementation(
+        () => synchronized,
+      );
+      let text = "target";
+      searchCells(() => text);
+      const onSearchChange = vi.fn();
+      const term = new WTerm(element, { autoResize: false, onSearchChange });
+      await term.init();
+      term.search("target");
+      onSearchChange.mockClear();
+
+      text = "target target";
+      term.write("more");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(onSearchChange).not.toHaveBeenCalled();
+      expect(term.getSearchState()).toMatchObject({
+        count: 0,
+        searching: true,
+      });
+
+      synchronized = false;
+      term.write("release");
+      await settled(term);
+      expect(term.getSearchState()).toMatchObject({
+        count: 2,
+        searching: false,
+      });
+      term.destroy();
+    });
+
+    it("drops primary-screen matches when the alternate screen activates", async () => {
+      let text = "target";
+      searchCells(() => text);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      term.search("target");
+      await settled(term);
+      expect(term.getSearchState()).toMatchObject({
+        count: 1,
+        activeIndex: 0,
+      });
+
+      // The core switched screens during this write: the old coordinates
+      // belong to rows the alternate screen does not show.
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(true);
+      term.write("switch");
+      expect(term.getSearchState()).toMatchObject({
+        count: 0,
+        activeIndex: -1,
+      });
+
+      text = "";
+      await settled(term);
+      expect(term.getSearchState()).toMatchObject({
+        count: 0,
+        activeIndex: -1,
+        searching: false,
+      });
+      term.destroy();
+    });
+  });
+
   describe("scrollback class toggle", () => {
     function installScrollTop(
       initial: number,
@@ -2372,6 +2451,87 @@ describe("WTerm", () => {
       expect(scroll.requests.at(-1)).toBe(1000);
       expect(element.scrollTop).toBe(900);
       expect(internals._programmaticScrollTop).toBe(900);
+    });
+
+    it("keeps Firefox's fractional bottom when the render target rounds", async () => {
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 449,
+      });
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 20,
+      });
+      const scroll = installScrollTop(0, (value) => Math.min(value, 429.4));
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      const internals = term as unknown as {
+        _setScrollTop(
+          value: number,
+          frame?: {
+            maxScrollTop: number;
+            viewportScrollTop: number;
+            restoreScroll: boolean;
+          },
+        ): void;
+      };
+
+      internals._setScrollTop(449);
+      expect(element.scrollTop).toBe(429.4);
+      scroll.requests.length = 0;
+      internals._setScrollTop(429, {
+        maxScrollTop: 429,
+        viewportScrollTop: 429.4,
+        restoreScroll: false,
+      });
+      expect(scroll.requests).toEqual([]);
+      expect(element.scrollTop).toBe(429.4);
+
+      scroll.setActual(420);
+      internals._setScrollTop(429, {
+        maxScrollTop: 429,
+        viewportScrollTop: 420,
+        restoreScroll: false,
+      });
+      expect(element.scrollTop).toBe(429);
+      term.destroy();
+    });
+
+    it("restores an explicit scroll position inside the fractional tolerance", async () => {
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 449,
+      });
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 20,
+      });
+      const scroll = installScrollTop(429.4, (value) => value);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      const internals = term as unknown as {
+        _setScrollTop(
+          value: number,
+          frame?: {
+            maxScrollTop: number;
+            viewportScrollTop: number;
+            restoreScroll: boolean;
+          },
+        ): void;
+      };
+      scroll.requests.length = 0;
+      scroll.setActual(429.4);
+
+      // The fractional-bottom slack belongs to follow-output only: an explicit
+      // restore must land exactly, even a fraction of a pixel away.
+      internals._setScrollTop(429, {
+        maxScrollTop: 429,
+        viewportScrollTop: 429.4,
+        restoreScroll: true,
+      });
+      expect(scroll.requests).toEqual([429]);
+      expect(element.scrollTop).toBe(429);
+      term.destroy();
     });
 
     it("schedules a render when the scroll position changes", async () => {

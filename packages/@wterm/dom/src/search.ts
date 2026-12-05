@@ -130,6 +130,34 @@ export function* scanSearch(
   }
 }
 
+function comparePositions(a: Position, b: Position): number {
+  return a.row - b.row || a.col - b.col;
+}
+
+interface AbsoluteMatch {
+  start: Position;
+  end: Position;
+}
+
+/**
+ * Moves retained-buffer coordinates onto the core's absolute row numbering so
+ * two scans of the same buffer agree even when scrollback lines were evicted.
+ */
+function absoluteMatch(match: SearchMatch, discarded: number): AbsoluteMatch {
+  return {
+    start: {
+      row: discarded + match.start.row,
+      col: match.start.col,
+      endCol: match.start.endCol,
+    },
+    end: {
+      row: discarded + match.end.row,
+      col: match.end.col,
+      endCol: match.end.endCol,
+    },
+  };
+}
+
 /** Owns cancellation and small scan slices; WTerm resumes only after painting. */
 export class SearchController {
   matches: SearchMatch[] = [];
@@ -144,7 +172,16 @@ export class SearchController {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private channel: MessageChannel | null = null;
   private scan: Generator<SearchMatch | null> | null = null;
+  /** A fresh scan is queued for the current query. */
   private pending = false;
+  /** Direction of the latest navigation, used to resolve a lost active match. */
+  private direction: 1 | -1 = 1;
+  /** Bumped whenever the buffer a scan reads may have changed under it. */
+  private generation = 0;
+  /** Scrollback lines dropped before the retained row that `matches` starts at. */
+  private discarded = 0;
+  /** The host holds scanning, as while a synchronized frame is unpainted. */
+  private held = false;
   private revealFirst = false;
 
   constructor(private changed: (reveal: boolean) => void) {}
@@ -159,30 +196,81 @@ export class SearchController {
     this.state.query = query;
     this.state.caseSensitive = options.caseSensitive ?? false;
     this.revealFirst = true;
-    this.invalidate();
+    this.cancel();
+    this.pending = this.state.searching = query.length > 0;
+    this.changed(false);
   }
 
+  /**
+   * Content changed under the same query. Keep the last published matches and
+   * active match navigable while a new scan replaces them atomically.
+   */
+  refresh(): void {
+    if (!this.state.query) return;
+    this.generation++;
+    this.pending = true;
+    this.state.searching = true;
+    this.changed(false);
+  }
+
+  /**
+   * Stop scanning without dropping the published matches, as while the host
+   * holds output: unpainted content must not publish new results.
+   */
+  pause(): void {
+    if (!this.state.query) return;
+    this.held = true;
+    this.generation++;
+    this.clearTask();
+    this.scan?.return(undefined);
+    this.scan = null;
+    this.pending = true;
+    this.state.searching = true;
+  }
+
+  /** Drop the current query's results; a later scan starts from scratch. */
   invalidate(): void {
     this.cancel();
-    this.matches = [];
-    this.state.count = 0;
-    this.state.activeIndex = -1;
-    this.state.limited = false;
     this.pending = this.state.searching = this.state.query.length > 0;
     this.changed(false);
   }
 
   resume(core: TerminalCore): void {
-    if (!this.pending) return;
+    this.held = false;
+    if (!this.pending || this.scan) return;
     this.pending = false;
+    const generation = this.generation;
+    const discarded = core.getScrollbackDiscardedCount?.() ?? 0;
     const scan = (this.scan = scanSearch(
       core,
       this.state.query,
       this.state.caseSensitive,
     ));
+    // A replacement scan collects into a draft and publishes it in one step;
+    // the first scan streams matches so hosts can reveal one as it appears.
+    const replacing = this.matches.length > 0;
+    const draft: SearchMatch[] = replacing ? [] : this.matches;
+    let limited = false;
     const tick = () => {
       if (this.scan !== scan) return;
       this.timer = null;
+      if (generation !== this.generation) {
+        // The buffer changed mid-scan, so the draft holds matches from mixed
+        // generations. Drop it rather than publishing a list that never
+        // coexisted, and let the next resume scan the newest state cleanly.
+        scan.return(undefined);
+        this.scan = null;
+        this.clearTask();
+        if (!replacing) {
+          this.matches = [];
+          this.state.count = 0;
+          this.state.activeIndex = -1;
+          this.state.limited = false;
+        }
+        this.state.searching = this.pending;
+        this.changed(false);
+        return;
+      }
       const deadline = performance.now() + 4;
       let done = false;
       do {
@@ -192,20 +280,43 @@ export class SearchController {
           break;
         }
         if (next.value) {
-          if (this.matches.length === 10000) {
-            this.state.limited = true;
+          if (draft.length === 10000) {
+            limited = true;
             done = true;
             break;
           }
-          this.matches.push(next.value);
+          draft.push(next.value);
+          if (!replacing) {
+            this.matches = draft;
+            this.discarded = discarded;
+            this.state.count = draft.length;
+            if (this.state.activeIndex === -1) this.state.activeIndex = 0;
+          }
         }
       } while (performance.now() < deadline);
-      this.state.count = this.matches.length;
-      const reveal = this.revealFirst && this.matches.length > 0;
-      if (this.matches.length && this.state.activeIndex === -1)
-        this.state.activeIndex = 0;
-      if (reveal) this.revealFirst = false;
-      this.state.searching = !done;
+      let reveal = false;
+      if (!replacing) {
+        this.state.count = draft.length;
+        reveal = this.revealFirst && draft.length > 0;
+        if (reveal) {
+          this.revealFirst = false;
+          this.state.activeIndex = 0;
+        }
+      } else if (done) {
+        const previous =
+          this.state.activeIndex >= 0
+            ? absoluteMatch(
+                this.matches[this.state.activeIndex],
+                this.discarded,
+              )
+            : undefined;
+        this.matches = draft;
+        this.discarded = discarded;
+        this.state.count = draft.length;
+        this.state.activeIndex = this.resolveActive(previous, draft, discarded);
+      }
+      if (done) this.state.limited = limited;
+      this.state.searching = !done || this.pending;
       if (done) {
         scan.return(undefined);
         this.scan = null;
@@ -214,8 +325,42 @@ export class SearchController {
       this.changed(reveal);
       // A host callback can cancel, replace the query, write, or destroy WTerm.
       if (this.scan === scan) this.schedule(tick);
+      else if (!this.scan && this.pending && !this.held) this.resume(core);
     };
     this.schedule(tick);
+  }
+
+  /**
+   * Keep the active match by absolute identity, so an evicted scrollback line
+   * cannot slide the selection onto its neighbour, or pick the nearest survivor
+   * in the last navigation direction.
+   */
+  private resolveActive(
+    previous: AbsoluteMatch | undefined,
+    matches: SearchMatch[],
+    discarded: number,
+  ): number {
+    if (!matches.length) return -1;
+    if (!previous) return 0;
+    const current = (index: number) => absoluteMatch(matches[index], discarded);
+    for (let i = 0; i < matches.length; i++) {
+      const { start, end } = current(i);
+      if (
+        start.row === previous.start.row &&
+        start.col === previous.start.col &&
+        end.row === previous.end.row &&
+        end.col === previous.end.col
+      )
+        return i;
+    }
+    const order = (index: number) =>
+      comparePositions(current(index).start, previous.start);
+    if (this.direction === 1) {
+      for (let i = 0; i < matches.length; i++) if (order(i) > 0) return i;
+      return 0;
+    }
+    for (let i = matches.length - 1; i >= 0; i--) if (order(i) < 0) return i;
+    return matches.length - 1;
   }
 
   private schedule(tick: () => void): void {
@@ -243,9 +388,14 @@ export class SearchController {
 
   navigate(direction: 1 | -1): boolean {
     if (!this.matches.length) return false;
+    this.direction = direction;
+    const active = this.state.activeIndex;
     this.state.activeIndex =
-      (this.state.activeIndex + direction + this.matches.length) %
-      this.matches.length;
+      active === -1
+        ? direction === 1
+          ? 0
+          : this.matches.length - 1
+        : (active + direction + this.matches.length) % this.matches.length;
     this.revealFirst = false;
     this.changed(true);
     return true;
@@ -255,6 +405,8 @@ export class SearchController {
     this.clearTask();
     this.scan?.return(undefined);
     this.scan = null;
+    this.generation++;
+    this.held = false;
     this.pending = false;
     this.matches = [];
     this.state.count = 0;
