@@ -624,7 +624,15 @@ export class WTerm {
   }
 
   private _scrollToBottom(): void {
-    this._setScrollTop(this.element.scrollHeight);
+    // Input handlers call this once per report, and one wheel event can carry
+    // several steps. Assigning scrollTop while the viewport already shows the
+    // bottom forces a synchronous layout without moving anything.
+    const el = this.element;
+    if (el.scrollHeight - el.clientHeight <= el.scrollTop) {
+      this._pinnedToBottom = true;
+      return;
+    }
+    this._setScrollTop(el.scrollHeight);
   }
 
   private _setScrollTop(value: number, frame?: RenderFrame): void {
@@ -639,18 +647,16 @@ export class WTerm {
     const maxScrollTop = frame.maxScrollTop;
     const target = Math.max(0, Math.min(value, maxScrollTop));
     this._pinnedToBottom = maxScrollTop - target < 5;
-    // Firefox keeps a fractional scrollTop at the native bottom while the
-    // render target is rounded; rewriting it by less than a pixel makes text
-    // jitter on every frame. Only follow-output and native-bottom corrections
-    // get that slack: an explicit restore must land exactly.
+    // Skip redundant scrollTop writes on idle frames and keep Firefox's
+    // fractional native-bottom scrollTop within one pixel so text does not
+    // jitter; explicit restores still land exactly.
     if (
       !frame.restoreScroll &&
-      Math.abs(this.element.scrollTop - target) <= PROGRAMMATIC_SCROLL_TOLERANCE
+      Math.abs(frame.viewportScrollTop - target) <=
+        PROGRAMMATIC_SCROLL_TOLERANCE
     )
       return;
-    if (target !== frame.viewportScrollTop || frame.restoreScroll) {
-      this._programmaticScrollTop = target;
-    }
+    this._programmaticScrollTop = target;
     this.element.scrollTop = target;
   }
 
