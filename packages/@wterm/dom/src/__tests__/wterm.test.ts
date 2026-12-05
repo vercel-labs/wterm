@@ -1154,6 +1154,40 @@ describe("WTerm", () => {
       term.focus();
       expect(focusSpy).toHaveBeenCalled();
     });
+
+    it("keeps the scroll position when focus reporting is enabled", async () => {
+      const onData = vi.fn();
+      (mockBridge as TerminalCore).focusEvents = () => true;
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2023,
+      });
+      let scrollTop = 60;
+      Object.defineProperty(element, "scrollTop", {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.min(value, 1823);
+        },
+      });
+      const term = new WTerm(element, { autoResize: false, onData });
+      await term.init();
+      onData.mockClear();
+      scrollTop = 60;
+      const textarea = element.querySelector("textarea")!;
+
+      textarea.blur();
+      expect(onData).toHaveBeenLastCalledWith("\x1b[O");
+      expect(scrollTop).toBe(60);
+
+      term.focus();
+      expect(onData).toHaveBeenLastCalledWith("\x1b[I");
+      expect(scrollTop).toBe(60);
+    });
   });
 
   describe("onData echo fallback", () => {
@@ -2170,6 +2204,35 @@ describe("WTerm", () => {
       expect(element.classList.contains("has-scrollback")).toBe(false);
     });
 
+    it("skips the scrollTop write when a frame keeps the current position", async () => {
+      vi.mocked(mockBridge.getScrollbackCount).mockReturnValue(95);
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+        cb(performance.now());
+        return 1;
+      });
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2023,
+      });
+      const scroll = installScrollTop(1820, (value) => value);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+
+      term.write("first frame");
+      expect(scroll.requests.length).toBeGreaterThan(0);
+      const bottom = element.scrollTop;
+      scroll.requests.length = 0;
+
+      term.write("second frame");
+
+      expect(scroll.requests).toEqual([]);
+      expect(element.scrollTop).toBe(bottom);
+    });
+
     it("scrolls to the exact bottom when output arrives", async () => {
       vi.mocked(mockBridge.getScrollbackCount).mockReturnValue(1);
       vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
@@ -2417,6 +2480,58 @@ describe("WTerm", () => {
       term.write("rollover");
 
       expect(element.scrollTop).toBe(289);
+    });
+  });
+
+  describe("wheel reports", () => {
+    it("emits every step without rewriting scrollTop at the bottom", async () => {
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(1000);
+      vi.mocked(mockBridge.mouseSgr).mockReturnValue(true);
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2000,
+      });
+      Object.defineProperty(element, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({ left: 0, top: 0, width: 800, height: 264 }),
+      });
+      let actual = 1800;
+      const requests: number[] = [];
+      Object.defineProperty(element, "scrollTop", {
+        configurable: true,
+        get: () => actual,
+        set: (value: number) => {
+          requests.push(value);
+          actual = Math.min(value, 1800);
+        },
+      });
+      const received: string[] = [];
+      const term = new WTerm(element, {
+        autoResize: false,
+        onData: (data) => received.push(data),
+      });
+      await term.init();
+      actual = 1800;
+      requests.length = 0;
+
+      const wheel = new WheelEvent("wheel", {
+        deltaY: 3,
+        deltaMode: 1,
+        clientX: 105,
+        clientY: 22,
+        cancelable: true,
+      });
+      element.dispatchEvent(wheel);
+
+      // One report per step, and the viewport already shows the bottom, so
+      // none of them may assign scrollTop.
+      expect(received).toEqual(Array(3).fill("\x1b[<65;11;3M"));
+      expect(requests).toEqual([]);
+      expect(wheel.defaultPrevented).toBe(true);
     });
   });
 

@@ -621,7 +621,15 @@ export class WTerm {
   }
 
   private _scrollToBottom(): void {
-    this._setScrollTop(this.element.scrollHeight);
+    // Input handlers call this once per report, and one wheel event can carry
+    // several steps. Assigning scrollTop while the viewport already shows the
+    // bottom forces a synchronous layout without moving anything.
+    const el = this.element;
+    if (el.scrollHeight - el.clientHeight <= el.scrollTop) {
+      this._pinnedToBottom = true;
+      return;
+    }
+    this._setScrollTop(el.scrollHeight);
   }
 
   private _setScrollTop(value: number, frame?: RenderFrame): void {
@@ -636,9 +644,10 @@ export class WTerm {
     const maxScrollTop = frame.maxScrollTop;
     const target = Math.max(0, Math.min(value, maxScrollTop));
     this._pinnedToBottom = maxScrollTop - target < 5;
-    if (target !== frame.viewportScrollTop || frame.restoreScroll) {
-      this._programmaticScrollTop = target;
-    }
+    // The position read before this frame is still the one the element shows,
+    // so assigning it would only force a synchronous layout.
+    if (target === frame.viewportScrollTop && !frame.restoreScroll) return;
+    this._programmaticScrollTop = target;
     this.element.scrollTop = target;
   }
 
