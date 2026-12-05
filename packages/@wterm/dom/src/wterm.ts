@@ -1241,7 +1241,7 @@ export class WTerm {
       this._search.pause();
       return;
     }
-    if (retain) this._search.refresh();
+    if (retain) this._search.refresh(this.bridge ?? undefined);
     else this._search.invalidate();
     this._paintSearch();
   }

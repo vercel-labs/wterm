@@ -249,6 +249,74 @@ describe("search task scheduling", () => {
     expect(controller.matches[0].start.row).toBe(0);
   });
 
+  it("shifts retained matches when eviction outruns the replacement scan", () => {
+    const { pending } = tasks();
+    core.init(6, 4);
+    core.writeString("lead\r\ntargA\r\nfiller\r\ntargB\r\nx\r\ny\r\nz");
+    expect(core.getScrollbackCount()).toBe(3);
+    const controller = new SearchController(() => {});
+    controller.search("targ", {});
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1, 3]);
+    const activeRow = () =>
+      controller.matches[controller.snapshot().activeIndex].start.row;
+
+    // Output evicts the line above targA while no replacement slice has run, so
+    // the retained rows still drive highlights and findNext()/findPrevious().
+    core.setScrollbackLines(2);
+    expect(core.getScrollbackDiscardedCount()).toBe(1);
+    controller.refresh(core);
+    expect(pending).toHaveLength(0);
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: true,
+    });
+    // targA moves from row 1 to row 0 and targB from row 3 to row 2.
+    expect(controller.matches.map((match) => match.start.row)).toEqual([0, 2]);
+    expect(activeRow()).toBe(0);
+    expect(controller.navigate(1)).toBe(true);
+    expect(activeRow()).toBe(2);
+    expect(controller.navigate(-1)).toBe(true);
+    expect(activeRow()).toBe(0);
+
+    // The replacement scan agrees with the rows the highlights already show.
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 2,
+      activeIndex: 0,
+      searching: false,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([0, 2]);
+
+    // Another line leaves history: targA scrolled out and only targB survives.
+    core.setScrollbackLines(1);
+    expect(core.getScrollbackDiscardedCount()).toBe(2);
+    controller.refresh(core);
+    expect(pending).toHaveLength(0);
+    expect(controller.snapshot()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: true,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1]);
+    expect(controller.navigate(1)).toBe(true);
+    expect(activeRow()).toBe(1);
+    expect(controller.navigate(-1)).toBe(true);
+    expect(activeRow()).toBe(1);
+
+    controller.resume(core);
+    while (pending.length) pending.shift()!();
+    expect(controller.snapshot()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+    });
+    expect(controller.matches.map((match) => match.start.row)).toEqual([1]);
+  });
+
   it("never publishes a draft collected across a buffer change", () => {
     const { pending } = tasks();
     core.init(100, 20);
@@ -586,6 +654,38 @@ describe("retained search results", () => {
     expect(term.getSearchState()).toMatchObject({
       count: 3,
       activeIndex: 2,
+      searching: false,
+    });
+  });
+
+  it("moves retained highlights when output evicts scrollback before the rescan", async () => {
+    const term = await mount();
+    term.write("lead\r\ntargA\r\nfiller\r\ntargB\r\nx\r\ny\r\nz");
+    term.search("targ");
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({ count: 2, activeIndex: 0 });
+    expect(term.findNext()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(1);
+
+    // History shrinks, then the next write evicts targA's row. Nothing repaints
+    // or rescans before this call returns, so the retained matches must already
+    // describe the new rows.
+    core.setScrollbackLines(1);
+    term.write("\r\n");
+    expect(term.getSearchState()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
+      searching: true,
+    });
+    expect(term.findNext()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(0);
+    expect(term.findPrevious()).toBe(true);
+    expect(term.getSearchState().activeIndex).toBe(0);
+
+    await vi.runAllTimersAsync();
+    expect(term.getSearchState()).toMatchObject({
+      count: 1,
+      activeIndex: 0,
       searching: false,
     });
   });

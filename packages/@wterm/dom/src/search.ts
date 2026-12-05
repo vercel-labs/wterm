@@ -205,12 +205,43 @@ export class SearchController {
    * Content changed under the same query. Keep the last published matches and
    * active match navigable while a new scan replaces them atomically.
    */
-  refresh(): void {
+  refresh(core?: TerminalCore): void {
     if (!this.state.query) return;
+    this.translate(core);
     this.generation++;
     this.pending = true;
     this.state.searching = true;
     this.changed(false);
+  }
+
+  /**
+   * Streaming output can evict scrollback while a replacement scan is still
+   * pending. Move the retained matches onto the current row numbering in one
+   * step, dropping the ones that scrolled out of history, so highlights and
+   * navigation never target unrelated rows until the replacement scan publishes.
+   */
+  private translate(core: TerminalCore | undefined): void {
+    if (!core || !this.matches.length) return;
+    const discarded = core.getScrollbackDiscardedCount?.() ?? 0;
+    const shift = discarded - this.discarded;
+    if (shift <= 0) return;
+    const previous =
+      this.state.activeIndex >= 0
+        ? absoluteMatch(this.matches[this.state.activeIndex], this.discarded)
+        : undefined;
+    const matches: SearchMatch[] = [];
+    for (const match of this.matches) {
+      // A match whose start row left history can no longer be found by a scan.
+      if (match.start.row < shift) continue;
+      matches.push({
+        start: { ...match.start, row: match.start.row - shift },
+        end: { ...match.end, row: match.end.row - shift },
+      });
+    }
+    this.matches = matches;
+    this.discarded = discarded;
+    this.state.count = matches.length;
+    this.state.activeIndex = this.resolveActive(previous, matches, discarded);
   }
 
   /**
