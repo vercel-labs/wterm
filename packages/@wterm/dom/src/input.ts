@@ -185,6 +185,9 @@ export class InputHandler {
     x: number;
     y: number;
   } | null = null;
+  // Wheel travel that has not reached a whole step yet, in CSS pixels.
+  private wheelTravelX = 0;
+  private wheelTravelY = 0;
   private focused = false;
   private accessibility: InputAccessibility;
   private suppressedKeyUps = new Set<string>();
@@ -279,7 +282,7 @@ export class InputHandler {
       if (this.touchPrimary && !this.textarea.value) this.resetInputValue();
       this.positionTextarea();
       this.element.classList.add("focused");
-      if (this.getBridge()?.focusEvents?.()) this.onData("\x1b[I");
+      if (this.getBridge()?.focusEvents?.()) this.onData("\x1b[I", true);
     };
     this._onBlur = () => {
       this.tabExitArmed = false;
@@ -296,9 +299,10 @@ export class InputHandler {
       this.element.classList.remove("focused");
       this.stopMouseCapture();
       this.lastMouseMotion = null;
+      this.resetWheelTravel();
       this.pressedModifiers.clear();
       this.deliveredKeys.clear();
-      if (this.getBridge()?.focusEvents?.()) this.onData("\x1b[O");
+      if (this.getBridge()?.focusEvents?.()) this.onData("\x1b[O", true);
     };
     this._onMouseDown = (event) => {
       this.tabExitArmed = false;
@@ -1024,6 +1028,7 @@ export class InputHandler {
         encoding !== "urxvt")
     ) {
       this.lastMouseMotion = null;
+      this.resetWheelTravel();
       return;
     }
     if (kind === "wheel") {
@@ -1036,6 +1041,7 @@ export class InputHandler {
           maxScrollTop - this.element.scrollTop > SCROLLBACK_BOTTOM_TOLERANCE)
       ) {
         this.lastMouseMotion = null;
+        this.resetWheelTravel();
         if (wheel.shiftKey) {
           const delta =
             Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY)
@@ -1143,6 +1149,7 @@ export class InputHandler {
         (kind === "move" && supportedButtons === 0))
     ) {
       this.lastMouseMotion = null;
+      this.resetWheelTravel();
       return;
     }
     const pixels = encoding === "sgr-pixels";
@@ -1167,9 +1174,28 @@ export class InputHandler {
       (event.ctrlKey ? 16 : 0);
     let code: number;
     let final = "M";
+    let repeats = 1;
     if (kind === "wheel") {
       const wheel = event as WheelEvent;
-      if (Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY)) {
+      if (encoding === "sgr") {
+        const travel = this.takeWheelSteps(wheel, rowHeight);
+        if (travel === null) {
+          // Less than a whole step of travel: keep the remainder for the next
+          // event without letting the browser scroll under the application.
+          this.lastMouseMotion = null;
+          event.preventDefault();
+          return;
+        }
+        code =
+          (travel.horizontal
+            ? travel.steps < 0
+              ? 66
+              : 67
+            : travel.steps < 0
+              ? 64
+              : 65) | modifiers;
+        repeats = Math.abs(travel.steps);
+      } else if (Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY)) {
         if (wheel.deltaX === 0) return;
         code = (wheel.deltaX < 0 ? 66 : 67) | modifiers;
       } else {
@@ -1238,16 +1264,72 @@ export class InputHandler {
       view.addEventListener("mouseup", this._onMouseUp);
     }
     event.preventDefault();
-    if (legacy) {
-      if (this.onBinary) this.onBinary(legacy);
-      else this.onData(String.fromCharCode(...legacy));
-    } else if (encoding === "utf8") {
-      this.onData(`\x1b[M${String.fromCodePoint(code + 32, x + 32, y + 32)}`);
-    } else if (encoding === "urxvt") {
-      this.onData(`\x1b[${code + 32};${x};${y}M`);
-    } else {
-      this.onData(`\x1b[<${code};${x};${y}${final}`);
+    for (let repeat = 0; repeat < repeats; repeat++) {
+      if (legacy) {
+        if (this.onBinary) this.onBinary(legacy);
+        else this.onData(String.fromCharCode(...legacy));
+      } else if (encoding === "utf8") {
+        this.onData(`\x1b[M${String.fromCodePoint(code + 32, x + 32, y + 32)}`);
+      } else if (encoding === "urxvt") {
+        this.onData(`\x1b[${code + 32};${x};${y}M`);
+      } else {
+        this.onData(`\x1b[<${code};${x};${y}${final}`);
+      }
     }
+  }
+
+  /**
+   * Converts wheel travel into whole steps, keeping the sub-step remainder so
+   * a gesture split into more events reports the same distance as fewer.
+   */
+  private takeWheelSteps(
+    wheel: WheelEvent,
+    rowHeight: number,
+  ): { horizontal: boolean; steps: number } | null {
+    const { deltaX, deltaY } = wheel;
+    // A zero-delta event carries no travel, so it must not flush a remainder
+    // left by an earlier gesture.
+    if (deltaX === 0 && deltaY === 0) return null;
+    // Decide the axis from this event alone; the accumulated remainders must
+    // not steer a diagonal gesture onto the other axis.
+    const horizontal = Math.abs(deltaX) > Math.abs(deltaY);
+    const scale =
+      wheel.deltaMode === 1
+        ? rowHeight
+        : wheel.deltaMode === 2
+          ? this.element.clientHeight || rowHeight
+          : 1;
+    const step = rowHeight > 0 ? rowHeight : 1;
+    if (horizontal) {
+      // Travel along the suppressed axis never contributes to a report.
+      this.wheelTravelY = 0;
+      this.wheelTravelX += deltaX * scale;
+      const travel = this.wheelTravelX;
+      if (!Number.isFinite(travel)) {
+        this.resetWheelTravel();
+        return null;
+      }
+      const steps = Math.trunc(travel / step);
+      if (steps === 0) return null;
+      this.wheelTravelX -= steps * step;
+      return { horizontal, steps };
+    }
+    this.wheelTravelX = 0;
+    this.wheelTravelY += deltaY * scale;
+    const travel = this.wheelTravelY;
+    if (!Number.isFinite(travel)) {
+      this.resetWheelTravel();
+      return null;
+    }
+    const steps = Math.trunc(travel / step);
+    if (steps === 0) return null;
+    this.wheelTravelY -= steps * step;
+    return { horizontal, steps };
+  }
+
+  private resetWheelTravel(): void {
+    this.wheelTravelX = 0;
+    this.wheelTravelY = 0;
   }
 
   private stopMouseCapture(): void {

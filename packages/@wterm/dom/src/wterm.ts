@@ -636,9 +636,10 @@ export class WTerm {
     const maxScrollTop = frame.maxScrollTop;
     const target = Math.max(0, Math.min(value, maxScrollTop));
     this._pinnedToBottom = maxScrollTop - target < 5;
-    if (target !== frame.viewportScrollTop || frame.restoreScroll) {
-      this._programmaticScrollTop = target;
-    }
+    // The position read before this frame is still the one the element shows,
+    // so assigning it would only force a synchronous layout.
+    if (target === frame.viewportScrollTop && !frame.restoreScroll) return;
+    this._programmaticScrollTop = target;
     this.element.scrollTop = target;
   }
 

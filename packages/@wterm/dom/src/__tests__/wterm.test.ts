@@ -1154,6 +1154,40 @@ describe("WTerm", () => {
       term.focus();
       expect(focusSpy).toHaveBeenCalled();
     });
+
+    it("keeps the scroll position when focus reporting is enabled", async () => {
+      const onData = vi.fn();
+      (mockBridge as TerminalCore).focusEvents = () => true;
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2023,
+      });
+      let scrollTop = 60;
+      Object.defineProperty(element, "scrollTop", {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.min(value, 1823);
+        },
+      });
+      const term = new WTerm(element, { autoResize: false, onData });
+      await term.init();
+      onData.mockClear();
+      scrollTop = 60;
+      const textarea = element.querySelector("textarea")!;
+
+      textarea.blur();
+      expect(onData).toHaveBeenLastCalledWith("\x1b[O");
+      expect(scrollTop).toBe(60);
+
+      term.focus();
+      expect(onData).toHaveBeenLastCalledWith("\x1b[I");
+      expect(scrollTop).toBe(60);
+    });
   });
 
   describe("onData echo fallback", () => {
@@ -2168,6 +2202,35 @@ describe("WTerm", () => {
       await term.init();
 
       expect(element.classList.contains("has-scrollback")).toBe(false);
+    });
+
+    it("skips the scrollTop write when a frame keeps the current position", async () => {
+      vi.mocked(mockBridge.getScrollbackCount).mockReturnValue(95);
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+        cb(performance.now());
+        return 1;
+      });
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2023,
+      });
+      const scroll = installScrollTop(1820, (value) => value);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+
+      term.write("first frame");
+      expect(scroll.requests.length).toBeGreaterThan(0);
+      const bottom = element.scrollTop;
+      scroll.requests.length = 0;
+
+      term.write("second frame");
+
+      expect(scroll.requests).toEqual([]);
+      expect(element.scrollTop).toBe(bottom);
     });
 
     it("scrolls to the exact bottom when output arrives", async () => {

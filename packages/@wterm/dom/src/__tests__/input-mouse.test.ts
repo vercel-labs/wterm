@@ -60,7 +60,7 @@ describe("InputHandler mouse and focus modes", () => {
       new MouseEvent("mouseup", { button: 0, clientX: 105, clientY: 75 }),
     );
     const wheel = new WheelEvent("wheel", {
-      deltaY: 100,
+      deltaY: 10,
       clientX: 105,
       clientY: 75,
       cancelable: true,
@@ -401,14 +401,14 @@ describe("InputHandler mouse and focus modes", () => {
     );
     container.dispatchEvent(
       new WheelEvent("wheel", {
-        deltaX: -100,
+        deltaX: -10,
         clientX: 105,
         clientY: 75,
       }),
     );
     container.dispatchEvent(
       new WheelEvent("wheel", {
-        deltaX: 100,
+        deltaX: 10,
         clientX: 105,
         clientY: 75,
       }),
@@ -430,6 +430,119 @@ describe("InputHandler mouse and focus modes", () => {
       "\x1b[<66;10;5M",
       "\x1b[<67;10;5M",
     ]);
+  });
+
+  describe("wheel report distance", () => {
+    const wheel = (deltaY: number, deltaMode = 0) =>
+      new WheelEvent("wheel", {
+        deltaY,
+        deltaMode,
+        clientX: 105,
+        clientY: 75,
+        cancelable: true,
+      });
+
+    it("reports one step per row of travel instead of one per event", () => {
+      // The fixture grid is 400px tall with 40 rows, so a step is 10px.
+      for (let i = 0; i < 40; i++) container.dispatchEvent(wheel(2));
+
+      expect(received).toEqual(Array(8).fill("\x1b[<65;10;5M"));
+    });
+
+    it("reports the same travel for one large event as for many small ones", () => {
+      container.dispatchEvent(wheel(80));
+
+      expect(received).toEqual(Array(8).fill("\x1b[<65;10;5M"));
+    });
+
+    it("carries travel below one step into the next event", () => {
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual([]);
+
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual(["\x1b[<65;10;5M"]);
+
+      container.dispatchEvent(wheel(3));
+      expect(received).toEqual(["\x1b[<65;10;5M"]);
+    });
+
+    it("normalizes line-mode deltas to rows", () => {
+      container.dispatchEvent(wheel(3, 1));
+      expect(received).toEqual(Array(3).fill("\x1b[<65;10;5M"));
+
+      received = [];
+      container.dispatchEvent(wheel(-2, 1));
+      expect(received).toEqual(Array(2).fill("\x1b[<64;10;5M"));
+    });
+
+    it("keeps sub-step events from scrolling the browser natively", () => {
+      const partial = wheel(2);
+      container.dispatchEvent(partial);
+
+      expect(received).toEqual([]);
+      expect(partial.defaultPrevented).toBe(true);
+    });
+
+    it("treats split and coalesced diagonal gestures identically", () => {
+      const diagonal = (deltaX: number, deltaY: number) =>
+        new WheelEvent("wheel", {
+          deltaX,
+          deltaY,
+          clientX: 105,
+          clientY: 75,
+          cancelable: true,
+        });
+      // A fresh handler gives each gesture stream a clean accumulator.
+      const restart = () => {
+        handler.destroy();
+        handler = new InputHandler(
+          container,
+          (data) => received.push(data),
+          () => core,
+        );
+        container.querySelector("textarea")!.focus({ preventScroll: true });
+        received = [];
+      };
+
+      // Two vertically dominant events carry the same travel as one coalesced
+      // event, and both must report only the vertical axis.
+      container.dispatchEvent(diagonal(14, 18));
+      container.dispatchEvent(diagonal(14, 18));
+      const split = [...received];
+      expect(split).toEqual(Array(3).fill("\x1b[<65;10;5M"));
+
+      restart();
+      container.dispatchEvent(diagonal(28, 36));
+      expect(received).toEqual(split);
+
+      // A zero-delta event reports nothing and does not flush a remainder.
+      const idle = diagonal(0, 0);
+      container.dispatchEvent(idle);
+      expect(received).toEqual(split);
+      expect(idle.defaultPrevented).toBe(true);
+
+      // Suppressed perpendicular travel is dropped instead of reported.
+      received = [];
+      container.dispatchEvent(diagonal(10, 0));
+      expect(received).toEqual(["\x1b[<67;10;5M"]);
+    });
+
+    it("does not carry native scrollback travel into reports", () => {
+      Object.defineProperties(container, {
+        clientHeight: { value: 400, configurable: true },
+        scrollHeight: { value: 800, configurable: true },
+      });
+      container.scrollTop = 0;
+      container.dispatchEvent(wheel(9));
+      expect(received).toEqual([]);
+
+      container.scrollTop = 400;
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual([]);
+
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual(["\x1b[<65;10;5M"]);
+    });
   });
 
   it("captures a drag until release outside the terminal", () => {
@@ -532,7 +645,7 @@ describe("InputHandler mouse and focus modes", () => {
     const wheel = () =>
       new WheelEvent("wheel", {
         cancelable: true,
-        deltaY: 100,
+        deltaY: 10,
         clientX: 105,
         clientY: 75,
       });
@@ -728,6 +841,24 @@ describe("InputHandler mouse and focus modes", () => {
     textarea.dispatchEvent(new FocusEvent("focus"));
     textarea.dispatchEvent(new FocusEvent("blur"));
     expect(received).toEqual([]);
+  });
+
+  it("keeps focus reports from scrolling the viewport to the bottom", () => {
+    const calls: Array<[string, boolean | undefined]> = [];
+    handler.destroy();
+    handler = new InputHandler(
+      container,
+      (data, preserveScroll) => calls.push([data, preserveScroll]),
+      () => core,
+    );
+    const textarea = container.querySelector("textarea")!;
+    textarea.focus({ preventScroll: true });
+    textarea.blur();
+
+    expect(calls).toEqual([
+      ["\x1b[I", true],
+      ["\x1b[O", true],
+    ]);
   });
 
   it("preserves native shift selection", () => {
