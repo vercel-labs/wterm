@@ -1509,7 +1509,7 @@ export class Renderer {
     if (this.gpuShown) this._placeGpuCanvas();
     this.gpuAllDirty = true;
     this.colorsChanged = false;
-    this.selection.afterRender(this.selectionRows(), positions);
+    this.selection.afterRender(core, this.selectionRows(), positions);
     this.painted = true;
   }
 
@@ -1531,10 +1531,22 @@ export class Renderer {
   }
 
   /** Plain text for the native selection, or null when this terminal does not own it. */
-  getSelectionText(): string | null {
+  getSelectionText(core?: TerminalCore): string | null {
     const terminal = this.container.parentElement;
     if (!terminal) return null;
-    return getSelectionText(terminal, this.selectionRows());
+    // Retained history between two mounted endpoints can only come from a core
+    // that still matches the painted frame.
+    const current =
+      this.painted &&
+      core !== undefined &&
+      core.getScrollbackCount() === this._renderedScrollbackCount &&
+      (core.getScrollbackDiscardedCount?.() ?? 0) ===
+        this._renderedDiscardedCount;
+    return getSelectionText(
+      terminal,
+      this.selectionRows(),
+      current ? core : undefined,
+    );
   }
 
   private *selectionRows() {

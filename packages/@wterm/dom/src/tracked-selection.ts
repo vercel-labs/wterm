@@ -33,8 +33,26 @@ export class TrackedSelection {
     native: NativeSelection;
   } | null = null;
   private painted = true;
+  /** Retained-buffer counts of the frame the mounted rows were painted from. */
+  private frame: { scrollback: number; discarded: number } | null = null;
 
   constructor(private terminal: HTMLElement) {}
+
+  /**
+   * The core can fill rows between two mounted endpoints only while it still
+   * describes the painted frame; its history rows are numbered from the newest
+   * one, so any write since that frame would read the wrong rows.
+   */
+  private history(core: TerminalCore): TerminalCore | undefined {
+    const frame = this.frame;
+    if (
+      !frame ||
+      core.getScrollbackCount() !== frame.scrollback ||
+      (core.getScrollbackDiscardedCount?.() ?? 0) !== frame.discarded
+    )
+      return undefined;
+    return core;
+  }
 
   private matches(): boolean {
     if (!selectionMayExist(this.terminal.ownerDocument)) return false;
@@ -71,7 +89,7 @@ export class TrackedSelection {
     // The browser can select an older synchronized frame. Never pin those
     // coordinates into the newer core state.
     if (!this.painted || !core.trackPosition) return;
-    const value = readSelection(this.terminal, rows);
+    const value = readSelection(this.terminal, rows, this.history(core));
     if (
       !value ||
       !value.text.length ||
@@ -128,10 +146,16 @@ export class TrackedSelection {
   }
 
   afterRender(
+    core: TerminalCore,
     rows: Iterable<SelectedRow>,
     positions: { start: TerminalPosition; end: TerminalPosition } | null,
   ): void {
     this.painted = true;
+    // The rows were just painted from this core, so its history is the frame.
+    this.frame = {
+      scrollback: core.getScrollbackCount(),
+      discarded: core.getScrollbackDiscardedCount?.() ?? 0,
+    };
     const current = this.current;
     if (!current || !positions) return;
     const mounted = Array.from(rows);
@@ -163,7 +187,12 @@ export class TrackedSelection {
     current.native = this.snapshot(selection);
     // Pins track locations, not immutable text. Erases/overwrites must not
     // quietly change what a pending Copy would send to another application.
-    if (readSelection(this.terminal, mounted)?.text !== current.text)
+    // Read the same history fill as Copy, so an unmounted gap does not read as
+    // a text change on its own.
+    if (
+      readSelection(this.terminal, mounted, this.history(core))?.text !==
+      current.text
+    )
       this.clear();
   }
 
