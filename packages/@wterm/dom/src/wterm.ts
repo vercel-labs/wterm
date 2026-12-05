@@ -234,6 +234,8 @@ export class WTerm {
   private _textCapture = new TextCapture();
   private _outputAnnouncements: OutputAnnouncements;
   private _searchReveal = false;
+  /** Alternate-screen state of the buffer the published search results came from. */
+  private _searchAltScreen = false;
   private _onClickFocus: (event: MouseEvent) => void;
   private _onScroll: () => void;
   private _onModifierChange: (event: KeyboardEvent) => void;
@@ -538,6 +540,7 @@ export class WTerm {
       else this._syncCssThemeColors();
       this.cols = this.bridge.getCols();
       this.rows = this.bridge.getRows();
+      this._searchAltScreen = this.bridge.usingAltScreen?.() ?? false;
 
       if (this._debugEnabled) {
         this.debug = new DebugAdapter();
@@ -644,9 +647,15 @@ export class WTerm {
     const maxScrollTop = frame.maxScrollTop;
     const target = Math.max(0, Math.min(value, maxScrollTop));
     this._pinnedToBottom = maxScrollTop - target < 5;
-    // The position read before this frame is still the one the element shows,
-    // so assigning it would only force a synchronous layout.
-    if (target === frame.viewportScrollTop && !frame.restoreScroll) return;
+    // Skip redundant scrollTop writes on idle frames and keep Firefox's
+    // fractional native-bottom scrollTop within one pixel so text does not
+    // jitter; explicit restores still land exactly.
+    if (
+      !frame.restoreScroll &&
+      Math.abs(frame.viewportScrollTop - target) <=
+        PROGRAMMATIC_SCROLL_TOLERANCE
+    )
+      return;
     this._programmaticScrollTop = target;
     this.element.scrollTop = target;
   }
@@ -762,7 +771,7 @@ export class WTerm {
     const synchronized = this.bridge.synchronizedOutput?.() ?? false;
     const generation = this.bridge.synchronizedOutputGeneration?.() ?? 0;
     this._updateSynchronizedOutput(synchronized, generation);
-    this._invalidateSearch();
+    this._invalidateSearch(true);
     if (this._synchronizedOutputState !== "held") {
       this._setupRendererIfNeeded();
       this._scheduleRender();
@@ -880,7 +889,7 @@ export class WTerm {
     const synchronized = this.bridge.synchronizedOutput?.() ?? false;
     const generation = this.bridge.synchronizedOutputGeneration?.() ?? 0;
     this._updateSynchronizedOutput(synchronized, generation);
-    this._invalidateSearch();
+    this._invalidateSearch(true);
     if (this._synchronizedOutputState !== "held") {
       this._setupRendererIfNeeded();
       this._scheduleRender();
@@ -1219,10 +1228,27 @@ export class WTerm {
     selection.removeAllRanges();
   }
 
-  private _invalidateSearch(): void {
+  private _invalidateSearch(retain = false): void {
+    const altScreen = this.bridge?.usingAltScreen?.() ?? false;
+    const screenChanged = altScreen !== this._searchAltScreen;
+    this._searchAltScreen = altScreen;
     if (!this.getSearchState().query) return;
     this._searchReveal = false;
-    this._search.invalidate();
+    // Match coordinates belong to the screen that produced them, so a screen
+    // switch drops the old ones instead of drawing them over unrelated rows.
+    if (screenChanged) {
+      this._search.invalidate();
+      this._paintSearch();
+      return;
+    }
+    // A held synchronized frame has not reached the display yet; publishing
+    // matches for it now would highlight text the user cannot see.
+    if (this._synchronizedOutputState === "held") {
+      this._search.pause();
+      return;
+    }
+    if (retain) this._search.refresh(this.bridge ?? undefined);
+    else this._search.invalidate();
     this._paintSearch();
   }
 
