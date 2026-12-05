@@ -621,7 +621,15 @@ export class WTerm {
   }
 
   private _scrollToBottom(): void {
-    this._setScrollTop(this.element.scrollHeight);
+    // Input handlers call this once per report, and one wheel event can carry
+    // several steps. Assigning scrollTop while the viewport already shows the
+    // bottom forces a synchronous layout without moving anything.
+    const el = this.element;
+    if (el.scrollHeight - el.clientHeight <= el.scrollTop) {
+      this._pinnedToBottom = true;
+      return;
+    }
+    this._setScrollTop(el.scrollHeight);
   }
 
   private _setScrollTop(value: number, frame?: RenderFrame): void {

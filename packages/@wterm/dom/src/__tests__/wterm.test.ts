@@ -2483,6 +2483,58 @@ describe("WTerm", () => {
     });
   });
 
+  describe("wheel reports", () => {
+    it("emits every step without rewriting scrollTop at the bottom", async () => {
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(1000);
+      vi.mocked(mockBridge.mouseSgr).mockReturnValue(true);
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 200,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 2000,
+      });
+      Object.defineProperty(element, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({ left: 0, top: 0, width: 800, height: 264 }),
+      });
+      let actual = 1800;
+      const requests: number[] = [];
+      Object.defineProperty(element, "scrollTop", {
+        configurable: true,
+        get: () => actual,
+        set: (value: number) => {
+          requests.push(value);
+          actual = Math.min(value, 1800);
+        },
+      });
+      const received: string[] = [];
+      const term = new WTerm(element, {
+        autoResize: false,
+        onData: (data) => received.push(data),
+      });
+      await term.init();
+      actual = 1800;
+      requests.length = 0;
+
+      const wheel = new WheelEvent("wheel", {
+        deltaY: 3,
+        deltaMode: 1,
+        clientX: 105,
+        clientY: 22,
+        cancelable: true,
+      });
+      element.dispatchEvent(wheel);
+
+      // One report per step, and the viewport already shows the bottom, so
+      // none of them may assign scrollTop.
+      expect(received).toEqual(Array(3).fill("\x1b[<65;11;3M"));
+      expect(requests).toEqual([]);
+      expect(wheel.defaultPrevented).toBe(true);
+    });
+  });
+
   describe("destroy", () => {
     it("clears element innerHTML", async () => {
       const term = new WTerm(element, { autoResize: false });

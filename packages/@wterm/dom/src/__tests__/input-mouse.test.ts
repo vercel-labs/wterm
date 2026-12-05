@@ -527,6 +527,27 @@ describe("InputHandler mouse and focus modes", () => {
       expect(received).toEqual(["\x1b[<67;10;5M"]);
     });
 
+    it("drops a sub-step remainder when another encoding reports", () => {
+      // Half a step in SGR leaves travel in the accumulator.
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual([]);
+
+      // X10 reports whole steps, so its wheel event must not inherit the
+      // remainder of the SGR gesture that came before it.
+      core.mouseSgr = () => false;
+      core.mouseEncoding = () => "x10";
+      container.dispatchEvent(wheel(100));
+      const x10 = [...received];
+      expect(x10).toEqual([String.fromCharCode(27, 91, 77, 97, 42, 37)]);
+
+      // Half a step back in SGR starts from zero instead of finishing the step
+      // the X10 event abandoned.
+      core.mouseSgr = () => true;
+      core.mouseEncoding = () => "sgr";
+      container.dispatchEvent(wheel(5));
+      expect(received).toEqual(x10);
+    });
+
     it("does not carry native scrollback travel into reports", () => {
       Object.defineProperties(container, {
         clientHeight: { value: 400, configurable: true },

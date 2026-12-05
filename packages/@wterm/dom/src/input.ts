@@ -1031,6 +1031,10 @@ export class InputHandler {
       this.resetWheelTravel();
       return;
     }
+    // A sub-step remainder belongs to the SGR gesture that produced it. Every
+    // other encoding reports whole steps, so a gesture that returns to SGR
+    // must start from zero instead of finishing the abandoned step.
+    if (encoding !== "sgr") this.resetWheelTravel();
     if (kind === "wheel") {
       const wheel = event as WheelEvent;
       const maxScrollTop =
