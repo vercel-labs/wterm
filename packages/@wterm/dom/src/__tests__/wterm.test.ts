@@ -2790,7 +2790,7 @@ describe("visual viewport", () => {
     scale: number;
   };
 
-  beforeEach(() => {
+  beforeEach(({ onTestFinished }) => {
     vi.mocked(MockedWasmBridge.load).mockResolvedValue(createMockBridge());
     element = document.createElement("div");
     document.body.appendChild(element);
@@ -2810,16 +2810,19 @@ describe("visual viewport", () => {
       offsetTop: 0,
       scale: 1,
     });
-    vi.stubGlobal("visualViewport", viewport);
-    Object.defineProperty(window, "innerHeight", {
-      value: 424,
-      configurable: true,
-    });
-    Object.defineProperty(window, "visualViewport", {
-      value: viewport,
-      configurable: true,
-    });
-    vi.stubGlobal(
+    // unstubAllGlobals would also remove the shared getComputedStyle stub.
+    function stub(target: object, name: string, value: unknown) {
+      const previous = Object.getOwnPropertyDescriptor(target, name);
+      Object.defineProperty(target, name, { value, configurable: true });
+      onTestFinished(() => {
+        if (previous) Object.defineProperty(target, name, previous);
+        else Reflect.deleteProperty(target, name);
+      });
+    }
+    stub(window, "innerHeight", 424);
+    stub(window, "visualViewport", viewport);
+    stub(
+      globalThis,
       "ResizeObserver",
       class {
         constructor(cb: ResizeObserverCallback) {
@@ -2834,7 +2837,6 @@ describe("visual viewport", () => {
 
   afterEach(() => {
     element.remove();
-    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
