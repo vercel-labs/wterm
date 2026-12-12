@@ -13,15 +13,18 @@ See the full [API Reference](/api-reference#terminal-options) for types, default
 
 Set `renderer: "webgl"` to paint live output on a WebGL2 canvas instead of
 updating DOM text every frame. Use it for full-screen apps that redraw the
-whole grid, such as `btop`, games, and video, and for pages with many panes.
-All terminals on a page share one WebGL2 context, so large pane grids are not
-limited by the browser's cap on live contexts.
+whole grid, such as `btop`, games, and video. Each terminal draws directly into
+its own visible canvas, avoiding a copy from a shared offscreen framebuffer.
+Each active WebGL terminal uses a context and glyph atlas. Pause inactive panes
+to release their contexts; resuming recreates them. Browsers limit the number
+of live contexts, so large visible pane grids may fall back to DOM rendering.
 
 The DOM text remains the source for selection, find, copying, and screen
 readers. It catches up when output goes quiet and as soon as the pointer or
 wheel touches the terminal. While text is selected, searched, or scrolled into
 history, the terminal shows the DOM text; the canvas resumes with the next
-live output. Without WebGL2, the option falls back to `"dom"`.
+live output. If WebGL2 is unavailable or its context is lost, the terminal
+falls back to `"dom"`.
 
 ```ts
 const term = new WTerm(element, { renderer: "webgl" });
