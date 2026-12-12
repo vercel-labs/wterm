@@ -108,6 +108,10 @@ initialization; subsequent container changes still auto-resize. Hidden or
 unmeasurable containers use the 80×24 defaults until they can be measured.
 With `autoResize: false`, dimensions retain their explicit values or defaults.
 
+WTerm measures the grid in CSS layout pixels. For example, applying
+`transform: scale(0.5)` to a parent halves the terminal's displayed width and
+height without changing the number of columns or rows.
+
 After `init()` or `resize()`, read `wt.cols` and `wt.rows` to size a connected
 PTY. `onResize(cols, rows)` also receives the applied grid size, including when
 initialization changes the requested size. A core can

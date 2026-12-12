@@ -913,6 +913,64 @@ describe("WTerm", () => {
   });
 
   describe("resize", () => {
+    it.each([
+      { cell: 8.4375, scale: 0.5, host: 800, cols: 94 },
+      { cell: 9.609375, scale: 0.5, host: 800, cols: 83 },
+      { cell: 9.609375, scale: 1.00004, host: 768.75, cols: 80 },
+      { cell: 9.609375, scale: 1, host: 1201.171875, cols: 125 },
+    ])(
+      "fits scaled cells of $cell px at scale($scale)",
+      async ({ cell, scale, host, cols }) => {
+        let width = host;
+        const layout = (node: Element) => ({
+          width: node === element ? width : node.textContent === "W" ? cell : 8,
+          height: node === element ? 400 : 17,
+        });
+        const style = getComputedStyle(element);
+        vi.spyOn(globalThis, "getComputedStyle").mockImplementation((node) => {
+          const size = layout(node);
+          return {
+            ...style,
+            width: `${Number(size.width.toPrecision(6))}px`,
+            height: `${size.height}px`,
+            paddingTop: "0px",
+            paddingBottom: "0px",
+          } as CSSStyleDeclaration;
+        });
+        vi.spyOn(
+          HTMLElement.prototype,
+          "getBoundingClientRect",
+        ).mockImplementation(function (this: HTMLElement) {
+          const size = layout(this);
+          return {
+            width: size.width * scale,
+            height: size.height * scale,
+          } as DOMRect;
+        });
+
+        const term = new WTerm(element);
+        await term.init();
+        expect(element.style.getPropertyValue("--term-cell-width")).toBe(
+          `${cell}px`,
+        );
+        expect(element.style.getPropertyValue("--term-row-height")).toBe(
+          "17px",
+        );
+        expect(element.style.getPropertyValue("--term-block-spacing")).toBe(
+          `${cell - 8}px`,
+        );
+        expect([term.cols, term.rows]).toEqual([cols, 23]);
+        for (const count of [80, 125]) {
+          width = count * cell;
+          term.fit();
+          expect([term.cols, term.rows]).toEqual([count, 23]);
+          width -= 1 / 64;
+          term.fit();
+          expect([term.cols, term.rows]).toEqual([count - 1, 23]);
+        }
+      },
+    );
+
     it("keeps fractional CSS row heights during initialization", async () => {
       vi.spyOn(
         HTMLElement.prototype,

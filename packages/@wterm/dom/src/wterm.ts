@@ -81,6 +81,19 @@ const THEME_PROPERTIES = [
   ...Array.from({ length: 16 }, (_, index) => `--term-color-${index}`),
 ];
 
+function layoutPixels(css: string, rendered: number): number {
+  const size = parseFloat(css);
+  if (!Number.isFinite(size)) return rendered;
+  // Chromium serializes 1/64px layout units to six significant digits.
+  // Restore a unit only when it uniquely fits that rounding interval.
+  const step = 10 ** (Math.floor(Math.log10(size)) - 5);
+  if (step >= 1 / 64) return size;
+  const subpixel = Math.round(size * 64) / 64;
+  return Math.abs(subpixel - size) <= step / 2 + Number.EPSILON * size
+    ? subpixel
+    : size;
+}
+
 function assertScrollbackLines(lines: number): void {
   if (!Number.isInteger(lines) || lines < 0 || lines > 0xffffffff)
     throw new RangeError(`Invalid scrollback line count: ${lines}`);
@@ -225,6 +238,8 @@ export class WTerm {
   private _pendingResizeScrollTop: number | null = null;
   private _rowHeight = 0;
   private _charWidth = 0;
+  // Hit tests use client coordinates, which include ancestor transforms.
+  private _clientCell: { charWidth: number; rowHeight: number } | null = null;
   private _windowSizeQueryState: 0 | 1 | 2 | 3 | 4 | 6 = 0;
   /** Theme color queries in the output, including ones cut by a write boundary. */
   private _themeQueries = new ThemeQueryScanner();
@@ -332,7 +347,7 @@ export class WTerm {
         const point = this.renderer?.positionAt(
           event.target,
           event.clientX,
-          this._charWidth,
+          this._clientCell?.charWidth ?? 0,
         );
         if (
           !point ||
@@ -352,7 +367,7 @@ export class WTerm {
               bounds.top + 1,
               Math.min(bounds.bottom - 1, event.clientY),
             ),
-            this._charWidth,
+            this._clientCell?.charWidth ?? 0,
           ) ?? null
         );
       },
@@ -418,7 +433,7 @@ export class WTerm {
       const position = this.renderer?.positionAt(
         event.target,
         event.clientX,
-        this._charWidth,
+        this._clientCell?.charWidth ?? 0,
       );
       if (!position || !this.bridge) return;
       if (
@@ -563,10 +578,7 @@ export class WTerm {
         (data, preserveScroll = false) =>
           this._deliverInput(data, preserveScroll),
         () => this.bridge,
-        () =>
-          this._charWidth > 0 && this._rowHeight > 0
-            ? { charWidth: this._charWidth, rowHeight: this._rowHeight }
-            : null,
+        () => this._clientCell,
         () => {
           this._rectangleDrag.cancel();
           this._historySelection.clear();
@@ -917,6 +929,7 @@ export class WTerm {
     if (!measured) return null;
     const style = getComputedStyle(this.element);
     const rect = this.element.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
     const pixels = (value: string) => parseFloat(value) || 0;
     const bordersX =
       pixels(style.borderLeftWidth) + pixels(style.borderRightWidth);
@@ -930,18 +943,26 @@ export class WTerm {
       0,
       this.element.offsetHeight - this.element.clientHeight - bordersY,
     );
-    const width =
-      rect.width -
-      pixels(style.paddingLeft) -
-      pixels(style.paddingRight) -
-      bordersX -
-      scrollbarWidth;
-    const height =
-      rect.height -
-      pixels(style.paddingTop) -
-      pixels(style.paddingBottom) -
-      bordersY -
-      scrollbarHeight;
+    const contentSize = (css: string, rendered: number, inset: number) =>
+      style.boxSizing === "border-box"
+        ? layoutPixels(css, rendered) - inset
+        : layoutPixels(css, rendered - inset);
+    const width = contentSize(
+      style.width,
+      rect.width,
+      pixels(style.paddingLeft) +
+        pixels(style.paddingRight) +
+        bordersX +
+        scrollbarWidth,
+    );
+    const height = contentSize(
+      style.height,
+      rect.height,
+      pixels(style.paddingTop) +
+        pixels(style.paddingBottom) +
+        bordersY +
+        scrollbarHeight,
+    );
     if (width <= 0 || height <= 0) return null;
     const cols = Math.max(1, Math.floor(width / measured.charWidth));
     const rows = Math.max(1, Math.floor(height / measured.rowHeight));
@@ -1013,7 +1034,7 @@ export class WTerm {
     const origin = this.renderer.dragPositionAt(
       bounds.left,
       bounds.top + this.element.clientTop + 1,
-      this._charWidth,
+      this._clientCell?.charWidth ?? 0,
     );
     if (!origin) return false;
     const target = this.bridge.findPrompt(origin.row, direction);
@@ -1791,7 +1812,9 @@ export class WTerm {
     probe.style.position = "absolute";
     probe.textContent = "W";
     this._container.appendChild(probe);
-    const h = probe.getBoundingClientRect().height;
+    const rendered = probe.getBoundingClientRect().height;
+    const h =
+      rendered && layoutPixels(getComputedStyle(probe).height, rendered);
     probe.remove();
     if (h > 0) {
       this._rowHeight = h;
@@ -1820,12 +1843,19 @@ export class WTerm {
     row.appendChild(block);
 
     this._container.appendChild(row);
-    const charWidth = probe.getBoundingClientRect().width;
-    const blockWidth = block.getBoundingClientRect().width;
-    const rowHeight = row.getBoundingClientRect().height;
+    const clientWidth = probe.getBoundingClientRect().width;
+    const clientHeight = row.getBoundingClientRect().height;
+    // Resolved CSS sizes retain fractional layout pixels before transforms.
+    const charWidth = layoutPixels(getComputedStyle(probe).width, clientWidth);
+    const blockWidth = layoutPixels(
+      getComputedStyle(block).width,
+      block.getBoundingClientRect().width,
+    );
+    const rowHeight = layoutPixels(getComputedStyle(row).height, clientHeight);
     row.remove();
 
-    if (charWidth === 0 || rowHeight === 0) return null;
+    if (!clientWidth || !clientHeight || !charWidth || !rowHeight) return null;
+    this._clientCell = { charWidth: clientWidth, rowHeight: clientHeight };
     const changed =
       this._charWidth > 0 &&
       (charWidth !== this._charWidth || rowHeight !== this._rowHeight);
