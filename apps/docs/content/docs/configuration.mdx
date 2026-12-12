@@ -108,7 +108,8 @@ initialization; subsequent container changes still auto-resize. Hidden or
 unmeasurable containers use the 80×24 defaults until they can be measured.
 With `autoResize: false`, dimensions retain their explicit values or defaults.
 
-WTerm measures the grid in CSS layout pixels. For example, applying
+WTerm counts whole cells using fractional CSS layout measurements. For example,
+a 768.75px content box fits 125 columns at 6.15px per cell. Applying
 `transform: scale(0.5)` to a parent halves the terminal's displayed width and
 height without changing the number of columns or rows.
 

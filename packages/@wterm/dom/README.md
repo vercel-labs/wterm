@@ -246,8 +246,9 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `clearSearch()` | Cancel search and remove highlights |
 | `destroy()` | Clean up event listeners and DOM |
 
-`autoResize` and `fit()` use the container's layout dimensions. Scaling a
-parent with CSS `transform: scale()` changes the displayed size, not the grid.
+`autoResize` and `fit()` count whole cells using the fractional dimensions of
+the content box and each cell. Scaling a parent with CSS `transform: scale()`
+changes the displayed size, not the grid.
 
 After `init()` or `resize()`, `term.cols` and `term.rows` reflect the grid size
 the core actually uses. Use these values, or the values passed to `onResize`,

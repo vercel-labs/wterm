@@ -94,6 +94,12 @@ function layoutPixels(css: string, rendered: number): number {
     : size;
 }
 
+function fitCells(size: number, cellSize: number): number {
+  const count = size / cellSize;
+  // An exact decimal fit can divide to just below an integer (768.75 / 6.15).
+  return Math.max(1, Math.floor(count + Number.EPSILON * count));
+}
+
 function assertScrollbackLines(lines: number): void {
   if (!Number.isInteger(lines) || lines < 0 || lines > 0xffffffff)
     throw new RangeError(`Invalid scrollback line count: ${lines}`);
@@ -964,8 +970,8 @@ export class WTerm {
         scrollbarHeight,
     );
     if (width <= 0 || height <= 0) return null;
-    const cols = Math.max(1, Math.floor(width / measured.charWidth));
-    const rows = Math.max(1, Math.floor(height / measured.rowHeight));
+    const cols = fitCells(width, measured.charWidth);
+    const rows = fitCells(height, measured.rowHeight);
     return { cols, rows };
   }
 
@@ -1969,8 +1975,8 @@ export class WTerm {
     const { charWidth, rowHeight } = measured;
     const contentHeight = containerRect.height;
     const height = this._visibleContentHeight(contentHeight);
-    const newCols = Math.max(1, Math.floor(containerRect.width / charWidth));
-    const newRows = Math.max(1, Math.floor(height / rowHeight));
+    const newCols = fitCells(containerRect.width, charWidth);
+    const newRows = fitCells(height, rowHeight);
     const atBottom = this._isScrolledToBottom();
     this._setKeyboardInset(contentHeight - height);
     if (newCols !== this.cols || newRows !== this.rows) {

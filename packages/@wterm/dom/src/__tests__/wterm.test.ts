@@ -914,6 +914,7 @@ describe("WTerm", () => {
 
   describe("resize", () => {
     it.each([
+      { cell: 6.15, scale: 0.5, host: 768.75, cols: 125 },
       { cell: 8.4375, scale: 0.5, host: 800, cols: 94 },
       { cell: 9.609375, scale: 0.5, host: 800, cols: 83 },
       { cell: 9.609375, scale: 1.00004, host: 768.75, cols: 80 },
@@ -2837,14 +2838,14 @@ describe("visual viewport", () => {
     vi.restoreAllMocks();
   });
 
-  async function mount() {
+  async function mount(charWidth = 10, rowHeight = 20) {
     const term = new WTerm(element);
     vi.spyOn(
       term as unknown as { _measureCharSize(): unknown },
       "_measureCharSize",
     ).mockReturnValue({
-      charWidth: 10,
-      rowHeight: 20,
+      charWidth,
+      rowHeight,
     });
     await term.init();
     observerCallback!(
@@ -2895,6 +2896,23 @@ describe("visual viewport", () => {
     vi.mocked(MockedWasmBridge.load).mockResolvedValue(bridge);
     return { bridge, context };
   }
+
+  it("fits exact decimal cells on resize without rounding up partial cells", async () => {
+    const term = await mount(6.15, 16.1);
+    for (const inset of [0, 1 / 60, 0]) {
+      observerCallback!(
+        [
+          {
+            target: element,
+            contentRect: { width: 768.75 - inset, height: 402.5 - inset },
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver,
+      );
+      expect([term.cols, term.rows]).toEqual(inset ? [124, 24] : [125, 25]);
+    }
+    term.destroy();
+  });
 
   it("drops rows the keyboard covers and restores them when it closes", async () => {
     const term = await mount();
