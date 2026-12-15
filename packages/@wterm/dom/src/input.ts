@@ -202,7 +202,7 @@ export class InputHandler {
   private _onCompositionEnd: (e: CompositionEvent) => void;
   private _onInput: (e: Event) => void;
   private _onFocus: () => void;
-  private _onBlur: () => void;
+  private _onBlur: (e: FocusEvent) => void;
   private _onMouseDown: (e: MouseEvent) => void;
   private _onHoverMove: (e: MouseEvent) => void;
   private _onMouseMove: (e: MouseEvent) => void;
@@ -284,18 +284,27 @@ export class InputHandler {
       this.element.classList.add("focused");
       if (this.getBridge()?.focusEvents?.()) this.onData("\x1b[I", true);
     };
-    this._onBlur = () => {
+    this._onBlur = (event) => {
       this.tabExitArmed = false;
       this.focused = false;
-      this.composing = false;
+      const doc = this.textarea.ownerDocument;
+      // WebKit blurs the focused element when its window deactivates while
+      // keeping it as document.activeElement.
+      const windowBlur =
+        event.relatedTarget === null &&
+        !doc.hasFocus() &&
+        doc.activeElement === this.textarea;
       this.pendingNativePaste = false;
-      this.recentCompositionCommit = null;
+      if (!windowBlur) this.recentCompositionCommit = null;
       this.suppressNextTouchDeleteInput = false;
       this.flushPlaceholderDelete();
       this.flushTouchEnter();
-      this.hideComposition();
-      this.textarea.value = "";
-      this.touchValue = "";
+      if (!windowBlur || !this.composing) {
+        this.composing = false;
+        this.hideComposition();
+        this.textarea.value = "";
+        this.touchValue = "";
+      }
       this.element.classList.remove("focused");
       this.stopMouseCapture();
       this.lastMouseMotion = null;
