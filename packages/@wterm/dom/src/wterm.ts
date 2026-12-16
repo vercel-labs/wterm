@@ -8,6 +8,7 @@ import {
 } from "@wterm/core";
 import { Renderer } from "./renderer.js";
 import { InputHandler } from "./input.js";
+import { trackNativeSelection } from "./native-selection.js";
 import { HistorySelection } from "./history-selection.js";
 import { RectangleDrag } from "./rectangle-drag.js";
 import { TextCapture } from "./text-capture.js";
@@ -229,6 +230,7 @@ export class WTerm {
   /** Theme color queries in the output, including ones cut by a write boundary. */
   private _themeQueries = new ThemeQueryScanner();
   private _search: SearchController;
+  private _stopNativeSelection: () => void;
   private _historySelection: HistorySelection;
   private _rectangleDrag: RectangleDrag;
   private _textCapture = new TextCapture();
@@ -320,6 +322,7 @@ export class WTerm {
     this._container.className = "term-grid";
     this.element.appendChild(this._container);
     this.element.classList.add("wterm");
+    this._stopNativeSelection = trackNativeSelection(this._container);
     this._historySelection = new HistorySelection(this.element);
     this._rectangleDrag = new RectangleDrag(this.element, {
       start: (event) => {
@@ -1957,6 +1960,7 @@ export class WTerm {
     this._outputListeners.clear();
     this.bridge?.setUpdateListener?.(null);
     this._textCapture.cancel();
+    this._stopNativeSelection();
     this._historySelection.destroy();
     this._rectangleDrag.destroy();
     this._outputAnnouncements.destroy();
