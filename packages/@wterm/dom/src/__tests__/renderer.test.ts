@@ -308,6 +308,44 @@ describe("Renderer", () => {
       renderer.destroy();
     });
 
+    it("moves canvas bands of different pixel heights with their rows", () => {
+      const { context } = mockCanvas();
+      context.putImageData.mockImplementation((image: ImageData) =>
+        image.data.slice(),
+      );
+      const cells = [0x112233, 0x445566, 0x778899].map((fgRgb) => [
+        { ...opaque, fgRgb },
+      ]);
+      let ids = [1, 2, 3];
+      const bridge = {
+        ...createMockBridge(1, 3, cells),
+        getRowId: (row: number) => ids[row],
+      };
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      const renderer = new Renderer(container);
+      // 18.61px rows round to band edges at 0, 19, 37 and 56: the bands differ
+      // by a pixel, so a fixed band size would shift and clip every row.
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      const image = context.createImageData.mock.results[0].value;
+      expect(image.height).toBe(56);
+      context.putImageData.mockClear();
+      cells.push(cells.shift()!);
+      ids = [2, 3, 1];
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      expect(context.putImageData).toHaveBeenNthCalledWith(1, image, 0, 0);
+      const moved = {
+        ...image,
+        data: context.putImageData.mock.results[0].value,
+      };
+      expect(pixel(moved, 0, 0)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 18)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 19)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 36)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 37)).toEqual([17, 34, 51, 255]);
+      expect(pixel(moved, 0, 55)).toEqual([17, 34, 51, 255]);
+      renderer.destroy();
+    });
+
     it("paints RGBA half blocks, full blocks, reverse, and indexed colors in one text run", () => {
       const { context } = mockCanvas();
       const cells = [

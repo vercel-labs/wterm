@@ -528,6 +528,7 @@ export class Renderer {
     this._renderedDiscardedCount = -1;
     this.cellEnabled = false;
     this.cellRowHeight = 0;
+    this.cellRowEdges = null;
     this.cellCharWidth = 0;
     this.releaseCellImage();
 
@@ -647,6 +648,12 @@ export class Renderer {
     const rowEdges = this.cellRowEdges!;
     const bandTop = rowEdges[rowIndex];
     const height = rowEdges[rowIndex + 1] - bandTop;
+    // Rows below half a pixel round into their neighbour's band: paint nothing
+    // rather than the next row's pixels.
+    if (height <= 0) {
+      this.cellBandUsed[rowIndex] = false;
+      return;
+    }
     const band = bandTop * width;
     if (!used) {
       pixels.fill(0, band, band + height * width);
@@ -1392,13 +1399,33 @@ export class Renderer {
 
     if (this.cellPixels && this.cellBandUsed.some(Boolean)) {
       const pixels = this.cellPixels.slice();
-      const bandSize = this.cellImage!.width * this.cellRowHeight;
+      const rowEdges = this.cellRowEdges!;
+      const stride = this.cellImage!.width;
       for (let row = 0; row < this.rows; row++) {
-        const start = sources[row] * bandSize;
-        this.cellPixels.set(
-          pixels.subarray(start, start + bandSize),
-          row * bandSize,
-        );
+        const source = sources[row];
+        // Rounded row edges give a fractional row height bands of different
+        // pixel heights, so each band moves at its own offset, scaled line for
+        // line and never read past its source.
+        const sourceStart = rowEdges[source] * stride;
+        const sourceLines = rowEdges[source + 1] - rowEdges[source];
+        const start = rowEdges[row] * stride;
+        const end = rowEdges[row + 1] * stride;
+        const lines = rowEdges[row + 1] - rowEdges[row];
+        this.cellPixels.fill(0, start, end);
+        if (!sourceLines) continue;
+        for (let line = 0; line < lines; line++) {
+          const sourceLine = Math.min(
+            sourceLines - 1,
+            Math.round((line * sourceLines) / lines),
+          );
+          this.cellPixels.set(
+            pixels.subarray(
+              sourceStart + sourceLine * stride,
+              sourceStart + (sourceLine + 1) * stride,
+            ),
+            start + line * stride,
+          );
+        }
       }
       this.cellContext!.putImageData(this.cellImage!, 0, 0);
     }
