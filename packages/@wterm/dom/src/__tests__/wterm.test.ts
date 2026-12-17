@@ -3035,3 +3035,431 @@ describe("visual viewport", () => {
     term.destroy();
   });
 });
+
+describe("autoResize scroll following", () => {
+  let element: HTMLDivElement;
+  let observerCallback: ResizeObserverCallback | undefined;
+  let viewport: EventTarget & {
+    height: number;
+    offsetTop: number;
+    scale: number;
+  };
+  let bridge: WasmBridge;
+  let scrollback: number;
+  let renderedRows: number;
+  let clientHeight: number;
+  let scrollTop: number;
+  let padding: number;
+  let perSidePadding: number;
+  let skipNextMeasure: boolean;
+  const rowHeight = 17;
+  const charWidth = 8;
+
+  const spacerHeight = () => {
+    const spacer = element.querySelector<HTMLElement>(".term-keyboard-spacer");
+    return spacer ? parseFloat(spacer.style.height) || 0 : 0;
+  };
+
+  const scrollHeight = () =>
+    Math.max(clientHeight, renderedRows * rowHeight + padding + spacerHeight());
+
+  const maxScrollTop = () => Math.max(0, scrollHeight() - clientHeight);
+
+  const below = () => scrollHeight() - scrollTop - clientHeight;
+
+  const setPadding = (perSide: number) => {
+    perSidePadding = perSide;
+    padding = perSide * 2;
+  };
+
+  const setElementHeight = (nextHeight: number) => {
+    clientHeight = nextHeight;
+    // Browsers clamp scrollTop to [0, scrollHeight - clientHeight], so
+    // shrinking the container preserves scrollTop as-is.
+    scrollTop = Math.max(0, Math.min(scrollTop, maxScrollTop()));
+  };
+
+  const notifyResize = (rect?: { width?: number; height?: number }) => {
+    observerCallback!(
+      [
+        {
+          target: element,
+          contentRect: {
+            width: rect?.width ?? 400,
+            height: rect?.height ?? Math.max(0, clientHeight - padding),
+          },
+        } as unknown as ResizeObserverEntry,
+      ],
+      {} as ResizeObserver,
+    );
+  };
+
+  const frame = () =>
+    new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+  beforeEach(({ onTestFinished }) => {
+    // unstubAllGlobals would also remove the shared getComputedStyle stub.
+    function stub(target: object, name: string, value: unknown) {
+      const previous = Object.getOwnPropertyDescriptor(target, name);
+      Object.defineProperty(target, name, { value, configurable: true });
+      onTestFinished(() => {
+        if (previous) Object.defineProperty(target, name, previous);
+        else Reflect.deleteProperty(target, name);
+      });
+    }
+
+    scrollback = 200;
+    let cols = 50;
+    let rows = 23;
+    renderedRows = scrollback + rows;
+    skipNextMeasure = false;
+    bridge = createMockBridge();
+    vi.mocked(bridge.init).mockImplementation((nextCols, nextRows) => {
+      cols = nextCols;
+      rows = nextRows;
+    });
+    vi.mocked(bridge.resize).mockImplementation((nextCols, nextRows) => {
+      if (nextRows < rows) scrollback += rows - nextRows;
+      cols = nextCols;
+      rows = nextRows;
+    });
+    vi.mocked(bridge.getCols).mockImplementation(() => cols);
+    vi.mocked(bridge.getRows).mockImplementation(() => rows);
+    vi.mocked(bridge.getScrollbackCount).mockImplementation(() => scrollback);
+    vi.mocked(bridge.writeString).mockImplementation((data) => {
+      const newlines = (data.match(/\n/g) ?? []).length;
+      scrollback += newlines;
+    });
+    vi.mocked(MockedWasmBridge.load).mockResolvedValue(bridge);
+
+    const originalRender = Renderer.prototype.render;
+    vi.spyOn(Renderer.prototype, "render").mockImplementation(function (
+      this: Renderer,
+      core,
+      view,
+    ) {
+      renderedRows = core.getScrollbackCount() + core.getRows();
+      return originalRender.call(this, core, view);
+    });
+
+    element = document.createElement("div");
+    element.className = "wterm";
+    document.body.appendChild(element);
+    // The getComputedStyle spy below reports this padding for the element, so
+    // the geometry does not depend on whether an earlier test reset globals.
+    setPadding(12);
+    clientHeight = 400 + padding;
+    scrollTop = 0;
+
+    const baseGetComputedStyle = window.getComputedStyle;
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      const computed = baseGetComputedStyle(el, pseudo);
+      if (el !== element) return computed;
+      return {
+        ...computed,
+        paddingTop: String(perSidePadding),
+        paddingBottom: String(perSidePadding),
+      } as CSSStyleDeclaration;
+    });
+
+    vi.spyOn(element, "getBoundingClientRect").mockImplementation(
+      () =>
+        ({
+          top: 0,
+          left: 0,
+          width: 400,
+          height: clientHeight,
+          right: 400,
+          bottom: clientHeight,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    Object.defineProperties(element, {
+      clientHeight: {
+        configurable: true,
+        get: () => clientHeight,
+      },
+      scrollHeight: {
+        configurable: true,
+        get: () => scrollHeight(),
+      },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.max(0, Math.min(value, maxScrollTop()));
+        },
+      },
+    });
+
+    viewport = Object.assign(new EventTarget(), {
+      height: clientHeight,
+      offsetTop: 0,
+      scale: 1,
+    });
+    stub(window, "innerHeight", clientHeight);
+    stub(window, "visualViewport", viewport);
+    stub(
+      globalThis,
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          observerCallback = cb;
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  afterEach(() => {
+    element.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function mountAtBottom() {
+    const term = new WTerm(element);
+    vi.spyOn(
+      term as unknown as {
+        _measureCharSize(): { charWidth: number; rowHeight: number } | null;
+      },
+      "_measureCharSize",
+    ).mockImplementation(() => {
+      if (skipNextMeasure) {
+        skipNextMeasure = false;
+        return null;
+      }
+      return { charWidth, rowHeight };
+    });
+    await term.init();
+    notifyResize();
+    element.scrollTop = scrollHeight();
+    element.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(below()).toBe(0);
+    return term;
+  }
+
+  it("stays at the bottom and follows output after a large shrink that changes row count", async () => {
+    const term = await mountAtBottom();
+    expect(term.rows).toBe(23);
+
+    setElementHeight(clientHeight - 150);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("stays at the bottom and follows output after a shrink that keeps the same row count", async () => {
+    const term = await mountAtBottom();
+    expect(term.rows).toBe(23);
+
+    setElementHeight(clientHeight - 8);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(23);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("keeps a scrolled-up view at its offset and unpinned when the container shrinks", async () => {
+    const term = await mountAtBottom();
+    const scrolledUp = element.scrollTop - 300;
+    element.scrollTop = scrolledUp;
+    element.dispatchEvent(new Event("scroll"));
+    await frame();
+
+    setElementHeight(clientHeight - 150);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(element.scrollTop).toBe(scrolledUp);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(element.scrollTop).toBe(scrolledUp);
+    expect(below()).toBeGreaterThan(300);
+    term.destroy();
+  });
+
+  it("keeps the last row visible above the software keyboard spacer and follows output", async () => {
+    const term = await mountAtBottom();
+    expect(term.rows).toBe(23);
+
+    // The content box starts below the top padding.
+    viewport.height = clientHeight - 200 - perSidePadding;
+    viewport.dispatchEvent(new Event("resize"));
+    await frame();
+    await frame();
+
+    expect(term.rows).toBe(11);
+    expect(spacerHeight()).toBe(200);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("stays at the bottom when a render measures the shrunk height before ResizeObserver runs", async () => {
+    const term = await mountAtBottom();
+
+    setElementHeight(clientHeight - 150);
+    const beforeRender = element.scrollTop;
+    // Simulate a same-frame render reading the shrunk clientHeight before
+    // ResizeObserver delivers the resize callback.
+    (term as unknown as { _doRender(): void })._doRender();
+    expect(element.scrollTop).toBe(beforeRender);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("keeps a small manual offset when padding drops during a shrink", async () => {
+    const term = await mountAtBottom();
+    const scrolledUp = element.scrollTop - 12;
+    element.scrollTop = scrolledUp;
+    element.dispatchEvent(new Event("scroll"));
+    await frame();
+
+    setPadding(0);
+    setElementHeight(250);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(element.scrollTop).toBe(scrolledUp);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(element.scrollTop).toBe(scrolledUp);
+    expect(below()).toBeGreaterThan(5);
+    term.destroy();
+  });
+
+  it("stays at the bottom when padding grows during a shrink", async () => {
+    const term = await mountAtBottom();
+
+    setPadding(24);
+    setElementHeight(298);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("does not reuse shrink credit after a fit that cannot measure", async () => {
+    const term = await mountAtBottom();
+
+    skipNextMeasure = true;
+    setElementHeight(274);
+    notifyResize();
+    await frame();
+
+    const scrolledUp = maxScrollTop() - 12;
+    element.scrollTop = scrolledUp;
+    element.dispatchEvent(new Event("scroll"));
+    await frame();
+
+    notifyResize();
+    await frame();
+    term.write("next line\r\n");
+    await frame();
+
+    expect(element.scrollTop).toBe(scrolledUp);
+    expect(below()).toBeGreaterThan(5);
+    term.destroy();
+  });
+
+  it("does not credit a padding-only change", async () => {
+    const term = await mountAtBottom();
+
+    // The content box keeps its size, so ResizeObserver reports nothing.
+    setPadding(0);
+    setElementHeight(400);
+    await frame();
+
+    const scrolledUp = maxScrollTop() - 12;
+    element.scrollTop = scrolledUp;
+    element.dispatchEvent(new Event("scroll"));
+    await frame();
+
+    term.write("next line\r\n");
+    await frame();
+    expect(element.scrollTop).toBe(scrolledUp);
+    expect(below()).toBeGreaterThan(5);
+    term.destroy();
+  });
+
+  it("follows output again after a pinned terminal is hidden and shown", async () => {
+    const term = await mountAtBottom();
+    const initialScrollback = bridge.getScrollbackCount();
+
+    skipNextMeasure = true;
+    setElementHeight(0);
+    notifyResize({ width: 0, height: 0 });
+    await frame();
+
+    setElementHeight(424);
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(23);
+    expect(bridge.getScrollbackCount()).toBe(initialScrollback);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(bridge.getScrollbackCount()).toBe(initialScrollback + 1);
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+
+  it("follows output written before the observer reports a shrink", async () => {
+    const term = await mountAtBottom();
+
+    setElementHeight(clientHeight - 150);
+    term.write("early line\r\n");
+    await frame();
+    notifyResize();
+    await frame();
+
+    expect(term.rows).toBe(14);
+    expect(below()).toBe(0);
+
+    term.write("next line\r\n");
+    await frame();
+    expect(below()).toBe(0);
+    term.destroy();
+  });
+});

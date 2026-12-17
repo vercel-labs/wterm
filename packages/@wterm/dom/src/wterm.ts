@@ -617,9 +617,10 @@ export class WTerm {
     return this;
   }
 
-  private _isScrolledToBottom(): boolean {
+  private _isScrolledToBottom(tolerance = 0): boolean {
     const el = this.element;
-    this._pinnedToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 5;
+    this._pinnedToBottom =
+      el.scrollHeight - el.scrollTop - el.clientHeight - tolerance < 5;
     return this._pinnedToBottom;
   }
 
@@ -1873,6 +1874,7 @@ export class WTerm {
   }
 
   private _lastContainerRect: DOMRectReadOnly | null = null;
+  private _lastContentHeight = 0;
   /** Reserves the part of the element the keyboard covers, below the grid. */
   private _keyboardSpacer: HTMLDivElement | null = null;
   private _keyboardInset = 0;
@@ -1932,21 +1934,30 @@ export class WTerm {
   }
 
   private _fitAutoResize(): void {
+    if (this._destroyed) return;
     const containerRect = this._lastContainerRect;
+    const shrink = containerRect
+      ? Math.max(0, this._lastContentHeight - containerRect.height)
+      : 0;
+    if (containerRect) this._lastContentHeight = containerRect.height;
     const measured = this._measureCharSize();
-    if (!measured || !this.autoResize || !containerRect || this._destroyed)
-      return;
+    if (!measured || !this.autoResize || !containerRect) return;
     const { charWidth, rowHeight } = measured;
     const contentHeight = containerRect.height;
     const height = this._visibleContentHeight(contentHeight);
     const newCols = Math.max(1, Math.floor(containerRect.width / charWidth));
     const newRows = Math.max(1, Math.floor(height / rowHeight));
-    const atBottom = this._isScrolledToBottom();
+    // ResizeObserver runs after layout and a shrinking scroll container keeps
+    // its scrollTop, so credit the content-height drop before checking bottom.
+    const atBottom =
+      this._pendingResizeScrollTop === null && this._isScrolledToBottom(shrink);
     this._setKeyboardInset(contentHeight - height);
+    if (atBottom) {
+      this._scrollToBottom();
+      this._shouldScrollToBottom = true;
+    }
     if (newCols !== this.cols || newRows !== this.rows) {
       this.resize(newCols, newRows);
-    } else if (atBottom) {
-      this._scrollToBottom();
     }
   }
 
