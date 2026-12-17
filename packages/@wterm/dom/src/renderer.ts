@@ -446,6 +446,8 @@ export class Renderer {
   private _scrollbackScrollTop: number | null = null;
   /** Direction of the last scroll step: -1 toward history, 1 toward live. */
   private _scrollbackScrollDirection: -1 | 0 | 1 = 0;
+  /** History lead mounted for the last large scroll step. */
+  private _scrollbackLead = 0;
   private _scrollbackGapSpacers: HTMLDivElement[] = [];
   private _renderedScrollbackCount = -1;
   private _renderedDiscardedCount = -1;
@@ -533,6 +535,7 @@ export class Renderer {
     this._scrollbackGapSpacers = [];
     this._scrollbackScrollTop = null;
     this._scrollbackScrollDirection = 0;
+    this._scrollbackLead = 0;
     this._renderedScrollbackCount = -1;
     this._renderedDiscardedCount = -1;
     this.cellEnabled = false;
@@ -1188,13 +1191,19 @@ export class Renderer {
     this._scrollbackScrollTop = scrollTop;
     if (previous === null) return 0;
     const step = (scrollTop - previous) / rowHeight;
-    if (Math.abs(step) < 1) return 0;
+    // A sync that does not move the viewport keeps the lead it mounted, so a
+    // repaint at the same position (an OSC palette change, say) reuses the same
+    // rows instead of dropping the lead and remounting the window.
+    if (Math.abs(step) < 1) return this._scrollbackLead;
     this._scrollbackScrollDirection = step < 0 ? -1 : 1;
-    if (Math.abs(step) <= overscan) return 0;
-    return Math.min(
-      Math.floor(Math.abs(step)),
-      this._scrollbackLeadCap(visibleRows),
-    );
+    this._scrollbackLead =
+      Math.abs(step) <= overscan
+        ? 0
+        : Math.min(
+            Math.floor(Math.abs(step)),
+            this._scrollbackLeadCap(visibleRows),
+          );
+    return this._scrollbackLead;
   }
 
   private syncScrollback(core: TerminalCore, viewport?: RenderViewport): void {

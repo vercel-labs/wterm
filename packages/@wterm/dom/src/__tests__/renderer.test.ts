@@ -1740,6 +1740,44 @@ describe("Renderer", () => {
       expect(cells).toHaveBeenCalledTimes(44);
     });
 
+    it("keeps the mounted lead when history repaints without scrolling", () => {
+      const bridge = createMockBridge(2, 1);
+      bridge.getScrollbackCount = () => 1000;
+      bridge.getScrollbackLineLen = () => 2;
+      let label = "A";
+      const cells = vi.fn(() => makeCell(label));
+      bridge.getScrollbackCell = cells;
+      const renderer = new Renderer(container);
+      const viewport = {
+        scrollTop: 9500,
+        clientHeight: 300,
+        rowHeight: 10,
+        overscanRows: 10,
+        scrollbackDiscardedCount: 0,
+      };
+      const mounted = () =>
+        Array.from(container.querySelectorAll(".term-scrollback-row"));
+
+      renderer.render(bridge as any, viewport);
+      expect(mounted()).toHaveLength(50);
+      // A 40-row step mounts 30 rows of lead above the viewport.
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      expect(mounted()).toHaveLength(80);
+      const first = container.querySelector(".term-scrollback-row");
+
+      // An OSC palette change repaints retained history at the same position.
+      // The rows, and the lead mounted for the last step, stay as they are.
+      label = "B";
+      cells.mockClear();
+      renderer.invalidateColors();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      expect(cells).toHaveBeenCalled();
+      expect(container.querySelector(".term-scrollback-row")).toBe(first);
+      expect(mounted()).toHaveLength(80);
+      expect(first?.textContent).toBe("BB");
+      expect(mounted()[0].textContent).toBe("BB");
+    });
+
     it("mounts history ahead of the travel after a scroll step larger than the overscan", () => {
       const bridge = createMockBridge(2, 1);
       bridge.getScrollbackCount = () => 1000;
