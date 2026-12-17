@@ -62,11 +62,11 @@ export function getSelectionText(
   return readSelection(terminal, rows, core)?.text ?? null;
 }
 
-export function readSelection(
-  terminal: HTMLElement,
-  rows: Iterable<SelectedRow>,
-  core?: TerminalCore,
-) {
+/**
+ * The browser range this terminal owns: one non-collapsed range wholly inside
+ * it, and not an input control's own selection.
+ */
+function ownedRange(terminal: HTMLElement): Range | null {
   if (!selectionMayExist(terminal.ownerDocument)) return null;
   const selection = terminal.ownerDocument.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1)
@@ -83,6 +83,22 @@ export function readSelection(
     const input = active as HTMLInputElement | HTMLTextAreaElement;
     if (input.selectionStart !== input.selectionEnd) return null;
   }
+  return range;
+}
+
+/** Whether the browser holds a non-collapsed selection this terminal owns. */
+export function ownsNativeSelection(terminal: HTMLElement): boolean {
+  return ownedRange(terminal) !== null;
+}
+
+export function readSelection(
+  terminal: HTMLElement,
+  rows: Iterable<SelectedRow>,
+  core?: TerminalCore,
+) {
+  const range = ownedRange(terminal);
+  const selection = terminal.ownerDocument.getSelection();
+  if (!range || !selection) return null;
 
   const parts: string[] = [];
   let first: { row: SelectedRow; offset: number } | undefined;
