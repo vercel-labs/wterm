@@ -222,6 +222,45 @@ describe("Renderer", () => {
       expect(row.querySelector(".term-canvas-run")?.textContent).toBe("▀");
     });
 
+    it("keeps a per-cell background off a wider glyph on a fractional row", () => {
+      const { context } = mockCanvas();
+      // A 17px row can measure a hair short under page zoom, and a document
+      // zoom can make the height properly fractional.
+      for (const { rowHeight, band } of [
+        { rowHeight: 16.995, band: 17 },
+        { rowHeight: 18.61, band: 19 },
+      ]) {
+        const host = document.createElement("div");
+        container.appendChild(host);
+        // A Nerd Font folder: one cell wide, but its ink overhangs the next cell.
+        const cells = [
+          { ...makeCell("\uf07b"), fgRgb: 0xf8f8f2, bgRgb: 0x444444 },
+          { ...makeCell(" "), fgRgb: 0xf8f8f2, bgRgb: 0x222222 },
+        ];
+        const bridge = createMockBridge(2, 1, [cells]);
+        bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+        const renderer = new Renderer(host);
+        renderer.setup(2, 1);
+        renderer.render(bridge, { ...viewport, rowHeight });
+
+        // No cell paints its own background over the icon's overhang.
+        for (const span of Array.from(
+          host.querySelectorAll<HTMLElement>(".term-row span"),
+        ))
+          expect(span.getAttribute("style") ?? "").not.toContain("background");
+
+        const canvas =
+          host.querySelector<HTMLCanvasElement>(".term-cell-canvas")!;
+        expect(canvas.hidden).toBe(false);
+        expect(canvas.width).toBe(edge(2));
+        expect(canvas.height).toBe(band);
+        const image = context.createImageData.mock.results.at(-1)!.value;
+        expect(pixel(image, center(0), 1)).toEqual([0x44, 0x44, 0x44, 255]);
+        expect(pixel(image, center(1), 1)).toEqual([0x22, 0x22, 0x22, 255]);
+        renderer.destroy();
+      }
+    });
+
     it("moves clean canvas bands with their DOM text in either direction", () => {
       const { context } = mockCanvas();
       context.putImageData.mockImplementation((image: ImageData) =>
@@ -506,7 +545,8 @@ describe("Renderer", () => {
         { ...viewport, charWidth: undefined },
         { ...viewport, charWidth: 0 },
         { ...viewport, rowHeight: 0 },
-        { ...viewport, rowHeight: 4.5 },
+        { ...viewport, rowHeight: Number.NaN },
+        { ...viewport, rowHeight: -4 },
       ]) {
         const host = document.createElement("div");
         container.appendChild(host);

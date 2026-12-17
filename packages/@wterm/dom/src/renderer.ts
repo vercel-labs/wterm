@@ -480,6 +480,7 @@ export class Renderer {
   private cellEnabled = false;
   private cellSuspended = false;
   private cellRowHeight = 0;
+  private cellRowEdges: Uint32Array | null = null;
   private cellCharWidth = 0;
 
   get hasImageFlow(): boolean {
@@ -560,15 +561,19 @@ export class Renderer {
   }
 
   /**
-   * Sizes the live-row color canvas to the grid and rounds column edges to
-   * whole CSS pixels. A row holding a block the canvas cannot paint is drawn
-   * in DOM cells instead, where the browser snaps every edge itself.
+   * Sizes the live-row color canvas to the grid and rounds every row and
+   * column edge to a whole CSS pixel. A fractional row height still has a
+   * canvas: each band covers the rows its edges round to, so a zoom that makes
+   * the row taller or shorter than whole pixels keeps backgrounds off the DOM
+   * cells, where they would paint over a wider glyph's overhang. A row holding
+   * a block the canvas cannot paint is drawn in DOM cells instead, where the
+   * browser snaps every edge itself.
    */
   private syncCellCanvas(viewport?: RenderViewport): boolean {
     const rowHeight = viewport?.rowHeight ?? 0;
     const charWidth = viewport?.charWidth ?? 0;
     const enabled =
-      Number.isInteger(rowHeight) &&
+      Number.isFinite(rowHeight) &&
       rowHeight > 0 &&
       Number.isFinite(charWidth) &&
       charWidth > 0 &&
@@ -590,11 +595,17 @@ export class Renderer {
     const edges = new Int32Array(this.cols + 1);
     for (let col = 0; col <= this.cols; col++)
       edges[col] = Math.round(col * charWidth);
+    const rowEdges = new Uint32Array(this.rows + 1);
+    for (let row = 0; row <= this.rows; row++)
+      rowEdges[row] = Math.round(row * rowHeight);
+    // A grid shorter than one pixel still needs a bitmap to paint into.
+    rowEdges[this.rows] = Math.max(rowEdges[this.rows], 1);
     this.releaseCellImage();
     this.cellEnabled = true;
     this.cellRowHeight = rowHeight;
     this.cellCharWidth = charWidth;
     this.cellEdges = edges;
+    this.cellRowEdges = rowEdges;
     this.cellTop = new Uint32Array(this.cols);
     this.cellBottom = new Uint32Array(this.cols);
     return true;
@@ -615,7 +626,7 @@ export class Renderer {
     if (this.cellImage) return true;
     if (!this.cellContext) return false;
     const width = Math.max(1, this.cellEdges![this.cols]);
-    const height = this.rows * this.cellRowHeight;
+    const height = this.cellRowEdges![this.rows];
     this.cellCanvas.width = width;
     this.cellCanvas.height = height;
     this.cellCanvas.style.width = `${width}px`;
@@ -633,8 +644,10 @@ export class Renderer {
     const pixels = this.cellPixels!;
     const image = this.cellImage!;
     const width = image.width;
-    const height = this.cellRowHeight;
-    const band = rowIndex * height * width;
+    const rowEdges = this.cellRowEdges!;
+    const bandTop = rowEdges[rowIndex];
+    const height = rowEdges[rowIndex + 1] - bandTop;
+    const band = bandTop * width;
     if (!used) {
       pixels.fill(0, band, band + height * width);
     } else {
@@ -658,15 +671,7 @@ export class Renderer {
       }
     }
     this.cellBandUsed[rowIndex] = used;
-    this.cellContext!.putImageData(
-      image,
-      0,
-      0,
-      0,
-      rowIndex * height,
-      width,
-      height,
-    );
+    this.cellContext!.putImageData(image, 0, 0, 0, bandTop, width, height);
   }
 
   /**
