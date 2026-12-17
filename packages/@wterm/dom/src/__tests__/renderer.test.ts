@@ -1723,10 +1723,12 @@ describe("Renderer", () => {
       }
       expect(cells).not.toHaveBeenCalled();
 
+      // The 11-row step outruns the overscan, so the rebuild also mounts a
+      // lead of min(step, visible rows) past the viewport.
       renderer.render(bridge as any, { ...viewport, scrollTop: 5060 });
-      expect(cells).toHaveBeenCalledTimes(12);
+      expect(cells).toHaveBeenCalledTimes(16);
       expect(container.querySelectorAll(".term-scrollback-row")).toHaveLength(
-        22,
+        24,
       );
       expect(container.firstElementChild?.getAttribute("style")).toContain(
         "4960px",
@@ -1736,6 +1738,49 @@ describe("Renderer", () => {
       cells.mockClear();
       renderer.render(bridge as any, { ...viewport, scrollTop: 5070 });
       expect(cells).toHaveBeenCalledTimes(44);
+    });
+
+    it("mounts history ahead of the travel after a scroll step larger than the overscan", () => {
+      const bridge = createMockBridge(2, 1);
+      bridge.getScrollbackCount = () => 1000;
+      bridge.getScrollbackLineLen = () => 2;
+      const cells = vi.fn((offset: number) => makeCell(String(offset % 10)));
+      bridge.getScrollbackCell = cells;
+      const renderer = new Renderer(container);
+      const viewport = {
+        scrollTop: 9500,
+        clientHeight: 300,
+        rowHeight: 10,
+        overscanRows: 10,
+        scrollbackDiscardedCount: 0,
+      };
+      const mounted = () =>
+        container.querySelectorAll(".term-scrollback-row").length;
+      const topSpacer = () =>
+        container.firstElementChild?.getAttribute("style") ?? "";
+
+      // 30 visible rows with ten rows of overscan on each side.
+      renderer.render(bridge as any, viewport);
+      expect(mounted()).toBe(50);
+      expect(topSpacer()).toContain("9400px");
+
+      // A thumb drag or a fast wheel step moves the viewport 40 rows at once.
+      // The compositor paints that position before the window is remounted, so
+      // it would show the spacer as a blank band above the history.
+      cells.mockClear();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      // Rows 870..949: the viewport at 910..939, its overscan, and a 30-row
+      // lead for the next step of the gesture.
+      expect(mounted()).toBe(80);
+      expect(topSpacer()).toContain("8700px");
+
+      // The next 30-row step lands inside the mounted window, so it needs no
+      // remount and never paints a frame over the spacer.
+      const html = container.innerHTML;
+      cells.mockClear();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 8800 });
+      expect(container.innerHTML).toBe(html);
+      expect(cells).not.toHaveBeenCalled();
     });
 
     it("updates history spacer heights when row metrics change", () => {
@@ -1817,8 +1862,10 @@ describe("Renderer", () => {
       renderer.render(bridge as any, { ...viewport, scrollTop: 100 });
 
       expect(container.contains(firstRow)).toBe(true);
-      expect(container.querySelectorAll(".term-scrollback-row").length).toBe(3);
-      expect(cells).toHaveBeenCalledTimes(2);
+      // The selected row stays mounted and the nine rows between it and the
+      // viewport stay a spacer; the two-row viewport carries its own lead.
+      expect(container.querySelectorAll(".term-scrollback-row").length).toBe(5);
+      expect(cells).toHaveBeenCalledTimes(4);
       expect(renderer.getSelectionText()).toBe("A");
       selection.removeAllRanges();
     });

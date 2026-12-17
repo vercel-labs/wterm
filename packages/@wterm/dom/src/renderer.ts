@@ -38,6 +38,10 @@ const FLAG_REVERSE = 0x20;
 const FLAG_INVISIBLE = 0x40;
 const FLAG_STRIKETHROUGH = 0x80;
 const DEFAULT_SCROLLBACK_OVERSCAN_ROWS = 10;
+// Ceiling on the history mounted ahead of a large scroll step. The overscan
+// alone is sized for smooth scrolling, so a native thumb drag or a fast wheel
+// step outruns it before the window can be remounted.
+const MAX_SCROLLBACK_LEAD_ROWS = 32;
 
 export interface RenderViewport {
   scrollTop: number;
@@ -438,6 +442,10 @@ export class Renderer {
   private _scrollbackRowEls: HTMLDivElement[] = [];
   private _scrollbackKeys: number[] = [];
   private _scrollbackRowHeight = 0;
+  /** Viewport scrollTop of the last history sync, for the scroll step. */
+  private _scrollbackScrollTop: number | null = null;
+  /** Direction of the last scroll step: -1 toward history, 1 toward live. */
+  private _scrollbackScrollDirection: -1 | 0 | 1 = 0;
   private _scrollbackGapSpacers: HTMLDivElement[] = [];
   private _renderedScrollbackCount = -1;
   private _renderedDiscardedCount = -1;
@@ -523,6 +531,8 @@ export class Renderer {
     this._scrollbackRowEls = [];
     this._scrollbackKeys = [];
     this._scrollbackGapSpacers = [];
+    this._scrollbackScrollTop = null;
+    this._scrollbackScrollDirection = 0;
     this._renderedScrollbackCount = -1;
     this._renderedDiscardedCount = -1;
     this.cellEnabled = false;
@@ -1158,6 +1168,35 @@ export class Renderer {
       metadata && lineLen <= this.cols ? { ...metadata } : null;
   }
 
+  /** Largest history lead mounted past the viewport for one scroll step. */
+  private _scrollbackLeadCap(visibleRows: number): number {
+    return Math.min(visibleRows, MAX_SCROLLBACK_LEAD_ROWS);
+  }
+
+  /**
+   * History rows to mount ahead of the travel for the scroll step since the
+   * last sync. Steps within the overscan stay covered by scrolling normally;
+   * a larger step is the one that outruns the mounted window.
+   */
+  private _scrollbackLeadRows(
+    scrollTop: number,
+    rowHeight: number,
+    visibleRows: number,
+    overscan: number,
+  ): number {
+    const previous = this._scrollbackScrollTop;
+    this._scrollbackScrollTop = scrollTop;
+    if (previous === null) return 0;
+    const step = (scrollTop - previous) / rowHeight;
+    if (Math.abs(step) < 1) return 0;
+    this._scrollbackScrollDirection = step < 0 ? -1 : 1;
+    if (Math.abs(step) <= overscan) return 0;
+    return Math.min(
+      Math.floor(Math.abs(step)),
+      this._scrollbackLeadCap(visibleRows),
+    );
+  }
+
   private syncScrollback(core: TerminalCore, viewport?: RenderViewport): void {
     const scrollbackCount = core.getScrollbackCount();
     const rowHeight = viewport?.rowHeight ?? 0;
@@ -1175,13 +1214,28 @@ export class Renderer {
     const visibleRows = virtual
       ? Math.ceil(viewportHeight / rowHeight)
       : scrollbackCount;
+    // A native thumb drag or a fast wheel step moves the viewport on the
+    // compositor, which can paint the new position before this window is
+    // remounted, exposing the spacer as a blank band where history should be.
+    // Remember the step and mount that much history ahead of the travel, so the
+    // next step of the same gesture already has rows under it.
+    const lead = virtual
+      ? this._scrollbackLeadRows(
+          viewport.scrollTop,
+          rowHeight,
+          visibleRows,
+          overscan,
+        )
+      : 0;
+    const head = overscan + (this._scrollbackScrollDirection < 0 ? lead : 0);
+    const tail = overscan + (this._scrollbackScrollDirection > 0 ? lead : 0);
     const start = virtual
-      ? Math.max(0, Math.min(scrollbackCount, firstVisible - overscan))
+      ? Math.max(0, Math.min(scrollbackCount, firstVisible - head))
       : 0;
     const end = virtual
       ? Math.max(
           start,
-          Math.min(scrollbackCount, firstVisible + visibleRows + overscan),
+          Math.min(scrollbackCount, firstVisible + visibleRows + tail),
         )
       : scrollbackCount;
     const selection = selectionMayExist(this.container.ownerDocument)
@@ -1214,7 +1268,8 @@ export class Renderer {
       !viewport?.selectedRows &&
       rowHeight === this._scrollbackRowHeight &&
       this._scrollbackKeys.length === last - first &&
-      this._scrollbackKeys.length <= visibleRows + 2 * overscan &&
+      this._scrollbackKeys.length <=
+        visibleRows + 2 * overscan + this._scrollbackLeadCap(visibleRows) &&
       first <= Math.max(0, Math.min(scrollbackCount, firstVisible - margin)) &&
       last >= Math.min(scrollbackCount, firstVisible + visibleRows + margin)
     )
