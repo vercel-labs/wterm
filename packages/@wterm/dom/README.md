@@ -234,6 +234,7 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `fit()` | Resize the grid to the element's current content box and font metrics; hidden or uninitialized terminals stay unchanged |
 | `search(query, { caseSensitive? })` | Start plain-text search over retained history and the active screen |
 | `findNext()` / `findPrevious()` | Select and reveal a match, wrapping at either end; return false if there are none |
+| `scrollToRow(row, offsetPx?)` | Scroll so retained history `row` (0 = oldest retained row) is first visible, offset by `offsetPx` (default `0`), mounting target rows in the same render |
 | `scrollToPrompt(-1 \| 1)` | Scroll to the previous/next shell prompt from the viewport top; returns whether scrolling moved |
 | `getSearchState()` | Get query, caseSensitive, count, activeIndex, searching, and limited |
 | `getSelectionText(): string \| null` | Read selected text with terminal line and cell semantics; returns null when unavailable |
@@ -337,6 +338,8 @@ Queries can span text and byte writes, including while rendering is paused.
 Ordinary byte output is scanned directly without creating a decoded string copy.
 
 Scrollback normally keeps only the visible rows plus overscan mounted in the DOM. Up to 1,000 selected history rows can also stay mounted, separately from a distant viewport. Gaps remain virtualized. Native browser find and accessibility inspect mounted rows, not every retained history row. Small scrolls reuse the mounted overscan window until the viewport approaches its edge. Larger scrolls update the window, while new output follows the exact bottom only when the terminal was already there.
+
+Use `term.scrollToRow(row, offsetPx?)` to jump to any retained row (`0` is the oldest retained row) with an optional pixel offset (default `0`). WTerm mounts the target rows in the same render frame before moving `scrollTop`, avoiding a blank frame when jumping outside the current overscan window. The target is clamped to the valid scroll range, adjusts for scrollback rows discarded before the frame renders, and stops following output unless the resolved target is at the bottom. Calls before `init()`, after `destroy()`, on the alternate screen, or with non-finite arguments are ignored. Calls while rendering is paused or synchronized output is held apply on the next eligible render unless a manual user scroll withdraws the target first.
 
 With the built-in and Ghostty cores, scrolling reuses the content of overlapping history rows and reads only rows entering the window. Output, theme changes, resize, and history changes refresh the content. Custom cores without a discarded-history count refresh mounted history on every render.
 

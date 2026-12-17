@@ -1633,6 +1633,433 @@ describe("WTerm", () => {
     });
   });
 
+  describe("scrollToRow", () => {
+    let frames: Map<number, FrameRequestCallback>;
+
+    function flushFrame(): void {
+      const callbacks = Array.from(frames.values());
+      frames.clear();
+      for (const callback of callbacks) callback(performance.now());
+    }
+
+    function createHistoryHost(scrollbackCount: number, rows = 24) {
+      const rowHeight = 17;
+      const padding = 24;
+      const clientHeight = 170;
+      let currentScrollback = scrollbackCount;
+      let currentRows = rows;
+      let discarded = 0;
+      let scrollTop =
+        (currentScrollback + currentRows) * rowHeight + padding - clientHeight;
+      const events: string[] = [];
+
+      const maxScroll = () =>
+        Math.max(
+          0,
+          (currentScrollback + currentRows) * rowHeight +
+            padding -
+            clientHeight,
+        );
+
+      Object.defineProperties(element, {
+        clientHeight: { configurable: true, get: () => clientHeight },
+        scrollHeight: {
+          configurable: true,
+          get: () => (currentScrollback + currentRows) * rowHeight + padding,
+        },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (value: number) => {
+            events.push(`scrollTop:${value}`);
+            scrollTop = Math.max(0, Math.min(value, maxScroll()));
+          },
+        },
+      });
+
+      vi.mocked(mockBridge.getRows).mockImplementation(() => currentRows);
+      vi.mocked(mockBridge.resize).mockImplementation((_cols, nextRows) => {
+        currentRows = nextRows;
+      });
+      vi.mocked(mockBridge.getScrollbackCount).mockImplementation(
+        () => currentScrollback,
+      );
+      vi.mocked(mockBridge.getScrollbackDiscardedCount!).mockImplementation(
+        () => discarded,
+      );
+      vi.mocked(mockBridge.getScrollbackLineLen).mockImplementation(
+        (offset) => {
+          const rowIndex = currentScrollback - 1 - offset;
+          return `row-${rowIndex}`.length;
+        },
+      );
+      vi.mocked(mockBridge.getScrollbackCell).mockImplementation(
+        (offset, col) => {
+          const rowIndex = currentScrollback - 1 - offset;
+          const label = `row-${rowIndex}`;
+          return {
+            char: col < label.length ? label.charCodeAt(col) : 0,
+            fg: 256,
+            bg: 256,
+            flags: 0,
+          };
+        },
+      );
+
+      return {
+        events,
+        maxScroll,
+        setScrollbackCount: (count: number) => {
+          currentScrollback = count;
+        },
+        setDiscardedCount: (count: number) => {
+          discarded = count;
+        },
+        setUserScrollTop: (value: number) => {
+          scrollTop = Math.max(0, Math.min(value, maxScroll()));
+          element.dispatchEvent(new Event("scroll"));
+        },
+      };
+    }
+
+    beforeEach(() => {
+      frames = new Map();
+      let nextFrame = 0;
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(
+        (callback) => {
+          const id = ++nextFrame;
+          frames.set(id, callback);
+          return id;
+        },
+      );
+      vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+        frames.delete(id);
+      });
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+        width: 8,
+        height: 17,
+      } as DOMRect);
+    });
+
+    it("mounts distant history rows in the same render frame before moving scrollTop", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      const mountedBefore = Array.from(
+        element.querySelectorAll(".term-scrollback-row"),
+      ).map((row) => row.textContent?.trim());
+      expect(mountedBefore).not.toContain("row-40");
+
+      const originalRender = Renderer.prototype.render;
+      const renderSpy = vi
+        .spyOn(Renderer.prototype, "render")
+        .mockImplementation(function (this: Renderer, core, viewport) {
+          host.events.push(`render:${viewport?.scrollTop}`);
+          return originalRender.call(this, core, viewport);
+        });
+      host.events.length = 0;
+
+      term.scrollToRow(40);
+      flushFrame();
+
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+      expect(renderSpy.mock.calls[0][1]?.scrollTop).toBe(40 * 17);
+      expect(renderSpy.mock.calls[0][1]?.live).toBe(false);
+      expect(host.events).toEqual([
+        `render:${40 * 17}`,
+        `scrollTop:${40 * 17}`,
+      ]);
+      expect(element.scrollTop).toBe(40 * 17);
+
+      const mountedAfter = Array.from(
+        element.querySelectorAll(".term-scrollback-row"),
+      ).map((row) => row.textContent?.trim());
+      expect(mountedAfter).toContain("row-40");
+      expect(frames.size).toBe(0);
+    });
+
+    it("applies default, positive, and negative offsetPx and clamps to [0, maxScrollTop]", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      term.scrollToRow(40);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17);
+
+      term.scrollToRow(40, 9);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17 + 9);
+
+      term.scrollToRow(40, -5);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17 - 5);
+
+      term.scrollToRow(-10);
+      flushFrame();
+      expect(element.scrollTop).toBe(0);
+
+      term.scrollToRow(0, -10);
+      flushFrame();
+      expect(element.scrollTop).toBe(0);
+
+      term.scrollToRow(9999);
+      flushFrame();
+      expect(element.scrollTop).toBe(host.maxScroll());
+
+      term.scrollToRow(500, 1000);
+      flushFrame();
+      expect(element.scrollTop).toBe(host.maxScroll());
+    });
+
+    it("stops following output away from bottom and resumes following output at bottom", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      term.scrollToRow(40);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17);
+
+      host.setScrollbackCount(505);
+      term.write("more output");
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17);
+
+      const renderSpy = vi.spyOn(Renderer.prototype, "render");
+      term.scrollToRow(530);
+      flushFrame();
+      expect(renderSpy.mock.calls[0][1]?.live).toBe(true);
+      expect(element.scrollTop).toBe(host.maxScroll());
+
+      host.setScrollbackCount(510);
+      term.write("even more output");
+      flushFrame();
+      expect(element.scrollTop).toBe(host.maxScroll());
+    });
+
+    it("survives write() calls between scrollToRow() and render without snapping to bottom", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      expect(element.scrollTop).toBe(host.maxScroll());
+
+      term.scrollToRow(40);
+      host.setScrollbackCount(505);
+      term.write("output before paint");
+      flushFrame();
+
+      expect(element.scrollTop).toBe(40 * 17);
+      const mounted = Array.from(
+        element.querySelectorAll(".term-scrollback-row"),
+      ).map((row) => row.textContent?.trim());
+      expect(mounted).toContain("row-40");
+
+      host.setScrollbackCount(510);
+      term.write("output after paint");
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17);
+    });
+
+    it("adjusts for scrollback rows discarded between scrollToRow() and render without double-subtracting earlier discards", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      host.setDiscardedCount(20);
+      term.write("earlier rendered discard");
+      flushFrame();
+
+      // 10 rows discarded before scrollToRow() is called (not yet rendered)
+      host.setDiscardedCount(30);
+      term.scrollToRow(100, 5);
+
+      // 7 more rows discarded between scrollToRow() and render
+      host.setDiscardedCount(37);
+      term.write("discarded before render");
+      flushFrame();
+
+      expect(element.scrollTop).toBe((100 - 7) * 17 + 5);
+
+      // Evicting past row 0 clamps cleanly to 0
+      term.scrollToRow(3, 4);
+      host.setDiscardedCount(47);
+      term.write("evict target");
+      flushFrame();
+      expect(element.scrollTop).toBe(0);
+    });
+
+    it("withdraws the pending target on manual user scroll while ignoring in-flight programmatic scroll events", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      // Trigger a programmatic scroll to bottom so _programmaticScrollTop is populated.
+      host.setScrollbackCount(502);
+      term.write("new line");
+      flushFrame();
+      const previousBottom = element.scrollTop;
+
+      // In-flight programmatic scroll event matching previousBottom must not withdraw scrollToRow.
+      term.scrollToRow(40);
+      element.dispatchEvent(new Event("scroll"));
+      expect(element.scrollTop).toBe(previousBottom);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17);
+
+      // Manual user scroll before the pending render withdraws scrollToRow.
+      term.scrollToRow(10);
+      const renderSpy = vi.spyOn(Renderer.prototype, "render");
+      host.setUserScrollTop(1200);
+      flushFrame();
+      expect(renderSpy.mock.calls[0][1]?.scrollTop).toBe(1200);
+      expect(element.scrollTop).toBe(1200);
+    });
+
+    it("preserves a pending scrollToRow target across resize before render", async () => {
+      createHistoryHost(500);
+      const originalSetup = Renderer.prototype.setup;
+      vi.spyOn(Renderer.prototype, "setup").mockImplementation(
+        function (cols, rows) {
+          originalSetup.call(this, cols, rows);
+          element.scrollTop = 0;
+        },
+      );
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      const renderSpy = vi.spyOn(Renderer.prototype, "render");
+      term.scrollToRow(40, 6);
+      term.resize(100, 30);
+      flushFrame();
+
+      expect(renderSpy.mock.calls[0][1]?.scrollTop).toBe(40 * 17 + 6);
+      expect(element.scrollTop).toBe(40 * 17 + 6);
+    });
+
+    it("resolves against the render-time row height and image flow height", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      term.scrollToRow(40, 3);
+      (term as unknown as { _rowHeight: number })._rowHeight = 20.5;
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 20.5 + 3);
+
+      // When inline image flow expands scrollHeight, clamping and bottom detection use the measured height.
+      (term as unknown as { _rowHeight: number })._rowHeight = 17;
+      const renderer = (term as unknown as { renderer: Renderer }).renderer;
+      vi.spyOn(renderer, "hasImageFlow", "get").mockReturnValue(true);
+      const imageMaxScroll = host.maxScroll() + 300;
+      let scrollTop = element.scrollTop;
+      Object.defineProperties(element, {
+        scrollHeight: { configurable: true, get: () => imageMaxScroll + 170 },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (value: number) => {
+            scrollTop = Math.max(0, Math.min(value, imageMaxScroll));
+          },
+        },
+      });
+
+      // Row 500 is now 300px+ above imageMaxScroll, so it must stop following output.
+      term.scrollToRow(500);
+      flushFrame();
+      expect(element.scrollTop).toBe(500 * 17);
+      host.setScrollbackCount(505);
+      term.write("does not snap");
+      flushFrame();
+      expect(element.scrollTop).toBe(500 * 17);
+
+      // Targeting past the image-expanded bottom clamps to imageMaxScroll and resumes following.
+      term.scrollToRow(9999);
+      flushFrame();
+      expect(element.scrollTop).toBe(imageMaxScroll);
+    });
+
+    it("ignores uninitialized, destroyed, non-finite, and alt-screen calls and queues while paused or synchronized", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+
+      // Before init
+      term.scrollToRow(10);
+      expect(frames.size).toBe(0);
+
+      await term.init();
+      flushFrame();
+      const initialScrollTop = element.scrollTop;
+
+      // Non-finite inputs
+      for (const [row, offsetPx] of [
+        [Number.NaN, 0],
+        [Number.POSITIVE_INFINITY, 0],
+        [Number.NEGATIVE_INFINITY, 0],
+        [10, Number.NaN],
+        [10, Number.POSITIVE_INFINITY],
+        [10, Number.NEGATIVE_INFINITY],
+      ] as const) {
+        term.scrollToRow(row, offsetPx);
+        expect(frames.size).toBe(0);
+      }
+      expect(element.scrollTop).toBe(initialScrollTop);
+
+      // Alt screen guard
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(true);
+      term.scrollToRow(10);
+      expect(frames.size).toBe(0);
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(false);
+
+      // Queued while rendering is paused
+      term.setRenderingPaused(true);
+      term.scrollToRow(40, 3);
+      expect(frames.size).toBe(0);
+      expect(element.scrollTop).toBe(initialScrollTop);
+      term.setRenderingPaused(false);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17 + 3);
+
+      // Dropped if terminal enters alt screen while queued
+      term.setRenderingPaused(true);
+      term.scrollToRow(10);
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(true);
+      term.setRenderingPaused(false);
+      flushFrame();
+      expect(element.scrollTop).toBe(40 * 17 + 3);
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(false);
+
+      // Queued while synchronized output is held
+      vi.mocked(mockBridge.synchronizedOutput).mockReturnValue(true);
+      term.write("hold");
+      term.scrollToRow(80, 4);
+      expect(frames.size).toBe(0);
+      expect(element.scrollTop).toBe(40 * 17 + 3);
+      vi.mocked(mockBridge.synchronizedOutput).mockReturnValue(false);
+      term.write("release");
+      flushFrame();
+      expect(element.scrollTop).toBe(80 * 17 + 4);
+
+      // After destroy
+      term.destroy();
+      const beforeDestroyScroll = element.scrollTop;
+      term.scrollToRow(0);
+      expect(frames.size).toBe(0);
+      expect(element.scrollTop).toBe(beforeDestroyScroll);
+      expect(host.maxScroll()).toBeGreaterThan(0);
+    });
+  });
+
   describe("shell integration", () => {
     it("consumes directory reports while hidden and synchronized, including resets and callback failures", async () => {
       const getWorkingDirectory = vi.fn().mockReturnValue(null);

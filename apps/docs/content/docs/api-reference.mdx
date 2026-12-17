@@ -631,6 +631,10 @@ Outside synchronized output, writes request the next animation frame directly. W
       <td>Resize the grid to the current element content box and font metrics. Hidden or uninitialized terminals stay unchanged. Uses the usual resize callback.</td>
     </tr>
     <tr>
+      <td><code>scrollToRow(row: number, offsetPx?: number): void</code></td>
+      <td>Scroll so retained history <code>row</code> (0 is the oldest retained row) is the first visible row, shifted by <code>offsetPx</code> (default <code>0</code>). Mounts target rows in the same render frame, clamps to the valid scroll range, adjusts for rows discarded before paint, and stops following output unless the target resolves to the bottom. Ignored before <code>init()</code>, after <code>destroy()</code>, on the alternate screen, or for non-finite arguments; withdrawn if the user scrolls before the frame renders.</td>
+    </tr>
+    <tr>
       <td><code>scrollToPrompt(direction: -1 | 1): boolean</code></td>
       <td>Scroll from the viewport top to the previous or next shell prompt without wrapping. Returns whether scrolling moved. Requires Ghostty with OSC 133; see <a href="/configuration#shell-integration">Shell integration</a> for limits and inactive states.</td>
     </tr>
