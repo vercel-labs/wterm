@@ -1129,6 +1129,19 @@ export class WTerm {
     this._onVisibilityChange();
   }
 
+  /** Draw waiting output in the current frame instead of waiting for the next animation frame. */
+  renderNow(): void {
+    if (
+      !this._canRender() ||
+      !this.bridge ||
+      !this.renderer ||
+      this._synchronizedOutputState === "held"
+    )
+      return;
+    this._setupRendererIfNeeded();
+    this._doRender();
+  }
+
   private _canRender(): boolean {
     return (
       !this._destroyed &&

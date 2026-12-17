@@ -37,7 +37,9 @@ keep painting, including those without keyboard focus.
 
 Paused panes keep parsing output, retaining history, resizing the core, and
 delivering replies, titles, and bells. They stop scheduling terminal paints and
-show the latest state on the next eligible frame after resuming. Output is not
+show the latest state on the next eligible frame after resuming. Call
+`term.renderNow()` after resuming to draw in the current frame instead of
+waiting for `requestAnimationFrame`. Output is not
 queued for replay, and the PTY connection stays active. All terminals also pause
 painting while their browser document is hidden; returning does not override
 an explicitly paused pane.

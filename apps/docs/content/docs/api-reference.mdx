@@ -611,6 +611,10 @@ Outside synchronized output, writes request the next animation frame directly. W
       <td>Pause pane painting or schedule the latest state when resuming. Browser document visibility also gates painting.</td>
     </tr>
     <tr>
+      <td><code>renderNow(): void</code></td>
+      <td>Draw waiting output synchronously in the current frame instead of waiting for the next animation frame. No-op when paused, hidden, held by synchronized output, uninitialized, or destroyed.</td>
+    </tr>
+    <tr>
       <td><code>setWebMCP(options)</code></td>
       <td>Expose the terminal to in-page agents with <code>true</code> or <a href="/webmcp">WebMCP options</a>, or withdraw it with <code>false</code>. Unchanged options are a no-op.</td>
     </tr>
