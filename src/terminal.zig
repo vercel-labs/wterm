@@ -87,6 +87,48 @@ fn isDarkColor(rgb: u32) bool {
     return 2126 * r + 7152 * g + 722 * b < 10000 * 128;
 }
 
+/// Parses the color of an OSC 10, 11 or 12 parameter: `#rgb`, `#rrggbb`,
+/// `#rrrgggbbb`, `#rrrrggggbbbb`, or `rgb:` with 1 to 4 hex digits per channel
+/// separated by `/`. `rgba:` is read as `rgb:`, dropping the alpha.
+fn parseOscColor(param: []const u8) ?u32 {
+    if (param.len == 0) return null;
+    if (param[0] == '#') {
+        const digits = param[1..];
+        const width = switch (digits.len) {
+            3, 6, 9, 12 => digits.len / 3,
+            else => return null,
+        };
+        const r = hexChannel(digits[0..width]) orelse return null;
+        const g = hexChannel(digits[width .. width * 2]) orelse return null;
+        const b = hexChannel(digits[width * 2 ..]) orelse return null;
+        return (@as(u32, r) << 16) | (@as(u32, g) << 8) | b;
+    }
+    const channels = if (std.mem.startsWith(u8, param, "rgb:")) param[4..] else if (std.mem.startsWith(u8, param, "rgba:")) param[5..] else return null;
+    var it = std.mem.splitScalar(u8, channels, '/');
+    const r = hexChannel(it.next() orelse return null) orelse return null;
+    const g = hexChannel(it.next() orelse return null) orelse return null;
+    const b = hexChannel(it.next() orelse return null) orelse return null;
+    return (@as(u32, r) << 16) | (@as(u32, g) << 8) | b;
+}
+
+/// One channel of an OSC color as 0 to 255: 1 to 4 hex digits, scaled so the
+/// widest value of each width fills the byte.
+fn hexChannel(digits: []const u8) ?u8 {
+    if (digits.len == 0 or digits.len > 4) return null;
+    var value: u32 = 0;
+    for (digits) |digit| {
+        const nibble: u32 = switch (digit) {
+            '0'...'9' => digit - '0',
+            'a'...'f' => digit - 'a' + 10,
+            'A'...'F' => digit - 'A' + 10,
+            else => return null,
+        };
+        value = (value << 4) | nibble;
+    }
+    const max: u32 = (@as(u32, 1) << @intCast(digits.len * 4)) - 1;
+    return @intCast((value * 255) / max);
+}
+
 fn privateModeBit(mode: u16) ?u4 {
     return switch (mode) {
         47 => 0,
@@ -139,6 +181,10 @@ pub const Terminal = struct {
     /// Host theme defaults reported to OSC 10 and OSC 11 queries.
     theme_fg: u32 = 0xd4d4d4,
     theme_bg: u32 = 0x1e1e1e,
+    /// Colors an application pinned with OSC 10, 11 or 12; null shows the theme.
+    override_fg: ?u32 = null,
+    override_bg: ?u32 = null,
+    override_cursor: ?u32 = null,
     current_fg: u16 = cell_mod.DEFAULT_COLOR,
     current_bg: u16 = cell_mod.DEFAULT_COLOR,
     current_flags: u8 = 0,
@@ -493,6 +539,9 @@ pub const Terminal = struct {
         self.title_len = 0;
         self.title_changed = false;
         self.bell_count = 0;
+        self.override_fg = null;
+        self.override_bg = null;
+        self.override_cursor = null;
         self.response_head = 0;
         self.response_tail = 0;
         self.response_count = 0;
@@ -1604,6 +1653,49 @@ pub const Terminal = struct {
         self.enqueueResponse(out);
     }
 
+    /// The color an OSC 10, 11 or 12 query answers: the application override
+    /// while it is set, the host theme otherwise. The cursor follows the
+    /// foreground until an application names it, since the host theme sends no
+    /// cursor color.
+    fn queryColor(self: *const Terminal, number: u8) u32 {
+        return switch (number) {
+            10 => self.override_fg orelse self.theme_fg,
+            11 => self.override_bg orelse self.theme_bg,
+            else => self.override_cursor orelse self.override_fg orelse self.theme_fg,
+        };
+    }
+
+    /// Pins the default color an application asked for with OSC 10, 11 or 12.
+    fn setColorOverride(self: *Terminal, number: u8, rgb: u32) void {
+        switch (number) {
+            10 => self.override_fg = rgb & 0xffffff,
+            11 => self.override_bg = rgb & 0xffffff,
+            12 => self.override_cursor = rgb & 0xffffff,
+            else => {},
+        }
+    }
+
+    /// Drops the override OSC 110, 111 or 112 resets.
+    fn clearColorOverride(self: *Terminal, number: u8) void {
+        switch (number) {
+            10 => self.override_fg = null,
+            11 => self.override_bg = null,
+            12 => self.override_cursor = null,
+            else => {},
+        }
+    }
+
+    /// The application color override for OSC number 10, 11 or 12, or null
+    /// while the host theme shows.
+    pub fn colorOverride(self: *const Terminal, number: u8) ?u32 {
+        return switch (number) {
+            10 => self.override_fg,
+            11 => self.override_bg,
+            12 => self.override_cursor,
+            else => null,
+        };
+    }
+
     // -- Tab stops --
 
     fn clearTabStop(self: *Terminal, mode: u16) void {
@@ -1718,16 +1810,30 @@ pub const Terminal = struct {
         if (self.parser.osc_len < 2) return;
         const data = self.parser.osc_data[0..self.parser.osc_len];
 
-        // OSC 10 and 11 report the theme foreground and background. Each `?`
-        // queries the next color, as in `OSC 10 ; ? ; ?`.
-        if (data.len >= 3 and data[0] == '1' and (data[1] == '0' or data[1] == '1') and data[2] == ';') {
-            var number: u8 = if (data[1] == '0') 10 else 11;
+        // OSC 10, 11 and 12 report or set the default foreground, background
+        // and cursor colors. Each `?` queries the next color, as in
+        // `OSC 10 ; ? ; ?`, and a color sets an override for it.
+        if (data.len >= 3 and data[0] == '1' and
+            (data[1] == '0' or data[1] == '1' or data[1] == '2') and data[2] == ';')
+        {
+            var number: u8 = if (data[1] == '0') 10 else if (data[1] == '1') 11 else 12;
             var it = std.mem.splitScalar(u8, data[3..], ';');
             while (it.next()) |param| : (number += 1) {
-                if (number > 11) break;
-                if (!std.mem.eql(u8, param, "?")) continue;
-                self.reportThemeColor(number, if (number == 10) self.theme_fg else self.theme_bg);
+                if (number > 12) break;
+                if (std.mem.eql(u8, param, "?")) {
+                    self.reportThemeColor(number, self.queryColor(number));
+                } else if (parseOscColor(param)) |rgb| {
+                    self.setColorOverride(number, rgb);
+                }
             }
+            return;
+        }
+
+        // OSC 110, 111 and 112 drop the override, so the theme shows again.
+        if (data.len == 3 and data[0] == '1' and data[1] == '1' and
+            (data[2] == '0' or data[2] == '1' or data[2] == '2'))
+        {
+            self.clearColorOverride(if (data[2] == '0') 10 else if (data[2] == '1') 11 else 12);
             return;
         }
 
@@ -3620,7 +3726,47 @@ test "OSC 10 and 11 report the theme colors with the query's terminator" {
     t.popResponse();
     try std.testing.expectEqualStrings("\x1b]11;rgb:fafa/fafa/fafa\x07", t.responsePtr()[0..t.responseLen()]);
     t.popResponse();
+    // Setting a color is not answered.
     try std.testing.expectEqual(@as(u8, 0), t.responseLen());
+}
+
+test "OSC 11 pins the background, answers queries with it, and OSC 111 restores the theme" {
+    var t = Terminal.init(10, 2);
+    t.theme_fg = 0x112233;
+    t.theme_bg = 0x1e1e1e;
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(11));
+    t.write("\x1b]11;rgb:2626/2626/2626\x07");
+    try std.testing.expectEqual(@as(?u32, 0x262626), t.colorOverride(11));
+    try std.testing.expectEqual(@as(u8, 0), t.responseLen());
+    // A query reports the pinned color, not the theme.
+    t.write("\x1b]11;?\x07");
+    try std.testing.expectEqualStrings("\x1b]11;rgb:2626/2626/2626\x07", t.responsePtr()[0..t.responseLen()]);
+    t.popResponse();
+    // OSC 111 drops the override, so the theme answers again.
+    t.write("\x1b]111\x07\x1b]11;?\x07");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(11));
+    try std.testing.expectEqualStrings("\x1b]11;rgb:1e1e/1e1e/1e1e\x07", t.responsePtr()[0..t.responseLen()]);
+    t.popResponse();
+}
+
+test "OSC 10 and 12 pin colors and OSC 110 and 112 drop them" {
+    var t = Terminal.init(10, 2);
+    t.write("\x1b]10;#0a0b0c\x07\x1b]12;rgb:f/0/0\x07");
+    try std.testing.expectEqual(@as(?u32, 0x0a0b0c), t.colorOverride(10));
+    try std.testing.expectEqual(@as(?u32, 0xff0000), t.colorOverride(12));
+    t.write("\x1b]110\x07\x1b]112\x07");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(10));
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(12));
+}
+
+test "unreadable OSC colors keep the override and RIS drops it" {
+    var t = Terminal.init(10, 2);
+    t.write("\x1b]11;rgb:zz/x/1\x07\x1b]11;not-a-color\x07\x1b]11;#12345\x07");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(11));
+    t.write("\x1b]11;#262626\x07");
+    try std.testing.expectEqual(@as(?u32, 0x262626), t.colorOverride(11));
+    t.write("\x1bc");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(11));
 }
 
 test "reflow keeps a character written over wide-glyph padding" {

@@ -4,6 +4,7 @@ import type {
   CellData,
   CursorState,
   MouseEncoding,
+  TerminalColorOverrides,
   TerminalResourceState,
   UnhandledSequence,
   TerminalCore,
@@ -61,6 +62,7 @@ interface WasmExports {
   getScrollbackLine(offset: number): number;
   getScrollbackLineLen(offset: number): number;
   setThemeColors?(foreground: number, background: number, quiet: number): void;
+  getColorOverride?(index: number): number;
   getScrollbackClearCount?(): number;
   setScrollbackLines?(lines: number): number;
   getResponsePtr(): number;
@@ -187,6 +189,23 @@ export class WasmBridge implements TerminalCore {
       colors.background,
       options?.quiet ? 1 : 0,
     );
+  }
+
+  /**
+   * Colors an application pinned with OSC 10, 11 or 12, keyed like the host
+   * theme; a key is absent while the theme supplies that color.
+   */
+  getColorOverrides(): TerminalColorOverrides {
+    const colors: TerminalColorOverrides = {};
+    const read = this.exports.getColorOverride;
+    if (!read) return colors;
+    for (const [index, key] of (
+      ["foreground", "background", "cursor"] as const
+    ).entries()) {
+      const value = read(index);
+      if (value >= 0) colors[key] = value;
+    }
+    return colors;
   }
 
   /** Lines of history to keep; extra lines are dropped from the oldest end. */

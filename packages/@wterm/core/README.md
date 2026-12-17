@@ -177,10 +177,15 @@ to use the host's current CSS theme. These are application overrides, not
 configured theme colors, and reading them does not consume them. A missing
 method is equivalent to an empty snapshot.
 
-Ghostty supplies OSC 10/11/12 overrides and clears each with OSC 110/111/112.
-Its native color state survives resize, screen switches, SGR 0, and RIS;
-reinitialization clears it. Older WASM binaries and uninitialized/disposed
-Ghostty cores return an empty snapshot. The built-in core omits this method.
+Both cores supply OSC 10/11/12 overrides and clear each with OSC
+110/111/112. Ghostty keeps its native color state across resize, screen
+switches, SGR 0, and RIS; reinitialization clears it. Older Ghostty WASM
+binaries and uninitialized or disposed Ghostty cores return an empty snapshot.
+The built-in core reads a color as `#rgb`, `#rrggbb`, `#rrrgggbbb`,
+`#rrrrggggbbbb`, or `rgb:` with 1 to 4 hex digits per channel, ignores a
+parameter it cannot read, and drops every override on reset. A query reports
+the override while one is set and the host theme otherwise. Until an
+application names a cursor color, OSC 12 queries report the foreground.
 
 `CursorState.shape` (`"block"`, `"bar"`, or `"underline"`) and `blinking` are
 optional for custom cores. The built-in and Ghostty cores expose both fields
