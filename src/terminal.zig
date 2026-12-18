@@ -107,8 +107,9 @@ fn privateModeBit(mode: u16) ?u4 {
 // Mouse modes occupy bits 1–7; soft reset leaves alternate-screen state alone.
 const mouse_private_mode_bits: u16 = 0x00fe;
 
-/// The code points of the grapheme printed last, as they arrived, which REP
-/// (`CSI Ps b`) prints again. Any other dispatched command ends it.
+/// The code points of the grapheme printed last, as displayed after character
+/// set mapping, which REP (`CSI Ps b`) prints again. Any other dispatched
+/// command ends it.
 const PrintedGraphic = struct {
     bytes: [grapheme_mod.MAX_CLUSTER_CODEPOINTS * 4]u8 = undefined,
     len: usize = 0,
@@ -809,10 +810,15 @@ pub const Terminal = struct {
     // -- Print --
 
     fn printChar(self: *Terminal, codepoint: u21) void {
-        const mapped = self.charset.map(codepoint);
+        self.printMapped(self.charset.map(codepoint));
+    }
+
+    /// Prints a code point the character set already mapped, so REP replays the
+    /// graphic that was displayed instead of mapping the raw input again.
+    fn printMapped(self: *Terminal, mapped: u21) void {
         if (!self.segmenter.breaksBefore(mapped)) {
             if (self.extendCluster(mapped)) {
-                self.extendGraphic(codepoint);
+                self.extendGraphic(mapped);
                 return;
             }
             // The cluster is no longer before the cursor. A zero-width
@@ -870,7 +876,7 @@ pub const Terminal = struct {
 
         self.cluster_row = self.cursor_row;
         self.cluster_col = self.cursor_col;
-        self.recordGraphic(codepoint);
+        self.recordGraphic(char);
         self.grid.setCell(self.cursor_row, self.cursor_col, Cell{
             .char = @intCast(char),
             .fg = self.current_fg,
@@ -910,7 +916,7 @@ pub const Terminal = struct {
                 if (offset + seq_len > graphic.len) break;
                 const cp = std.unicode.utf8Decode(graphic.bytes[offset .. offset + seq_len]) catch break;
                 offset += seq_len;
-                self.printChar(cp);
+                self.printMapped(cp);
             }
         }
     }
@@ -2577,6 +2583,21 @@ test "REP repeats the whole grapheme printed last" {
     try std.testing.expectEqualStrings("e\u{301}", testClusterText(&t, 0, 1));
     try std.testing.expectEqualStrings("e\u{301}", testClusterText(&t, 0, 2));
     try std.testing.expectEqual(@as(u16, 3), t.cursor_col);
+}
+
+test "REP repeats the graphic printed through a shifting character set" {
+    var single = Terminal.init(8, 2);
+    single.write("\x1b*0\x1bNq\x1b[2b");
+    try expectRowCells(&single, 0, "───     ");
+
+    var british = Terminal.init(8, 2);
+    british.write("\x1b+A\x1bO#\x1b[2b");
+    try expectRowCells(&british, 0, "£££     ");
+
+    // A locking shift maps REP's replay the same way it mapped the input.
+    var locking = Terminal.init(8, 2);
+    locking.write("\x1b(0q\x1b[2b");
+    try expectRowCells(&locking, 0, "───     ");
 }
 
 test "origin mode keeps relative moves inside the margins and reports rows from the top" {

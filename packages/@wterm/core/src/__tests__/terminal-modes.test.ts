@@ -47,6 +47,11 @@ describe("built-in core repeat, insert, origin, and line editing", () => {
     expect(cellText(bridge, 0, 2)).toBe("e\u0301");
   });
 
+  it("repeats the graphic a shifting character set selected", async () => {
+    expect(await rowsAfter("\x1b*0\x1bNq\x1b[2b", 1)).toEqual(["───"]);
+    expect(await rowsAfter("\x1b+A\x1bO#\x1b[2b", 1)).toEqual(["£££"]);
+  });
+
   it("shifts the row in insert mode and stops once IRM resets", async () => {
     expect(await rowsAfter("\x1b[4hab\x1b[Dc", 1)).toEqual(["acb"]);
     expect(await rowsAfter("\x1b[4hab\x1b[4l\x1b[Dc", 1)).toEqual(["ac"]);
