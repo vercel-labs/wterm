@@ -293,8 +293,20 @@ describe("public selection state", () => {
     document
       .getSelection()!
       .setBaseAndExtent(outside.firstChild!, 0, outside.firstChild!, 7);
+    document.dispatchEvent(new Event("selectionchange"));
     expect(term.hasSelection()).toBe(false);
     outside.remove();
+  });
+
+  it("reports a programmatic native selection before its event fires", async () => {
+    await write("abc\r\ndef");
+    expect(term.hasSelection()).toBe(false);
+    // A script can select text before the browser runs `selectionchange`.
+    document.getSelection()!.setBaseAndExtent(...point(0, 0), ...point(0, 2));
+    expect(term.hasSelection()).toBe(true);
+    expect(term.getSelectionText()).toBe("ab");
+    document.getSelection()!.removeAllRanges();
+    expect(term.hasSelection()).toBe(false);
   });
 
   it("drops the reported selection when output invalidates a scan", async () => {

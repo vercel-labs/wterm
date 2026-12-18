@@ -88,6 +88,11 @@ function ownedRange(terminal: HTMLElement): Range | null {
 
 /** Whether the browser holds a non-collapsed selection this terminal owns. */
 export function ownsNativeSelection(terminal: HTMLElement): boolean {
+  // A programmatic selection need not have fired `selectionchange` yet, so a
+  // cached empty answer would hide text `getSelectionText()` already reads.
+  // Invalidate here rather than in `ownedRange`, whose per-frame callers rely
+  // on that cache.
+  markSelectionChanged(terminal.ownerDocument);
   return ownedRange(terminal) !== null;
 }
 
