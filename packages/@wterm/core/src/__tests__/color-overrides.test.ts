@@ -37,6 +37,19 @@ describe("application color overrides", () => {
     expect(bridge.getColorOverrides()).toEqual({});
   });
 
+  it("treats OSC 110, 111 and 112 with an empty parameter as the reset", () => {
+    bridge.writeString(
+      "\x1b]10;#0a0b0c\x07\x1b]11;#262626\x07\x1b]12;#ff0000\x07",
+    );
+    expect(bridge.getColorOverrides()).toEqual({
+      foreground: 0x0a0b0c,
+      background: 0x262626,
+      cursor: 0xff0000,
+    });
+    bridge.writeString("\x1b]110;\x07\x1b]111;\x07\x1b]112;\x07");
+    expect(bridge.getColorOverrides()).toEqual({});
+  });
+
   it("drops every override when the terminal resets", () => {
     bridge.writeString("\x1b]11;#262626\x07");
     bridge.init(20, 4);

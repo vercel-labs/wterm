@@ -322,7 +322,8 @@ export class WorkerCore implements TerminalCore {
 
   /** Colors the application pinned with OSC 10, 11 or 12, as of the last update. */
   getColorOverrides(): TerminalColorOverrides {
-    return this.colors;
+    // A copy: the caller may keep or change it without touching the mirror.
+    return { ...this.colors };
   }
 
   getTitle(): string | null {

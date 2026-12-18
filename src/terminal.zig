@@ -1830,10 +1830,22 @@ pub const Terminal = struct {
         }
 
         // OSC 110, 111 and 112 drop the override, so the theme shows again.
-        if (data.len == 3 and data[0] == '1' and data[1] == '1' and
-            (data[2] == '0' or data[2] == '1' or data[2] == '2'))
+        // An application may spell the reset `OSC 111 ; ST`, so an empty
+        // parameter resets like the bare form, and `OSC 111 ; ? ST` reports the
+        // color showing at that point, as the OSC 10, 11 and 12 query does.
+        if (data.len >= 3 and data[0] == '1' and data[1] == '1' and
+            (data[2] == '0' or data[2] == '1' or data[2] == '2') and
+            (data.len == 3 or data[3] == ';'))
         {
-            self.clearColorOverride(if (data[2] == '0') 10 else if (data[2] == '1') 11 else 12);
+            const number: u8 = if (data[2] == '0') 10 else if (data[2] == '1') 11 else 12;
+            var it = std.mem.splitScalar(u8, if (data.len == 3) "" else data[4..], ';');
+            while (it.next()) |param| {
+                if (std.mem.eql(u8, param, "?")) {
+                    self.reportThemeColor(number, self.queryColor(number));
+                } else if (param.len == 0) {
+                    self.clearColorOverride(number);
+                }
+            }
             return;
         }
 
@@ -3757,6 +3769,33 @@ test "OSC 10 and 12 pin colors and OSC 110 and 112 drop them" {
     t.write("\x1b]110\x07\x1b]112\x07");
     try std.testing.expectEqual(@as(?u32, null), t.colorOverride(10));
     try std.testing.expectEqual(@as(?u32, null), t.colorOverride(12));
+}
+
+test "OSC 110, 111 and 112 resets take an empty parameter and answer a query" {
+    var t = Terminal.init(10, 2);
+    t.theme_fg = 0x112233;
+    t.theme_bg = 0x1e1e1e;
+    t.write("\x1b]10;#0a0b0c\x07\x1b]11;rgb:2626/2626/2626\x07\x1b]12;rgb:f/0/0\x07");
+    try std.testing.expectEqual(@as(?u32, 0x0a0b0c), t.colorOverride(10));
+    try std.testing.expectEqual(@as(?u32, 0x262626), t.colorOverride(11));
+    try std.testing.expectEqual(@as(?u32, 0xff0000), t.colorOverride(12));
+
+    // `ESC ] 111 ; BEL` carries an empty parameter and still resets, as do
+    // the other two and their bare forms.
+    t.write("\x1b]111;\x07");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(11));
+    t.write("\x1b]110;\x07\x1b]112;\x07");
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(10));
+    try std.testing.expectEqual(@as(?u32, null), t.colorOverride(12));
+    try std.testing.expectEqual(@as(u8, 0), t.responseLen());
+
+    // The reset form answers a `?` with the color showing at that point, like
+    // the OSC 11 query, and leaves the override for a later parameter to drop.
+    t.write("\x1b]11;rgb:2626/2626/2626\x07\x1b]111;?\x07");
+    try std.testing.expectEqualStrings("\x1b]11;rgb:2626/2626/2626\x07", t.responsePtr()[0..t.responseLen()]);
+    t.popResponse();
+    try std.testing.expectEqual(@as(?u32, 0x262626), t.colorOverride(11));
+    try std.testing.expectEqual(@as(u8, 0), t.responseLen());
 }
 
 test "unreadable OSC colors keep the override and RIS drops it" {

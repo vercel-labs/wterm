@@ -291,12 +291,28 @@ for (const coreName of ["builtin", "ghostty", "worker"] as const) {
       const painted = background();
       term.write("\x1b]111\x07");
       await settle();
-      return { theme, pinned, painted, restored: background() };
+      const restored = background();
+      // `OSC 111 ; ST` carries an empty parameter and is the same reset.
+      term.write("\x1b]11;rgb:2626/2626/2626\x07");
+      await settle();
+      const pinnedAgain = background();
+      term.write("\x1b]111;\x07");
+      await settle();
+      return {
+        theme,
+        pinned,
+        painted,
+        restored,
+        pinnedAgain,
+        restoredAgain: background(),
+      };
     }, coreName);
 
     expect(colors.theme).toBe("rgb(30, 30, 30)");
     expect(colors.pinned).toBe("rgb(38, 38, 38)");
     expect(colors.painted).toBe("rgb(38, 38, 38)");
     expect(colors.restored).toBe(colors.theme);
+    expect(colors.pinnedAgain).toBe("rgb(38, 38, 38)");
+    expect(colors.restoredAgain).toBe(colors.theme);
   });
 }
