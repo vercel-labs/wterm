@@ -33,6 +33,7 @@ export interface CoreModes {
   synchronizedOutput: boolean;
   synchronizedOutputGeneration: number;
   kittyKeyboardFlags: number;
+  modifyOtherKeys: 0 | 2;
 }
 
 export interface CoreUpdate {
@@ -67,22 +68,30 @@ export interface CoreUpdate {
 export type FromWorker =
   { t: "ready" } | { t: "error"; message: string } | CoreUpdate;
 
-/** Writes one cell into `out` at word offset `o`, returning its link index. */
+/** Writes one cell into `out` at word offset `o`. */
 export function packCell(
-  cell: CellData & { linkIndex?: number },
+  cell: CellData,
+  linkIndex: number,
   out: Uint32Array,
   o: number,
   clusters: string[],
+  clusterIndexMap?: Map<string, number>,
 ): void {
-  out[o] =
-    cell.chars !== undefined
-      ? (CLUSTER_BIT | (clusters.push(cell.chars) - 1)) >>> 0
-      : cell.char;
+  if (cell.chars !== undefined) {
+    let index = clusterIndexMap?.get(cell.chars);
+    if (index === undefined) {
+      index = clusters.push(cell.chars) - 1;
+      clusterIndexMap?.set(cell.chars, index);
+    }
+    out[o] = (CLUSTER_BIT | index) >>> 0;
+  } else {
+    out[o] = cell.char;
+  }
   out[o + 1] = (cell.fg & 0xffff) | ((cell.bg & 0xffff) << 16);
   out[o + 2] =
     (cell.flags & 0xff) |
     (((cell.width ?? 1) & 0xff) << 8) |
-    (((cell.linkIndex ?? 0) & 0xffff) << 16);
+    ((linkIndex & 0xffff) << 16);
   out[o + 3] = cell.fgRgb ?? NO_RGB;
   out[o + 4] = cell.bgRgb ?? NO_RGB;
 }
