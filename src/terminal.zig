@@ -156,6 +156,9 @@ pub const Terminal = struct {
 
     saved_cursor_row: u16 = 0,
     saved_cursor_col: u16 = 0,
+    /// DECSC snapshots the origin and pending-wrap modes alongside the cursor.
+    saved_origin_mode: bool = false,
+    saved_wrap_pending: bool = false,
     saved_fg: u16 = cell_mod.DEFAULT_COLOR,
     saved_bg: u16 = cell_mod.DEFAULT_COLOR,
     saved_flags: u8 = 0,
@@ -482,6 +485,8 @@ pub const Terminal = struct {
         self.wrap_pending = false;
         self.saved_cursor_row = 0;
         self.saved_cursor_col = 0;
+        self.saved_origin_mode = false;
+        self.saved_wrap_pending = false;
         self.saved_fg = cell_mod.DEFAULT_COLOR;
         self.saved_bg = cell_mod.DEFAULT_COLOR;
         self.saved_flags = 0;
@@ -1139,6 +1144,8 @@ pub const Terminal = struct {
     fn saveCursor(self: *Terminal) void {
         self.saved_cursor_row = self.cursor_row;
         self.saved_cursor_col = self.cursor_col;
+        self.saved_origin_mode = self.origin_mode;
+        self.saved_wrap_pending = self.wrap_pending;
         self.saved_fg = self.current_fg;
         self.saved_bg = self.current_bg;
         self.saved_flags = self.current_flags;
@@ -1146,13 +1153,24 @@ pub const Terminal = struct {
     }
 
     fn restoreCursor(self: *Terminal) void {
-        self.cursor_row = @min(self.saved_cursor_row, self.rows - 1);
+        // DECRC puts the origin mode back before the row is placed, so the row
+        // it saved lands inside the margins the way xterm's CursorSet does.
+        self.origin_mode = self.saved_origin_mode;
+        self.cursor_row = self.savedRow(self.saved_cursor_row);
         self.cursor_col = @min(self.saved_cursor_col, self.cols - 1);
         self.current_fg = self.saved_fg;
         self.current_bg = self.saved_bg;
         self.current_flags = self.saved_flags;
         self.charset = self.saved_charset[@intFromBool(self.using_alt_screen)];
-        self.wrap_pending = false;
+        self.wrap_pending = self.saved_wrap_pending;
+    }
+
+    /// The absolute row DECRC restores: clamped to the screen, or to the
+    /// scrolling region while origin mode is on.
+    fn savedRow(self: *const Terminal, row: u16) u16 {
+        const last = @min(self.lastRow(), self.rows - 1);
+        if (!self.origin_mode) return @min(row, last);
+        return std.math.clamp(row, @min(self.scroll_top, last), last);
     }
 
     fn reverseIndex(self: *Terminal) void {
@@ -2619,6 +2637,37 @@ test "origin mode keeps relative moves inside the margins and reports rows from 
     try testing.expectEqual(@as(u16, 3), t.cursor_row);
     try testing.expectEqualStrings("\x1b[3;2R", t.responsePtr()[0..t.responseLen()]);
     t.popResponse();
+}
+
+test "DECRC restores origin mode and clamps a saved row to the margins" {
+    const testing = @import("std").testing;
+
+    var t = Terminal.init(20, 6);
+    // The cursor sits on the bottom margin when DECOM saves it.
+    t.write("\x1b[2;4r\x1b[?6h\x1b[3;1H\x1b7");
+    t.write("\x1b[?6l");
+    try testing.expectEqual(@as(u16, 0), t.cursor_row);
+    t.write("\x1b8\x1b[6n");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqualStrings("\x1b[3;1R", t.responsePtr()[0..t.responseLen()]);
+    t.popResponse();
+
+    // A row saved below a region narrowed after the save clamps to the bottom
+    // margin instead of landing outside it.
+    var u = Terminal.init(20, 6);
+    u.write("\x1b[?6h\x1b[6;1H\x1b7");
+    u.write("\x1b[2;4r\x1b8");
+    try testing.expectEqual(@as(u16, 3), u.cursor_row);
+}
+
+test "DECRC restores the pending wrap saved with the cursor" {
+    var t = Terminal.init(10, 2);
+    t.write("0123456789\x1b7");
+    try std.testing.expect(t.wrap_pending);
+    t.write("\x1b[H\x1b8A");
+    // The restored pending wrap sends the next graphic to the following row.
+    try std.testing.expectEqual(@as(u32, '9'), t.grid.getCell(0, 9).char);
+    try std.testing.expectEqual(@as(u32, 'A'), t.grid.getCell(1, 0).char);
 }
 
 test "insert and delete lines move the cursor to column zero" {

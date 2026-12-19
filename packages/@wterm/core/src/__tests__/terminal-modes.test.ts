@@ -93,6 +93,23 @@ describe("built-in core repeat, insert, origin, and line editing", () => {
     ]);
   });
 
+  it("restores origin mode with the saved cursor", async () => {
+    const reported = await terminal(
+      "\x1b[2;4r\x1b[?6h\x1b[3;1H\x1b7\x1b[?6l\x1b8\x1b[6n",
+    );
+    expect(reported.getCursor()).toMatchObject({ row: 3, col: 0 });
+    expect(reported.getResponse()).toBe("\x1b[3;1R");
+
+    // A row saved below a region narrowed after the save clamps to its bottom
+    // margin when restored.
+    expect(await rowsAfter("\x1b[?6h\x1b[6;1H\x1b7\x1b[2;4r\x1b8X")).toEqual([
+      "",
+      "",
+      "",
+      "X",
+    ]);
+  });
+
   it("moves the cursor to column zero on insert and delete lines", async () => {
     expect(await rowsAfter("x\x1b[Ly", 2)).toEqual(["y", "x"]);
     expect(await rowsAfter("x\x1b[Mz", 2)).toEqual(["z", ""]);
