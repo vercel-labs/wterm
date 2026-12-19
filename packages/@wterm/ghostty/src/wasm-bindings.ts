@@ -505,44 +505,73 @@ export function readGraphicsPlacements(
   return result;
 }
 
-/**
- * Write a UTF-8 string into WASM memory and call the terminal's write
- * function. Handles allocation/deallocation of the transfer buffer.
- */
+const TRANSFER_BYTES = 8192;
+
+/** Reusable WASM scratch buffer and UTF-8 encoder for writes and responses. */
+export class TransferBuffer {
+  ptr = 0;
+  size = 0;
+
+  constructor(
+    private readonly wasm: GhosttyWasm,
+    private readonly encoder = new TextEncoder(),
+  ) {}
+
+  ensure(bytes: number): number {
+    if (this.ptr !== 0 && this.size >= bytes) return this.ptr;
+    if (this.ptr !== 0) freeBuffer(this.wasm, this.ptr, this.size);
+    this.ptr = allocBuffer(this.wasm, bytes);
+    this.size = this.ptr === 0 ? 0 : bytes;
+    return this.ptr;
+  }
+
+  free(): void {
+    if (this.ptr !== 0) freeBuffer(this.wasm, this.ptr, this.size);
+    this.ptr = 0;
+    this.size = 0;
+  }
+
+  writeString(termPtr: number, str: string, afterChunk?: () => void): void {
+    let index = 0;
+    while (index < str.length) {
+      const ptr = this.ensure(TRANSFER_BYTES);
+      if (ptr === 0) return;
+      const { read, written } = this.encoder.encodeInto(
+        str.substring(index, index + TRANSFER_BYTES),
+        new Uint8Array(this.wasm.exports.memory.buffer, ptr, TRANSFER_BYTES),
+      );
+      this.wasm.exports.write(termPtr, ptr, written);
+      index += read;
+      afterChunk?.();
+    }
+  }
+
+  writeBytes(termPtr: number, data: Uint8Array, afterChunk?: () => void): void {
+    let offset = 0;
+    while (offset < data.length) {
+      const length = Math.min(data.length - offset, TRANSFER_BYTES);
+      const ptr = this.ensure(TRANSFER_BYTES);
+      if (ptr === 0) return;
+      new Uint8Array(this.wasm.exports.memory.buffer, ptr, length).set(
+        data.subarray(offset, offset + length),
+      );
+      this.wasm.exports.write(termPtr, ptr, length);
+      offset += length;
+      afterChunk?.();
+    }
+  }
+}
+
 export function writeString(
   wasm: GhosttyWasm,
   termPtr: number,
   str: string,
   afterChunk?: () => void,
 ): void {
-  const encoded = new TextEncoder().encode(str);
-  writeBytes(wasm, termPtr, encoded, afterChunk);
-}
-
-/**
- * Write raw bytes into the terminal. Handles allocation/deallocation
- * of the transfer buffer.
- */
-export function writeBytes(
-  wasm: GhosttyWasm,
-  termPtr: number,
-  data: Uint8Array,
-  afterChunk?: () => void,
-): void {
-  let offset = 0;
-  while (offset < data.length) {
-    const length = Math.min(data.length - offset, 8192);
-    const bufPtr = allocBuffer(wasm, length);
-    if (bufPtr === 0) return;
-    try {
-      new Uint8Array(wasm.exports.memory.buffer, bufPtr, length).set(
-        data.subarray(offset, offset + length),
-      );
-      wasm.exports.write(termPtr, bufPtr, length);
-    } finally {
-      freeBuffer(wasm, bufPtr, length);
-    }
-    offset += length;
-    afterChunk?.();
+  const transfer = new TransferBuffer(wasm);
+  try {
+    transfer.writeString(termPtr, str, afterChunk);
+  } finally {
+    transfer.free();
   }
 }
