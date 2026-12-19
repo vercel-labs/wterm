@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { markSelectionChanged, selectionMayExist } from "../selection-state.js";
+import { markSelectionChanged, selectionMayExist } from "../selection.js";
 
 describe("selection state", () => {
   let target: HTMLDivElement;

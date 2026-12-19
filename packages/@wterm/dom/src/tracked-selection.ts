@@ -5,13 +5,14 @@ import type {
 } from "@wterm/core";
 import {
   cellAtOffset,
+  markSelectionChanged,
   offsetAtCell,
   readSelection,
+  selectionMayExist,
   textPoint,
   type SelectedRow,
 } from "./selection.js";
 import { MAX_SELECTION_ROWS, MAX_SELECTION_TEXT } from "./selection-range.js";
-import { markSelectionChanged, selectionMayExist } from "./selection-state.js";
 
 // Retain only the selected rows, separately from the viewport. Reflow must not
 // turn a small native selection into an unbounded mounted history window.

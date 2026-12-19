@@ -9,14 +9,15 @@ import { GraphicsLayer, type GraphicsLayerOptions } from "./graphics-layer.js";
 import { GpuGrid, type GpuCursor, type GpuPalette } from "./gpu-renderer.js";
 import {
   getSelectionText,
+  markSelectionChanged,
   offsetAtCell,
   ownsNativeSelection,
+  selectionMayExist,
   textPoint,
   type RenderedRowText,
 } from "./selection.js";
 import { selectionRange, type SelectionUnit } from "./selection-range.js";
 import { rectangleSelection } from "./rectangle-selection.js";
-import { markSelectionChanged, selectionMayExist } from "./selection-state.js";
 import {
   TrackedSelection,
   MAX_TRACKED_SELECTION_ROWS,
