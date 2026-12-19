@@ -69,6 +69,16 @@ comptime {
 
 pub const CursorShape = enum(u8) { block, underline, bar };
 
+pub const StateDescriptor = extern struct {
+    version: u32, cols: u32, rows: u32, stride: u32, row_mask: u32, top_row: u32, cells_ptr: u32, dirty_ptr: u32,
+    row_ids_ptr: u32, colors_ptr: u32, colors_count: u32, write_buf_ptr: u32, cursor_row: u32, cursor_col: u32, cursor_flags: u32,
+};
+
+comptime {
+    if (@sizeOf(StateDescriptor) != 60 or @alignOf(StateDescriptor) != 4) @compileError("StateDescriptor must be 15 u32 words");
+    for (std.meta.fields(StateDescriptor), 0..) |field, index| if (field.type != u32 or @offsetOf(StateDescriptor, field.name) != index * 4) @compileError("StateDescriptor fields must be contiguous u32 words");
+}
+
 pub const MouseEncoding = enum(u8) {
     x10 = 0,
     utf8 = 1,
@@ -245,8 +255,8 @@ pub const Terminal = struct {
             self.grid.getRow(row)[c] = if (c < line.len) line.cells[c] else Cell{};
         }
         self.grid.sanitizeWideRowWidth(row, width, Cell{});
-        self.grid.dirty[row] = 1;
-        self.grid.wrapped[row] = line.wrapped;
+        self.grid.setDirty(row, 1);
+        self.grid.setWrapped(row, line.wrapped);
     }
 
     /// Rewraps primary-screen history and rows at a new width, moving rows
@@ -397,9 +407,9 @@ pub const Terminal = struct {
             const src = grid_start + gr;
             if (src < total) {
                 @memcpy(self.grid.getRow(gr)[0..cols], out.row(src));
-                self.grid.wrapped[gr] = out.wrapped.items[src];
-                self.grid.dirty[gr] = 1;
-                self.grid.row_ids[gr] = grid_mod.freshRowId();
+                self.grid.setWrapped(gr, out.wrapped.items[src]);
+                self.grid.setDirty(gr, 1);
+                self.grid.setRowId(gr, grid_mod.freshRowId());
             } else {
                 self.grid.clearRow(gr);
             }
@@ -420,7 +430,7 @@ pub const Terminal = struct {
             return .{ .cells = line.cells[0..line.len], .wrapped = line.wrapped };
         }
         const row: u16 = @intCast(index - sb.count);
-        return .{ .cells = self.grid.rowConst(row)[0..width], .wrapped = self.grid.wrapped[row] };
+        return .{ .cells = self.grid.rowConst(row)[0..width], .wrapped = self.grid.getWrapped(row) };
     }
 
     fn logUnhandled(self: *Terminal, final: u8, private_marker: u8) void {
@@ -668,7 +678,7 @@ pub const Terminal = struct {
         }
         if (i > 0) {
             self.cursor_col = col;
-            self.grid.dirty[self.cursor_row] = 1;
+            self.grid.setDirty(self.cursor_row, 1);
         }
         return i;
     }
@@ -755,7 +765,7 @@ pub const Terminal = struct {
                         // width survives in history as a wide cell with no
                         // continuation.
                         self.grid.sanitizeWideRowWidth(r, push_cols, Cell{});
-                        self.scrollback.?.push(self.grid.getRow(r), push_cols, self.grid.wrapped[r]);
+                        self.scrollback.?.push(self.grid.getRow(r), push_cols, self.grid.getWrapped(r));
                     }
                 }
                 self.grid.scrollUp(0, old_rows, from_top, Cell{});
@@ -806,7 +816,7 @@ pub const Terminal = struct {
                 while (c < cols) : (c += 1) {
                     self.grid.getRow(r2)[c] = Cell{};
                 }
-                self.grid.dirty[r2] = 1;
+                self.grid.setDirty(r2, 1);
             }
         }
         self.scroll_top = 0;
@@ -823,7 +833,7 @@ pub const Terminal = struct {
         // Mark all rows dirty so the renderer picks up the changes
         var r: u16 = 0;
         while (r < rows) : (r += 1) {
-            self.grid.dirty[r] = 1;
+            self.grid.setDirty(r, 1);
         }
         if (self.using_alt_screen) self.alt_grid.?.resizeView(cols, rows);
     }
@@ -859,7 +869,7 @@ pub const Terminal = struct {
         }
 
         if (self.wrap_pending and self.auto_wrap) {
-            self.grid.wrapped[self.cursor_row] = WRAPPED;
+            self.grid.setWrapped(self.cursor_row, WRAPPED);
             self.cursor_col = 0;
             self.doLinefeed();
             self.wrap_pending = false;
@@ -879,7 +889,7 @@ pub const Terminal = struct {
                 const blank = self.blankCell();
                 self.grid.clearWideCellAt(self.cursor_row, self.cursor_col, blank);
                 self.grid.setCell(self.cursor_row, self.cursor_col, blank);
-                self.grid.wrapped[self.cursor_row] = WRAPPED_PADDED;
+                self.grid.setWrapped(self.cursor_row, WRAPPED_PADDED);
                 self.cursor_col = 0;
                 self.doLinefeed();
             } else {
@@ -1042,7 +1052,7 @@ pub const Terminal = struct {
         if (self.cursor_row + 1 == self.scroll_bottom) {
             if (!self.using_alt_screen and self.scroll_top == 0) {
                 if (self.scrollback) |sb| {
-                    sb.push(self.grid.getRow(self.scroll_top), self.cols, self.grid.wrapped[self.scroll_top]);
+                    sb.push(self.grid.getRow(self.scroll_top), self.cols, self.grid.getWrapped(self.scroll_top));
                 }
             }
             self.grid.scrollUp(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
@@ -1447,7 +1457,7 @@ pub const Terminal = struct {
             }
             var r: u16 = 0;
             while (r < self.rows) : (r += 1) {
-                self.grid.dirty[r] = 1;
+                self.grid.setDirty(r, 1);
             }
         }
         self.scroll_top = 0;
@@ -1643,7 +1653,7 @@ pub const Terminal = struct {
             if (self.scrollback) |sb| {
                 var i: u16 = 0;
                 while (i < count and i < self.scroll_bottom - self.scroll_top) : (i += 1) {
-                    sb.push(self.grid.getRow(self.scroll_top + i), self.cols, self.grid.wrapped[self.scroll_top + i]);
+                    sb.push(self.grid.getRow(self.scroll_top + i), self.cols, self.grid.getWrapped(self.scroll_top + i));
                 }
             }
         }
@@ -3324,7 +3334,7 @@ test "printable runs match byte-at-a-time parsing" {
         try std.testing.expectEqual(slow.wrap_pending, fast.wrap_pending);
         var r: u16 = 0;
         while (r < 4) : (r += 1) {
-            try std.testing.expectEqual(slow.grid.dirty[r], fast.grid.dirty[r]);
+            try std.testing.expectEqual(slow.grid.isDirty(r), fast.grid.isDirty(r));
             var c: u16 = 0;
             while (c < 9) : (c += 1) try std.testing.expectEqualDeep(slow.grid.getCell(r, c), fast.grid.getCell(r, c));
         }
@@ -3470,6 +3480,7 @@ test "resize preserves retained row identities and creates new identities for re
     t.write("A\r\nB\r\nC");
     const ids = t.grid.row_ids[0..3].*;
     t.resize(4, 2);
+    t.grid.normalize();
     try std.testing.expectEqual(ids[1], t.grid.row_ids[0]);
     try std.testing.expectEqual(ids[2], t.grid.row_ids[1]);
     t.resize(4, 3);
@@ -3877,8 +3888,8 @@ fn testExpectSameTerminal(want: *const Terminal, got: *const Terminal, cols: u16
     try std.testing.expectEqual(want.parser.apc_len, got.parser.apc_len);
     var r: u16 = 0;
     while (r < rows) : (r += 1) {
-        try std.testing.expectEqual(want.grid.dirty[r], got.grid.dirty[r]);
-        try std.testing.expectEqual(want.grid.wrapped[r], got.grid.wrapped[r]);
+        try std.testing.expectEqual(want.grid.isDirty(r), got.grid.isDirty(r));
+        try std.testing.expectEqual(want.grid.getWrapped(r), got.grid.getWrapped(r));
         var c: u16 = 0;
         while (c < cols) : (c += 1) try std.testing.expectEqualDeep(want.grid.getCell(r, c), got.grid.getCell(r, c));
     }
