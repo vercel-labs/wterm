@@ -32,9 +32,7 @@ export interface SearchMatch {
 
 function fold(text: string, caseSensitive: boolean): string {
   if (caseSensitive) return text;
-  // Most cells contain one ASCII/BMP character. Avoid creating an array for
-  // every cell, while preserving per-code-point (not contextual) lowercase.
-  if (text.length <= 1) return text.toLowerCase();
+  if (text.length <= 1 || !text.includes("\u03a3")) return text.toLowerCase();
   let folded = "";
   for (const char of text) folded += char.toLowerCase();
   return folded;
@@ -71,7 +69,13 @@ export function* scanSearch(
       !info.metadata?.continuesPrevious &&
       !info.metadata?.wrapsToNext
     ) {
-      const fastText = buffer.readBulkRowText(core, info, 0, info.cols, false);
+      const fastText = buffer.readBulkRowText(
+        core,
+        info,
+        0,
+        info.cols,
+        !needle.endsWith(" "),
+      );
       if (
         fastText !== null &&
         !fold(fastText, caseSensitive).includes(needle)
