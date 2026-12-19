@@ -506,6 +506,41 @@ pub const Terminal = struct {
         var i: usize = 0;
         while (i < data.len) {
             if (self.parser.state == .ground) {
+                const byte = data[i];
+                if (byte == 0x1B and i + 1 < data.len and data[i + 1] == '[') {
+                    self.parser.enterCsi();
+                    var j = i + 2;
+                    j += self.parser.feedCsiParams(data[j..]);
+                    if (j < data.len and data[j] >= 0x40 and data[j] <= 0x7E) {
+                        self.parser.execute_byte = data[j];
+                        self.parser.state = .ground;
+                        self.segmenter = .{};
+                        if (data[j] == 'm' and self.parser.csi_private == 0 and self.parser.intermediate_count == 0) {
+                            self.handleSgr();
+                        } else {
+                            self.handleCsi();
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i = j;
+                    if (i >= data.len) break;
+                    self.processByte(data[i]);
+                    i += 1;
+                    continue;
+                }
+                if (byte == '\r' or byte == '\n') {
+                    self.parser.execute_byte = byte;
+                    self.segmenter = .{};
+                    if (byte == '\r') {
+                        self.carriageReturn();
+                    } else {
+                        self.doLinefeed();
+                        if (self.linefeed_mode) self.carriageReturn();
+                    }
+                    i += 1;
+                    continue;
+                }
                 const n = self.printRun(data[i..]);
                 if (n > 0) {
                     i += n;
@@ -513,6 +548,12 @@ pub const Terminal = struct {
                 }
             } else if (self.parser.state == .csi_param) {
                 i += self.parser.feedCsiParams(data[i..]);
+                if (i == data.len) break;
+            } else if (self.parser.state == .osc_string) {
+                i += self.parser.feedOscString(data[i..]);
+                if (i == data.len) break;
+            } else if (self.parser.state == .apc_string) {
+                i += self.parser.feedApcString(data[i..]);
                 if (i == data.len) break;
             }
             self.processByte(data[i]);
@@ -535,23 +576,74 @@ pub const Terminal = struct {
         const row = self.grid.getRow(self.cursor_row);
         var col: u16 = self.cursor_col;
         var i: usize = 0;
+        const tmpl = Cell{
+            .char = 0,
+            .fg = self.current_fg,
+            .bg = self.current_bg,
+            .flags = self.current_flags,
+            .width = cell_mod.WIDTH_NARROW,
+            .link = self.current_link,
+        };
         while (i < data.len) {
             const b = data[i];
             var cp: u21 = undefined;
             var len: usize = 1;
+            var plain = false;
             if (b >= 0x20 and b < 0x7F) {
                 cp = b;
+                plain = true;
+            } else if (b == 0xE2 and i + 2 < data.len and
+                data[i + 1] >= 0x94 and data[i + 1] <= 0x96 and
+                data[i + 2] >= 0x80 and data[i + 2] <= 0xBF and
+                (data[i + 1] < 0x96 or data[i + 2] <= 0x9F))
+            {
+                cp = @as(u21, 0x2000) | (@as(u21, data[i + 1] & 0x3F) << 6) | @as(u21, data[i + 2] & 0x3F);
+                len = 3;
+                plain = true;
             } else {
                 len = parser_mod.utf8SequenceLength(b);
                 if (len < 2 or i + len > data.len) break;
                 cp = parser_mod.decodeUtf8Valid(data[i .. i + len]) orelse break;
+            }
+            if (plain and self.segmenter.inPlainOtherState()) {
+                const start = i;
+                while (i < data.len and col + 1 < cols and row[col].width == cell_mod.WIDTH_NARROW) {
+                    const c = data[i];
+                    if (c >= 0x20 and c < 0x7F) {
+                        var cell = tmpl;
+                        cell.char = c;
+                        row[col] = cell;
+                        col += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if (c == 0xE2 and i + 2 < data.len and
+                        data[i + 1] >= 0x94 and data[i + 1] <= 0x96 and
+                        data[i + 2] >= 0x80 and data[i + 2] <= 0xBF and
+                        (data[i + 1] < 0x96 or data[i + 2] <= 0x9F))
+                    {
+                        var cell = tmpl;
+                        cell.char = @as(u21, 0x2000) | (@as(u21, data[i + 1] & 0x3F) << 6) | @as(u21, data[i + 2] & 0x3F);
+                        row[col] = cell;
+                        col += 1;
+                        i += 3;
+                        continue;
+                    }
+                    break;
+                }
+                if (i > start) {
+                    self.cluster_row = self.cursor_row;
+                    self.cluster_col = col - 1;
+                    continue;
+                }
             }
             const width: u16 = if (cp < unicode_width.first_wide) 1 else unicode_width.displayWidth(cp);
             if (col + width >= cols) break;
             if (row[col].width != cell_mod.WIDTH_NARROW) break;
             if (width == 2 and row[col + 1].width != cell_mod.WIDTH_NARROW) break;
             // Checked last so a code point handed back to printChar is segmented once.
-            if (!self.segmenter.breaksBefore(cp)) {
+            const breaks = if (plain) self.segmenter.breaksBeforePlainOther() else self.segmenter.breaksBefore(cp);
+            if (!breaks) {
                 self.cursor_col = col;
                 if (!self.extendCluster(cp)) {
                     // printChar opens a new cluster for a code point that cannot
@@ -566,14 +658,10 @@ pub const Terminal = struct {
             }
             self.cluster_row = self.cursor_row;
             self.cluster_col = col;
-            row[col] = .{
-                .char = cp,
-                .fg = self.current_fg,
-                .bg = self.current_bg,
-                .flags = self.current_flags,
-                .width = @intCast(width),
-                .link = self.current_link,
-            };
+            var cell = tmpl;
+            cell.char = cp;
+            cell.width = @intCast(width);
+            row[col] = cell;
             if (width == 2) row[col + 1] = self.continuationCell();
             col += width;
             i += len;
@@ -3773,5 +3861,49 @@ test "reflow assigns fresh row identities" {
     for (t.grid.row_ids[0..t.rows], 0..) |id, row| {
         try testing.expect(id != 0);
         for (t.grid.row_ids[row + 1 .. t.rows]) |later| try testing.expect(later != id);
+    }
+}
+
+fn testExpectSameTerminal(want: *const Terminal, got: *const Terminal, cols: u16, rows: u16) !void {
+    try std.testing.expectEqual(want.cursor_row, got.cursor_row);
+    try std.testing.expectEqual(want.cursor_col, got.cursor_col);
+    try std.testing.expectEqual(want.wrap_pending, got.wrap_pending);
+    try std.testing.expectEqual(want.current_fg, got.current_fg);
+    try std.testing.expectEqual(want.current_bg, got.current_bg);
+    try std.testing.expectEqual(want.current_flags, got.current_flags);
+    try std.testing.expectEqual(want.current_link, got.current_link);
+    try std.testing.expectEqual(want.parser.state, got.parser.state);
+    try std.testing.expectEqual(want.parser.osc_len, got.parser.osc_len);
+    try std.testing.expectEqual(want.parser.apc_len, got.parser.apc_len);
+    var r: u16 = 0;
+    while (r < rows) : (r += 1) {
+        try std.testing.expectEqual(want.grid.dirty[r], got.grid.dirty[r]);
+        try std.testing.expectEqual(want.grid.wrapped[r], got.grid.wrapped[r]);
+        var c: u16 = 0;
+        while (c < cols) : (c += 1) try std.testing.expectEqualDeep(want.grid.getCell(r, c), got.grid.getCell(r, c));
+    }
+}
+
+test "fast write matches bytewise and chunked parsing on mixed content" {
+    const input = "ab▀▄█ cd\r\n" ++
+        "\x1b[1;38;2;10;20;30;48;5;200m▀e\u{301}\u{754C}\x1b[0m\r\n" ++
+        "\x1b]8;;https://example.test/a?b=1\x07link\x1b]8;;\x07 " ++
+        "\x1b_apc payload ; 123\x1b\\tail" ++
+        "\x1b[2;3H\x1b[4mA\tB\x08C\x1b[?25h\x1b(0lqk\x1b(B" ++
+        "\x1b]0;title\x1b\\\x1b]1;icon\x07" ++
+        "bad \xC3 \xE2\x82 \xFF end \u{1F468}\u{200D}\u{1F469}\u{2764}\u{FE0F}";
+    const cols = 24;
+    const rows = 6;
+    var slow = Terminal.init(cols, rows);
+    testFeedBytewise(&slow, input);
+    for ([_]usize{ input.len, 1, 2, 3, 7 }) |chunk| {
+        var fast = Terminal.init(cols, rows);
+        var off: usize = 0;
+        while (off < input.len) {
+            const end = @min(off + chunk, input.len);
+            fast.write(input[off..end]);
+            off = end;
+        }
+        try testExpectSameTerminal(&slow, &fast, cols, rows);
     }
 }

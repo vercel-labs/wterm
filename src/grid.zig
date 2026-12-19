@@ -170,10 +170,7 @@ pub const Grid = struct {
 
     pub fn clearRowAs(self: *Grid, row: u16, blank: Cell) void {
         if (row >= self.rows) return;
-        var c: u16 = 0;
-        while (c < self.cols) : (c += 1) {
-            self.getRow(row)[c] = blank;
-        }
+        @memset(self.getRow(row)[0..self.cols], blank);
         self.dirty[row] = 1;
         self.wrapped[row] = 0;
         self.row_ids[row] = freshRowId();
@@ -199,10 +196,7 @@ pub const Grid = struct {
             }
         }
 
-        var c = start;
-        while (c < end) : (c += 1) {
-            self.getRow(row)[c] = blank;
-        }
+        @memset(self.getRow(row)[start..end], blank);
         self.dirty[row] = 1;
         if (end >= self.cols) self.wrapped[row] = 0;
         if (start == 0 and end == self.cols) self.row_ids[row] = freshRowId();
