@@ -205,3 +205,26 @@ test "cluster table deduplicates and resolves" {
     try std.testing.expectEqualStrings("\u{1F1EF}\u{1F1F5}", t.get(b).?);
     try std.testing.expectEqual(@as(?[]const u8, null), t.get(2));
 }
+
+test "grapheme break runs are sorted, total and agree with a linear scan" {
+    try std.testing.expectEqual(@as(u32, 0), table.runs[0] >> 8);
+    try std.testing.expect((table.runs[0] & 0x0f) <= @intFromEnum(Gcb.lvt));
+    var i: usize = 1;
+    while (i < table.runs.len) : (i += 1) {
+        try std.testing.expect((table.runs[i - 1] >> 8) < (table.runs[i] >> 8));
+        try std.testing.expect((table.runs[i] & 0x0f) <= @intFromEnum(Gcb.lvt));
+        try std.testing.expect((table.runs[i] >> 8) <= 0x10FFFF);
+    }
+    var index: usize = 0;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        while (index + 1 < table.runs.len and (table.runs[index + 1] >> 8) <= cp) index += 1;
+        const got = props(cp);
+        const want: u8 = @truncate(table.runs[index]);
+        const bits: u8 = @as(u8, @intFromEnum(got.gcb)) |
+            (@as(u8, @intFromBool(got.ext_pict)) << 4) |
+            (@as(u8, @intFromEnum(got.incb)) << 5) |
+            (@as(u8, @intFromBool(got.emoji_vs_base)) << 7);
+        if (bits != want) return error.TestUnexpectedResult;
+    }
+}

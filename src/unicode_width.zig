@@ -68,3 +68,22 @@ test "Unicode width follows East_Asian_Width rather than whole blocks" {
     try std.testing.expectEqual(@as(u8, 2), displayWidth(0x115F));
     try std.testing.expectEqual(@as(u8, 1), displayWidth(0x1160));
 }
+
+test "wide ranges are sorted, disjoint and agree with a linear scan" {
+    try std.testing.expect(table.wide_ranges.len > 0);
+    try std.testing.expect(table.wide_ranges[table.wide_ranges.len - 1][1] <= 0x10FFFF);
+    var i: usize = 0;
+    while (i < table.wide_ranges.len) : (i += 1) {
+        try std.testing.expect(table.wide_ranges[i][0] <= table.wide_ranges[i][1]);
+        if (i > 0) try std.testing.expect(table.wide_ranges[i][0] > table.wide_ranges[i - 1][1]);
+    }
+    var index: usize = 0;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        while (index < table.wide_ranges.len and cp > table.wide_ranges[index][1]) index += 1;
+        const expected = index < table.wide_ranges.len and cp >= table.wide_ranges[index][0];
+        if (isWide(cp) != expected) return error.TestUnexpectedResult;
+        const want: u8 = if (expected) 2 else 1;
+        if (displayWidth(cp) != want) return error.TestUnexpectedResult;
+    }
+}

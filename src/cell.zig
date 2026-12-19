@@ -24,3 +24,13 @@ pub const Cell = extern struct {
 
     pub const BYTE_SIZE = @sizeOf(Cell);
 };
+
+comptime {
+    if (@sizeOf(Cell) != 12) @compileError("Cell size must stay 12 bytes for the JS bridge");
+    if (@offsetOf(Cell, "char") != 0) @compileError("Cell.char offset changed");
+    if (@offsetOf(Cell, "fg") != 4) @compileError("Cell.fg offset changed");
+    if (@offsetOf(Cell, "bg") != 6) @compileError("Cell.bg offset changed");
+    if (@offsetOf(Cell, "flags") != 8) @compileError("Cell.flags offset changed");
+    if (@offsetOf(Cell, "width") != 9) @compileError("Cell.width offset changed");
+    if (@offsetOf(Cell, "link") != 10) @compileError("Cell.link offset changed");
+}

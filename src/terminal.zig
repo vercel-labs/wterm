@@ -399,6 +399,7 @@ pub const Terminal = struct {
                 @memcpy(self.grid.getRow(gr)[0..cols], out.row(src));
                 self.grid.wrapped[gr] = out.wrapped.items[src];
                 self.grid.dirty[gr] = 1;
+                self.grid.row_ids[gr] = grid_mod.freshRowId();
             } else {
                 self.grid.clearRow(gr);
             }
@@ -542,8 +543,8 @@ pub const Terminal = struct {
                 cp = b;
             } else {
                 len = parser_mod.utf8SequenceLength(b);
-                if (len < 2 or i + len > data.len or !parser_mod.utf8Continuations(data[i + 1 .. i + len])) break;
-                cp = parser_mod.decodeUtf8(data[i .. i + len]);
+                if (len < 2 or i + len > data.len) break;
+                cp = parser_mod.decodeUtf8Valid(data[i .. i + len]) orelse break;
             }
             const width: u16 = if (cp < unicode_width.first_wide) 1 else unicode_width.displayWidth(cp);
             if (col + width >= cols) break;
@@ -949,14 +950,15 @@ pub const Terminal = struct {
     }
 
     fn doLinefeed(self: *Terminal) void {
-        if (self.cursor_row + 1 >= self.scroll_bottom) {
+        self.wrap_pending = false;
+        if (self.cursor_row + 1 == self.scroll_bottom) {
             if (!self.using_alt_screen and self.scroll_top == 0) {
                 if (self.scrollback) |sb| {
                     sb.push(self.grid.getRow(self.scroll_top), self.cols, self.grid.wrapped[self.scroll_top]);
                 }
             }
             self.grid.scrollUp(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
-        } else {
+        } else if (self.cursor_row + 1 < self.rows) {
             self.cursor_row += 1;
         }
     }
@@ -1043,6 +1045,7 @@ pub const Terminal = struct {
     }
 
     fn reverseIndex(self: *Terminal) void {
+        self.wrap_pending = false;
         if (self.cursor_row == self.scroll_top) {
             self.grid.scrollDown(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
         } else if (self.cursor_row > 0) {
@@ -1266,7 +1269,12 @@ pub const Terminal = struct {
             }
             switch (mode) {
                 1 => self.cursor_keys_app = enabled,
-                6 => self.origin_mode = enabled,
+                6 => {
+                    self.origin_mode = enabled;
+                    self.cursor_row = if (enabled) self.scroll_top else 0;
+                    self.cursor_col = 0;
+                    self.wrap_pending = false;
+                },
                 7 => self.auto_wrap = enabled,
                 12 => self.cursor_blinking = enabled,
                 20 => self.linefeed_mode = enabled,
@@ -1427,48 +1435,50 @@ pub const Terminal = struct {
 
     fn cursorUp(self: *Terminal, n: u16) void {
         const amount = if (n == 0) 1 else n;
-        self.cursor_row = if (amount > self.cursor_row) 0 else self.cursor_row - amount;
+        self.cursor_row -|= amount;
         self.wrap_pending = false;
     }
 
     fn cursorDown(self: *Terminal, n: u16) void {
         const amount = if (n == 0) 1 else n;
-        const max = self.rows - 1;
-        self.cursor_row = if (self.cursor_row + amount > max) max else self.cursor_row + amount;
+        self.cursor_row = @min(self.cursor_row +| amount, self.rows - 1);
         self.wrap_pending = false;
     }
 
     fn cursorForward(self: *Terminal, n: u16) void {
         const amount = if (n == 0) 1 else n;
-        const max = self.cols - 1;
-        self.cursor_col = if (self.cursor_col + amount > max) max else self.cursor_col + amount;
+        self.cursor_col = @min(self.cursor_col +| amount, self.cols - 1);
         self.wrap_pending = false;
     }
 
     fn cursorBackward(self: *Terminal, n: u16) void {
         const amount = if (n == 0) 1 else n;
-        self.cursor_col = if (amount > self.cursor_col) 0 else self.cursor_col - amount;
+        self.cursor_col -|= amount;
         self.wrap_pending = false;
     }
 
     fn cursorPosition(self: *Terminal, row_param: u16, col_param: u16) void {
-        const r = if (row_param == 0) 0 else row_param - 1;
-        const c = if (col_param == 0) 0 else col_param - 1;
-        self.cursor_row = if (r >= self.rows) self.rows - 1 else r;
-        self.cursor_col = if (c >= self.cols) self.cols - 1 else c;
+        self.cursor_row = self.rowTarget(row_param -| 1);
+        self.cursor_col = @min(col_param -| 1, self.cols - 1);
         self.wrap_pending = false;
     }
 
     fn cursorToColumn(self: *Terminal, col_param: u16) void {
-        const c = if (col_param == 0) 0 else col_param - 1;
-        self.cursor_col = if (c >= self.cols) self.cols - 1 else c;
+        self.cursor_col = @min(col_param -| 1, self.cols - 1);
         self.wrap_pending = false;
     }
 
     fn cursorToRow(self: *Terminal, row_param: u16) void {
-        const r = if (row_param == 0) 0 else row_param - 1;
-        self.cursor_row = if (r >= self.rows) self.rows - 1 else r;
+        self.cursor_row = self.rowTarget(row_param -| 1);
         self.wrap_pending = false;
+    }
+
+    /// Maps a zero-based row request into the active addressing range.
+    fn rowTarget(self: *const Terminal, relative: u16) u16 {
+        if (self.origin_mode) {
+            return @min(@as(u16, self.scroll_top) +| relative, self.scroll_bottom - 1);
+        }
+        return @min(relative, self.rows - 1);
     }
 
     // -- Erase operations --
@@ -1685,25 +1695,36 @@ pub const Terminal = struct {
         }
     }
 
-    /// Parses 38;5;n (256-color) and 38;2;r;g;b (24-bit color)
+    /// Parses 38;5;n (256-color) and 38;2;r;g;b (24-bit color), consuming every
+    /// parameter of a malformed sequence so none of them runs as another SGR.
     fn parseExtendedColor(self: *Terminal, start: u8, color: *u16) u8 {
-        if (start + 1 >= self.parser.param_count) return 0;
+        const count = self.parser.param_count;
+        if (start + 1 >= count) return 0;
+        const remaining = count - 1 - start;
         const kind = self.parser.params[start + 1];
-        if (kind == 5 and start + 2 < self.parser.param_count) {
-            color.* = self.parser.params[start + 2];
-            return 2;
+        if (kind == 5) {
+            if (remaining >= 2) {
+                const index = self.parser.params[start + 2];
+                if (index <= 255) color.* = index;
+                return 2;
+            }
+            return remaining;
         }
-        if (kind == 2 and start + 4 < self.parser.param_count) {
-            const r = self.parser.params[start + 2];
-            const g = self.parser.params[start + 3];
-            const b_val = self.parser.params[start + 4];
-            if (r > 255 or g > 255 or b_val > 255) return 4;
-            const rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | b_val;
-            color.* = self.colors.intern(rgb) orelse
-                rgbTo256(@intCast(r), @intCast(g), @intCast(b_val));
-            return 4;
+        if (kind == 2) {
+            if (remaining >= 4) {
+                const r = self.parser.params[start + 2];
+                const g = self.parser.params[start + 3];
+                const b_val = self.parser.params[start + 4];
+                if (r <= 255 and g <= 255 and b_val <= 255) {
+                    const rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | b_val;
+                    color.* = self.colors.intern(rgb) orelse
+                        rgbTo256(@intCast(r), @intCast(g), @intCast(b_val));
+                }
+                return 4;
+            }
+            return remaining;
         }
-        return 0;
+        return 1;
     }
 
     fn resetStyle(self: *Terminal) void {
@@ -3653,4 +3674,104 @@ test "inserting characters over wide-glyph padding ends the wrap without loss" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings(" abcd", testRowText(&t, 0, &buf));
     try testing.expectEqualStrings("\u{4e2d}X", testRowText(&t, 1, &buf));
+}
+
+test "cursor movement saturates instead of overflowing" {
+    const testing = std.testing;
+    var t = Terminal.init(8, 4);
+    t.write("\x1b[2;2H\x1b[65535B\x1b[65535C");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqual(@as(u16, 7), t.cursor_col);
+    t.write("\x1b[65535A\x1b[65535D");
+    try testing.expectEqual(@as(u16, 0), t.cursor_row);
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+    t.write("\x1b[2;2H\x1b[65535;65535H");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqual(@as(u16, 7), t.cursor_col);
+}
+
+test "origin mode addresses the scroll region and homes the cursor" {
+    const testing = std.testing;
+    var t = Terminal.init(8, 5);
+    t.write("\x1b[2;4r\x1b[?6h");
+    try testing.expect(t.origin_mode);
+    try testing.expectEqual(@as(u16, 1), t.cursor_row);
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+    t.write("\x1b[1;1H");
+    try testing.expectEqual(@as(u16, 1), t.cursor_row);
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+    t.write("\x1b[3;4H");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqual(@as(u16, 3), t.cursor_col);
+    t.write("\x1b[99;99H");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqual(@as(u16, 7), t.cursor_col);
+    t.write("\x1b[2d");
+    try testing.expectEqual(@as(u16, 2), t.cursor_row);
+    t.write("\x1b[?6l");
+    try testing.expect(!t.origin_mode);
+    try testing.expectEqual(@as(u16, 0), t.cursor_row);
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+    t.write("\x1b[2;2H");
+    try testing.expectEqual(@as(u16, 1), t.cursor_row);
+    var w = Terminal.init(4, 5);
+    w.write("abcd");
+    try testing.expect(w.wrap_pending);
+    w.write("\x1b[?6h");
+    try testing.expect(!w.wrap_pending);
+}
+
+test "extended color indices and malformed parameters cannot leak into SGR" {
+    const testing = std.testing;
+    var t = Terminal.init(8, 2);
+    t.write("\x1b[38;5;257mA\x1b[0m\x1b[38;2;1;2;3mB\x1b[38;5;255mC");
+    try testing.expectEqual(cell_mod.DEFAULT_COLOR, t.grid.getCell(0, 0).fg);
+    const b_fg = t.grid.getCell(0, 1).fg;
+    try testing.expect(b_fg > cell_mod.DEFAULT_COLOR);
+    try testing.expectEqual(@as(?u32, 0x010203), t.colors.get(b_fg));
+    try testing.expectEqual(@as(u16, 255), t.grid.getCell(0, 2).fg);
+    var m = Terminal.init(8, 2);
+    m.write("\x1b[38;2;1mX\x1b[38;5mY\x1b[38;1mZ");
+    try testing.expectEqual(@as(u8, 0), m.grid.getCell(0, 0).flags);
+    try testing.expectEqual(cell_mod.DEFAULT_COLOR, m.grid.getCell(0, 0).fg);
+    try testing.expectEqual(@as(u8, 0), m.grid.getCell(0, 1).flags);
+    try testing.expectEqual(@as(u8, 0), m.grid.getCell(0, 2).flags);
+    m.write("\x1b[38;2;1;2;3;1mW");
+    try testing.expectEqual(cell_mod.FLAG_BOLD, m.grid.getCell(0, 3).flags);
+    try testing.expect(m.grid.getCell(0, 3).fg > cell_mod.DEFAULT_COLOR);
+}
+
+test "line feed below the scroll region never scrolls it and clears pending wrap" {
+    const testing = std.testing;
+    var t = Terminal.init(4, 4);
+    t.write("A\r\nB\r\nC\r\nD");
+    t.write("\x1b[2;3r\x1b[4;1H\n");
+    try testing.expectEqual(@as(u16, 3), t.cursor_row);
+    try testing.expectEqual(@as(u32, 'B'), t.grid.getCell(1, 0).char);
+    try testing.expectEqual(@as(u32, 'C'), t.grid.getCell(2, 0).char);
+    try testing.expectEqual(@as(u32, 'D'), t.grid.getCell(3, 0).char);
+    var w = Terminal.init(4, 3);
+    w.write("abcd\nZ");
+    try testing.expectEqual(@as(u16, 1), w.cursor_row);
+    try testing.expectEqual(@as(u16, 3), w.cursor_col);
+    try testing.expectEqual(@as(u32, 'Z'), w.grid.getCell(1, 3).char);
+    try testing.expectEqual(@as(u32, ' '), w.grid.getCell(2, 0).char);
+    try testing.expectEqual(@as(u8, 0), w.grid.wrapped[0]);
+    try testing.expectEqual(@as(u8, 0), w.grid.wrapped[1]);
+}
+
+test "reflow assigns fresh row identities" {
+    const testing = std.testing;
+    const sb = try testing.allocator.create(Scrollback);
+    defer testing.allocator.destroy(sb);
+    sb.* = .{};
+    defer sb.reset();
+    var t = Terminal.init(10, 2);
+    t.scrollback = sb;
+    t.write("0123456789abcdefghij");
+    t.resize(5, 6);
+    for (t.grid.row_ids[0..t.rows], 0..) |id, row| {
+        try testing.expect(id != 0);
+        for (t.grid.row_ids[row + 1 .. t.rows]) |later| try testing.expect(later != id);
+    }
 }
