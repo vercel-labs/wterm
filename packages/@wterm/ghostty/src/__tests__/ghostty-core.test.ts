@@ -8,9 +8,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  */
 const state = vi.hoisted(() => {
   return {
-    memory: new WebAssembly.Memory({ initial: 1 }),
+    memory: new WebAssembly.Memory({ initial: 16 }),
+    nextPtr: 1024,
     line: null as Uint8Array | null,
     lineLen: 0,
+    grapheme: "",
+    scrollbackCount: 0,
   };
 });
 
@@ -18,6 +21,12 @@ vi.mock("../wasm-bindings.js", async () => {
   const actual = await vi.importActual<typeof import("../wasm-bindings.js")>(
     "../wasm-bindings.js",
   );
+  const grapheme = (...a: [number, number, number, number, number]) => {
+    const bytes = new TextEncoder().encode(state.grapheme);
+    if (!bytes.length || bytes.length > a[4]) return bytes.length;
+    new Uint8Array(state.memory.buffer, a[3], bytes.length).set(bytes);
+    return bytes.length;
+  };
 
   const exports = {
     memory: state.memory,
@@ -31,10 +40,15 @@ vi.mock("../wasm-bindings.js", async () => {
         );
       return state.lineLen;
     },
-    // 0 is treated as an allocation failure by ghostty-core.ts, so the
-    // fake pointer must be nonzero.
-    alloc_buffer: () => 64,
+    alloc_buffer: (len: number) => {
+      const ptr = state.nextPtr;
+      state.nextPtr = (ptr + len + 7) & ~7;
+      return ptr;
+    },
     free_buffer: () => {},
+    get_viewport_grapheme: grapheme,
+    get_scrollback_grapheme: grapheme,
+    get_scrollback_count: () => state.scrollbackCount,
     get_scrollback_line: (
       _ptr: number,
       _offset: number,
@@ -200,5 +214,79 @@ describe("GhosttyCore input modes", () => {
     expect(core.mouseEncoding()).toBeNull();
     internals.wasm.exports.mouse_encoding = originalEncoding;
     internals.wasm.exports.mouse_sgr = originalSgr;
+  });
+});
+
+describe("GhosttyCore.readRowText", () => {
+  const family = "👨‍👩‍👧";
+  const mixed = "97 20013,2 0,0 128640,2 0,0 128104,1,1 32 32";
+  const plain = "104 101 108 108 111 32 32 32";
+  const cell = (p: string) => {
+    const [c, w, g] = p.split(",").map(Number);
+    const b = buildCellBytes({ codepoint: c, colorFlags: 0 });
+    if (w !== undefined) b[11] = w;
+    if (g) b[13] = 1;
+    return [...b];
+  };
+  const row = (s: string) => Uint8Array.from(s.split(" ").flatMap(cell));
+  const oracle = (core: any, [h, i, s0, e0, trim]: any[]) => {
+    const n = h ? core.getScrollbackLineLen(i) : core.getCols();
+    const cl = (v: number) => Math.max(0, Math.min(n, Math.trunc(v) || 0));
+    let out = "";
+    for (let c = cl(s0); c < cl(e0); c++) {
+      const v = h ? core.getScrollbackCell(i, c) : core.getCell(i, c);
+      if (v.width !== 0) out += v.chars ?? String.fromCodePoint(v.char || 32);
+    }
+    return trim ? out.replace(/ +$/, "") : out;
+  };
+  const ranges = "0,8,0 0,8,1 -2,4,1 2,5,0 5,99,1 6,8,1 7,2,0 1.9,6.8,0"
+    .split(" ")
+    .map((r) => r.split(",").map(Number));
+
+  it("matches live rows across geometry and clamped ranges", async () => {
+    state.line = Uint8Array.from([...row(mixed), ...row(plain)]);
+    state.grapheme = family;
+    const core = await GhosttyCore.load();
+    core.init(8, 2);
+    for (const [s, e, t] of ranges)
+      for (let r = 0; r < 2; r++)
+        expect(core.readRowText(false, r, s, e, !!t)).toBe(
+          oracle(core, [false, r, s, e, t]),
+        );
+    expect(core.readRowText(false, 0, 0, 8, true)).toBe(`a中🚀${family}`);
+    expect(core.readRowText(false, 0, 0, 8, false)).toBe(`a中🚀${family}  `);
+    expect(core.readRowText(false, 1, 0, 8, true)).toBe("hello");
+    core.dispose();
+  });
+
+  it("matches scrollback rows and rejects invalid rows", async () => {
+    const core = await GhosttyCore.load();
+    state.line = row(mixed);
+    state.lineLen = 8;
+    state.grapheme = family;
+    core.init(8, 2);
+    for (const [s, e, t] of ranges)
+      expect(core.readRowText(true, 0, s, e, !!t)).toBe(
+        oracle(core, [true, 0, s, e, t]),
+      );
+    state.line = row(plain);
+    core.init(8, 2);
+    expect(core.readRowText(true, 0, 0, 8, true)).toBe("hello");
+    state.line = null;
+    state.lineLen = 0;
+    core.init(8, 2);
+    for (const i of [-1, 0.5, NaN, 2 ** 32])
+      for (const h of [false, true])
+        expect(core.readRowText(h, i, 0, 8, true)).toBeNull();
+    expect(core.readRowText(false, 2, 0, 8, true)).toBeNull();
+    expect(core.readRowText(true, 0, 0, 8, true)).toBeNull();
+    state.scrollbackCount = 1;
+    core.init(8, 2);
+    expect(core.readRowText(true, 0, 0, 8, true)).toBe("");
+    expect(core.readRowText(true, 1, 0, 8, true)).toBeNull();
+    const fresh = await GhosttyCore.load();
+    expect(fresh.readRowText(false, 0, 0, 8, true)).toBeNull();
+    fresh.dispose();
+    core.dispose();
   });
 });
