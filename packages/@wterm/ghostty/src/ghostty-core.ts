@@ -367,10 +367,12 @@ export class GhosttyCore implements TerminalCore {
     if (trimTrailing) {
       while (end > start) {
         const off = rowOffset + (end - 1) * this._cellBytes;
-        if (
-          view.getUint8(off + CELL_WIDTH_OFFSET) === 0 ||
-          (view.getUint8(off + CELL_CONTENT_OFFSET) & 1) !== 0
-        )
+        const content = view.getUint8(off + CELL_CONTENT_OFFSET);
+        if ((content & 4) !== 0) {
+          end--;
+          continue;
+        }
+        if (view.getUint8(off + CELL_WIDTH_OFFSET) === 0 || (content & 1) !== 0)
           break;
         const cp = view.getUint32(off, true);
         if (cp !== 0 && cp !== 32) break;
@@ -387,7 +389,7 @@ export class GhosttyCore implements TerminalCore {
       const width = view.getUint8(off + CELL_WIDTH_OFFSET);
       const content = view.getUint8(off + CELL_CONTENT_OFFSET);
       const cp = view.getUint32(off, true);
-      if (width === 0 || (content & 1) !== 0 || cp > 0xffff) {
+      if (width === 0 || (content & 5) !== 0 || cp > 0xffff) {
         fast = false;
         break;
       }
@@ -411,10 +413,12 @@ export class GhosttyCore implements TerminalCore {
     let out = "";
     for (let col = start; col < end; col++) {
       const off = rowOffset + col * this._cellBytes;
-      if (view.getUint8(off + CELL_WIDTH_OFFSET) === 0) continue;
+      const content = view.getUint8(off + CELL_CONTENT_OFFSET);
+      if (view.getUint8(off + CELL_WIDTH_OFFSET) === 0 || (content & 4) !== 0)
+        continue;
       const cp = view.getUint32(off, true);
       const grapheme =
-        (view.getUint8(off + CELL_CONTENT_OFFSET) & 1) !== 0
+        (content & 1) !== 0
           ? this._readUtf8(read, index, col, this._graphemeBuf)
           : undefined;
       out += grapheme ?? String.fromCodePoint(cp || 32);
