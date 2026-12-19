@@ -14,6 +14,7 @@ import { loadWasmModule } from "./wasm-loading.js";
 const CLUSTER_BIT = 0x80000000;
 const DEFAULT_COLOR = 256;
 const BLANK = { char: 32, fg: 256, bg: 256, width: 1, flags: 0 };
+let rowScratch = new Uint16Array(0);
 const ROW = { cols: 1, rows: 2, stride: 3, mask: 4, top: 5 } as const;
 const PTR = { cells: 6, dirty: 7, ids: 8 } as const;
 const COL = { colors: 9, count: 10, write: 11 } as const;
@@ -106,6 +107,28 @@ export class WasmBridge implements TerminalCore {
   >();
 
   private clearedRowIds = new Uint32Array(0);
+  private _sbOffset = -1;
+  private _sbPtr = 0;
+  private _sbLen = 0;
+  private _memBuf: ArrayBuffer | null = null;
+  private _invalidateScrollback(): void {
+    this._sbOffset = -1;
+    this._sbPtr = 0;
+    this._sbLen = 0;
+    this._memBuf = null;
+  }
+  private _sbLine(offset: number): number {
+    this._ensureViews();
+    const buf = this.exports.memory.buffer;
+    if (this._memBuf !== buf || this._sbOffset !== offset) {
+      this._memBuf = buf;
+      this._sbOffset = offset;
+      this._sbLen = this.exports.getScrollbackLineLen(offset);
+      this._sbPtr =
+        this._sbLen > 0 ? this.exports.getScrollbackLine(offset) >>> 2 : 0;
+    }
+    return this._sbLen;
+  }
 
   private _ensureViews(): void {
     if (this._viewBuffer !== this.memory.buffer) {
@@ -151,6 +174,7 @@ export class WasmBridge implements TerminalCore {
 
   init(cols: number, rows: number): void {
     this.exports.init(cols, rows);
+    this._invalidateScrollback();
     this.linkCache.clear();
     this.clusterCache.clear();
     this.clearedRowIds = new Uint32Array(0);
@@ -190,6 +214,7 @@ export class WasmBridge implements TerminalCore {
         buf,
       );
       this.exports.writeBytes(written);
+      this._invalidateScrollback();
       // Escape sequences can swap the active screen and its backing storage.
       if (this._desc() === 0) this._updatePointers();
       index += read;
@@ -204,6 +229,7 @@ export class WasmBridge implements TerminalCore {
       const buf = this._writeViewFor(this._writePtr());
       buf.set(data.subarray(offset, offset + chunk));
       this.exports.writeBytes(chunk);
+      this._invalidateScrollback();
       // Escape sequences can swap the active screen and its backing storage.
       if (this._desc() === 0) this._updatePointers();
       offset += chunk;
@@ -218,6 +244,86 @@ export class WasmBridge implements TerminalCore {
     const u32 = this.u32;
     const base = this._cellBase(row, col, d, u32);
     return this._cellFromWords(base, d, u32);
+  }
+
+  /** Reads one row range directly from cell memory; null means unsupported or out of range. */
+  readRowText(
+    history: boolean,
+    index: number,
+    startCol: number,
+    endCol: number,
+    trimTrailing: boolean,
+  ): string | null {
+    const d = this._desc();
+    if (!d || !Number.isInteger(index) || index < 0 || index > 0xffffffff)
+      return null;
+    const u32 = this.u32;
+    let rowBase: number;
+    let lineLen: number;
+    if (history) {
+      lineLen = this._sbLine(index);
+      if (lineLen === 0 && index >= this.exports.getScrollbackCount())
+        return null;
+      rowBase = this._sbPtr;
+    } else {
+      if (index >= u32[d + ROW.rows] >>> 0) return null;
+      lineLen = u32[d + ROW.cols] >>> 0;
+      const phys = (u32[d + ROW.top] + index) & u32[d + ROW.mask];
+      rowBase = (u32[d + PTR.cells] >>> 2) + phys * u32[d + ROW.stride] * 3;
+    }
+    const start = Math.max(0, Math.min(lineLen, Math.trunc(startCol) || 0));
+    let end = Math.max(0, Math.min(lineLen, Math.trunc(endCol) || 0));
+    if (trimTrailing) {
+      while (end > start) {
+        const base = rowBase + (end - 1) * 3;
+        const word = u32[base] >>> 0;
+        const width = (u32[base + 2] >>> 8) & 0xff;
+        if ((word === 0 || word === 32) && width !== 0) end--;
+        else break;
+      }
+    }
+    if (end <= start) return "";
+    const len = end - start;
+    if (rowScratch.length < len)
+      rowScratch = new Uint16Array(Math.max(len, 256));
+    let fast = true;
+    for (let col = start; col < end; col++) {
+      const base = rowBase + col * 3;
+      const word = u32[base] >>> 0;
+      const width = (u32[base + 2] >>> 8) & 0xff;
+      if (word > 0xffff || width === 0) {
+        fast = false;
+        break;
+      }
+      rowScratch[col - start] = word || 32;
+    }
+    if (fast) {
+      let out = "";
+      for (let i = 0; i < len; i += 8192)
+        out += String.fromCharCode.apply(
+          null,
+          rowScratch.subarray(
+            i,
+            Math.min(len, i + 8192),
+          ) as unknown as number[],
+        );
+      return out;
+    }
+    let out = "";
+    for (let col = start; col < end; col++) {
+      const base = rowBase + col * 3;
+      if (((u32[base + 2] >>> 8) & 0xff) === 0) continue;
+      const word = u32[base] >>> 0;
+      if (word >= CLUSTER_BIT) {
+        const chars = this._decodeCluster(word - CLUSTER_BIT);
+        const cp = chars.codePointAt(0) ?? 32;
+        out +=
+          chars.length > String.fromCodePoint(cp).length
+            ? chars
+            : String.fromCodePoint(cp);
+      } else out += String.fromCodePoint(word || 32);
+    }
+    return out;
   }
 
   private _cellBase(
@@ -262,6 +368,7 @@ export class WasmBridge implements TerminalCore {
     const set = this.exports.setScrollbackLines;
     if (!set) throw new Error("This WASM build cannot change its scrollback");
     if (!set(lines)) throw new Error("Could not allocate the scrollback");
+    this._invalidateScrollback();
   }
 
   /** Times the history was cleared, as by CSI 3 J or reinitialization. */
@@ -281,10 +388,9 @@ export class WasmBridge implements TerminalCore {
   /** Raw hyperlink table index of a scrollback cell; 0 when it has no link. */
   getScrollbackLinkIndex(offset: number, col: number): number {
     if (!Number.isInteger(offset) || offset < 0) return 0;
-    const len = this.exports.getScrollbackLineLen(offset);
+    const len = this._sbLine(offset);
     if (!Number.isInteger(col) || col < 0 || col >= len) return 0;
-    const base = (this.exports.getScrollbackLine(offset) >>> 2) + col * 3;
-    return this.u32[base + 2] >>> 16;
+    return this.u32[this._sbPtr + col * 3 + 2] >>> 16;
   }
 
   isDirtyRow(row: number): boolean {
@@ -474,12 +580,11 @@ export class WasmBridge implements TerminalCore {
 
   getScrollbackCell(offset: number, col: number): CellData {
     if (!Number.isInteger(offset) || offset < 0) return BLANK;
-    const len = this.exports.getScrollbackLineLen(offset);
+    const len = this._sbLine(offset);
     if (!Number.isInteger(col) || col < 0 || col >= len) return BLANK;
-    const base = (this.exports.getScrollbackLine(offset) >>> 2) + col * 3;
     const d = this._desc();
     const u32 = this.u32;
-    return this._cellFromWords(base, d, u32);
+    return this._cellFromWords(this._sbPtr + col * 3, d, u32);
   }
 
   getScrollbackLineLen(offset: number): number {
@@ -519,12 +624,11 @@ export class WasmBridge implements TerminalCore {
 
   resize(cols: number, rows: number): void {
     this.exports.resizeTerminal(cols, rows);
+    this._invalidateScrollback();
     this._updatePointers();
   }
 
-  private _resolveCluster(cell: CellData): void {
-    if (cell.char < CLUSTER_BIT) return;
-    const index = cell.char - CLUSTER_BIT;
+  private _decodeCluster(index: number): string {
     let chars = this.clusterCache.get(index);
     if (chars === undefined) {
       const len = this.exports.getClusterLen?.(index) ?? 0;
@@ -533,6 +637,12 @@ export class WasmBridge implements TerminalCore {
         len === 0 ? "" : this.decoder.decode(this.u8.subarray(ptr, ptr + len));
       this.clusterCache.set(index, chars);
     }
+    return chars;
+  }
+
+  private _resolveCluster(cell: CellData): void {
+    if (cell.char < CLUSTER_BIT) return;
+    const chars = this._decodeCluster(cell.char - CLUSTER_BIT);
     cell.char = chars.codePointAt(0) ?? 32;
     if (chars.length > String.fromCodePoint(cell.char).length)
       cell.chars = chars;
