@@ -18,6 +18,7 @@ beforeEach(async () => {
     "fetch",
     vi.fn(async () => new Response(wasm)),
   );
+  vi.stubGlobal("MessageChannel", undefined);
   core = await GhosttyCore.load({
     wasmPath: "https://wterm.test/selection.wasm",
   });
