@@ -1252,11 +1252,14 @@ describe("WTerm", () => {
   });
 
   describe("paused rendering", () => {
+    const channel = globalThis.MessageChannel;
     beforeEach(() => {
       vi.useFakeTimers();
+      vi.stubGlobal("MessageChannel", undefined);
     });
     afterEach(() => {
       vi.useRealTimers();
+      vi.stubGlobal("MessageChannel", channel);
     });
 
     it("cancels queued paint, parses all writes, and paints the latest state once on resume", async () => {

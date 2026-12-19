@@ -1,4 +1,5 @@
 import type { TerminalCore, TerminalPosition } from "@wterm/core";
+import * as buffer from "./buffer.js";
 import { MAX_SELECTION_ROWS, MAX_SELECTION_TEXT } from "./selection-range.js";
 
 const MAX_RECTANGLE_CELLS = 65536;
@@ -15,7 +16,7 @@ export function rectangleSelection(
   end: TerminalPosition,
 ): RectangleSelection | null {
   const history = core.getScrollbackCount();
-  const total = history + core.getRows();
+  const total = buffer.retainedRowCount(core);
   const cols = core.getCols();
   for (const point of [start, end]) {
     if (
@@ -42,14 +43,9 @@ export function rectangleSelection(
   const text: string[] = [];
   let length = count - 1;
   for (let row = top; row <= bottom; row++) {
-    const offset = history - row - 1;
-    const width = row < history ? core.getScrollbackLineLen(offset) : cols;
+    const info = buffer.rowInfo(core, history, row);
     const cell = (col: number) =>
-      col >= width
-        ? null
-        : row < history
-          ? core.getScrollbackCell(offset, col)
-          : core.getCell(row - history, col);
+      col >= info.cols ? null : buffer.readCell(core, info, col);
     let first = left;
     if (first > 0 && cell(first)?.width === 0 && cell(first - 1)?.width === 2)
       first--;
@@ -57,8 +53,8 @@ export function rectangleSelection(
     let line = "";
     for (let col = first; col <= right; col++) {
       const value = cell(col);
-      if (value?.width === 0 || value?.spacerHead) continue;
-      const chars = value?.chars ?? String.fromCodePoint(value?.char || 32);
+      if (value && !buffer.hasCellText(value)) continue;
+      const chars = value ? buffer.cellText(value) : " ";
       length += chars.length;
       if (length > MAX_SELECTION_TEXT) return null;
       line += chars;
