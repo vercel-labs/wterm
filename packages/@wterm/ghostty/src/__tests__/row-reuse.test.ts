@@ -517,6 +517,70 @@ describe("GhosttyCore row identity and content dirtiness", () => {
     expect(ids3).not.toContain(core3.getRowId(3));
     expect(contentDirty(core3)).toEqual([false, false, true, true]);
   });
+
+  it("handles full-screen redraws with shared row prefixes and changed trailing cells without false shifts, then reuses rows on real scrolls", async () => {
+    const cols = 160;
+    const rows = 80;
+    const core = await createCore(cols, rows);
+    core.writeString("\x1b[?1049h");
+
+    const sharedPrefix = "shared-prefix-".repeat(10); // 140 identical columns
+    const renderFrame = (frame: number): string => {
+      let out = "\x1b[H";
+      for (let r = 0; r < rows; r++) {
+        out += `${sharedPrefix}${String(r).padStart(3, "0")}-${String(frame).padStart(3, "0")}`;
+        if (r < rows - 1) out += "\r\n";
+      }
+      return out;
+    };
+
+    core.writeString(renderFrame(1));
+    core.clearDirty();
+    const initialIds = expectDistinctPositiveIds(rowIds(core), rows);
+
+    // Redraw every row in place, mutating only the trailing cells near the end.
+    core.writeString(renderFrame(2));
+    expect(rowIds(core)).toEqual(initialIds);
+    expect(contentDirty(core)).toEqual(new Array<boolean>(rows).fill(true));
+    expect(liveRowText(core, 0)).toBe(`${sharedPrefix}000-002`);
+    expect(liveRowText(core, rows - 1)).toBe(
+      `${sharedPrefix}${String(rows - 1).padStart(3, "0")}-002`,
+    );
+
+    // A subsequent real alt-screen scroll of those shared-prefix rows still reuses shifted IDs.
+    core.clearDirty();
+    const idsBeforeScroll = expectDistinctPositiveIds(rowIds(core), rows);
+    core.writeString(`\x1b[${rows};1H\r\n${sharedPrefix}NEW-003`);
+
+    for (let r = 0; r < rows - 1; r++) {
+      expect(core.getRowId(r)).toBe(idsBeforeScroll[r + 1]);
+      expect(core.isRowContentDirty(r)).toBe(false);
+    }
+    expect(idsBeforeScroll).not.toContain(core.getRowId(rows - 1));
+    expect(core.isRowContentDirty(rows - 1)).toBe(true);
+    expect(liveRowText(core, rows - 1)).toBe(`${sharedPrefix}NEW-003`);
+
+    // Trailing-only aux (OSC 8 URI) full-screen redraw with identical visible text also stays in place.
+    const renderLinkFrame = (frame: number): string => {
+      let out = "\x1b[H";
+      for (let r = 0; r < rows; r++) {
+        out += `${sharedPrefix}\x1b]8;;https://row-${r}.test/${frame}\x07end\x1b]8;;\x07`;
+        if (r < rows - 1) out += "\r\n";
+      }
+      return out;
+    };
+
+    core.writeString(renderLinkFrame(1));
+    core.clearDirty();
+    const linkIds = expectDistinctPositiveIds(rowIds(core), rows);
+
+    core.writeString(renderLinkFrame(2));
+    expect(rowIds(core)).toEqual(linkIds);
+    expect(contentDirty(core)).toEqual(new Array<boolean>(rows).fill(true));
+    expect(core.getCell(0, sharedPrefix.length).linkUri).toBe(
+      "https://row-0.test/2",
+    );
+  });
 });
 
 describe("GhosttyCore blank-cell fast path and cell parsing consistency", () => {

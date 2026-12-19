@@ -78,6 +78,59 @@ function packRgb(r: number, g: number, b: number): number {
   return (r << 16) | (g << 8) | b;
 }
 
+function hashRowWords(
+  words: Uint32Array,
+  start: number,
+  count: number,
+): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < count; i++) {
+    h = Math.imul(h ^ words[start + i], 0x01000193);
+  }
+  return h;
+}
+
+function hashRowBytes(bytes: Uint8Array, start: number, count: number): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < count; i += 4) {
+    const word =
+      bytes[start + i] |
+      (bytes[start + i + 1] << 8) |
+      (bytes[start + i + 2] << 16) |
+      (bytes[start + i + 3] << 24);
+    h = Math.imul(h ^ word, 0x01000193);
+  }
+  return h;
+}
+
+function finalizeRowHash(h: number, aux: string | null): number {
+  if (aux !== null) {
+    h = Math.imul(h ^ aux.length, 0x01000193);
+    for (let i = 0; i < aux.length; i++) {
+      h = Math.imul(h ^ aux.charCodeAt(i), 0x01000193);
+    }
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function isBetterRowShift(
+  matches: number,
+  shift: number,
+  bestMatches: number,
+  bestShift: number,
+): boolean {
+  if (matches !== bestMatches) return matches > bestMatches;
+  if (bestShift === 0) return false;
+  const dist = shift < 0 ? -shift : shift;
+  const bestDist = bestShift < 0 ? -bestShift : bestShift;
+  return dist < bestDist || (dist === bestDist && shift > bestShift);
+}
+
 const BLANK_CELL: CellData = {
   char: 32,
   fg: DEFAULT_COLOR,
@@ -206,6 +259,10 @@ export class GhosttyCore implements TerminalCore {
   private _currentSourceRow = new Int32Array(0);
   private _currentRowAux: (string | null)[] = [];
   private _sameInPlace = new Uint8Array(0);
+  private _currentRowHashes = new Uint32Array(0);
+  private _baselineRowHashes = new Uint32Array(0);
+  private _baselineHashNext = new Int32Array(0);
+  private _shiftCounts = new Int32Array(0);
 
   // One decoded scrollback row, reused across the per-column reads the
   // renderer does for that row.
@@ -1025,6 +1082,10 @@ export class GhosttyCore implements TerminalCore {
       this._baselineRowHasAux = new Uint8Array(rows);
       this._nextBaselineRowHasAux = new Uint8Array(rows);
       this._sameInPlace = new Uint8Array(rows);
+      this._currentRowHashes = new Uint32Array(rows);
+      this._baselineRowHashes = new Uint32Array(rows);
+      this._baselineHashNext = new Int32Array(rows);
+      this._shiftCounts = new Int32Array(rows * 2);
     }
     if (this._baselineBytes.length < viewportSize) {
       this._baselineBytes = new Uint8Array(viewportSize);
@@ -1147,6 +1208,141 @@ export class GhosttyCore implements TerminalCore {
     );
   }
 
+  private _hashCurrentRow(row: number, rowBytes: number): number {
+    const bytes = this._getViewportBytes();
+    const words = this._viewportWords;
+    const h = words
+      ? hashRowWords(words, row * (rowBytes >>> 2), rowBytes >>> 2)
+      : hashRowBytes(bytes, row * rowBytes, rowBytes);
+    const aux = this._rowHasAux(row, rowBytes)
+      ? this._getCurrentRowAux(row, rowBytes)
+      : null;
+    return finalizeRowHash(h, aux);
+  }
+
+  private _hashBaselineRow(
+    row: number,
+    rowBytes: number,
+    useWords: boolean,
+  ): number {
+    const h = useWords
+      ? hashRowWords(
+          this._baselineWords,
+          row * (rowBytes >>> 2),
+          rowBytes >>> 2,
+        )
+      : hashRowBytes(this._baselineBytes, row * rowBytes, rowBytes);
+    const aux =
+      this._baselineRowHasAux[row] !== 0 ? this._baselineRowAux[row] : null;
+    return finalizeRowHash(h, aux);
+  }
+
+  private _findBestRowShift(
+    firstChanged: number,
+    lastChanged: number,
+    changedCount: number,
+    rowBytes: number,
+  ): number {
+    const span = lastChanged - firstChanged;
+    const inPlaceMatches = span + 1 - changedCount;
+    const maxDist = changedCount - 1;
+
+    this._getViewportBytes();
+    const useWords = this._viewportWords !== null;
+    const curHashes = this._currentRowHashes;
+    const baseHashes = this._baselineRowHashes;
+    const baselineHashNext = this._baselineHashNext;
+    const baseHashHead = new Map<number, number>();
+
+    for (let r = firstChanged; r <= lastChanged; r++) {
+      curHashes[r] = this._hashCurrentRow(r, rowBytes);
+      const baseHash = this._hashBaselineRow(r, rowBytes, useWords);
+      baseHashes[r] = baseHash;
+      const prev = baseHashHead.get(baseHash);
+      baselineHashNext[r] = prev === undefined ? -1 : prev;
+      baseHashHead.set(baseHash, r);
+    }
+
+    const shiftCounts = this._shiftCounts;
+    shiftCounts.fill(0, span - maxDist, span + maxDist + 1);
+
+    for (let r = firstChanged; r <= lastChanged; r++) {
+      let b = baseHashHead.get(curHashes[r]);
+      while (b !== undefined && b !== -1) {
+        const shift = b - r;
+        if (shift < -maxDist) break;
+        if (shift !== 0 && shift <= maxDist) {
+          shiftCounts[shift + span]++;
+        }
+        b = baselineHashNext[b];
+      }
+    }
+
+    let bestShift = 0;
+    let bestMatches = inPlaceMatches;
+
+    // Verify candidate shifts from highest hash-match count downward so exact
+    // row comparisons only run on promising shifts instead of all O(rows^2) pairs.
+    while (true) {
+      let candidateShift = 0;
+      let candidateCount = 0;
+
+      for (let dist = 1; dist <= maxDist; dist++) {
+        if (!isBetterRowShift(span + 1 - dist, dist, bestMatches, bestShift)) {
+          break;
+        }
+        for (let dir = 0; dir < 2; dir++) {
+          const shift = dir === 0 ? dist : -dist;
+          const count = shiftCounts[span + shift];
+          if (
+            count > 0 &&
+            isBetterRowShift(count, shift, bestMatches, bestShift) &&
+            (candidateShift === 0 ||
+              isBetterRowShift(count, shift, candidateCount, candidateShift))
+          ) {
+            candidateShift = shift;
+            candidateCount = count;
+          }
+        }
+      }
+
+      if (candidateShift === 0) break;
+      shiftCounts[span + candidateShift] = -1;
+
+      const rStart =
+        candidateShift < 0 ? firstChanged - candidateShift : firstChanged;
+      const rEnd =
+        candidateShift > 0 ? lastChanged - candidateShift : lastChanged;
+      let matches = 0;
+      let remaining = candidateCount;
+      for (let r = rStart; r <= rEnd; r++) {
+        const prevIdx = r + candidateShift;
+        if (curHashes[r] !== baseHashes[prevIdx]) continue;
+        if (this._rowsMatch(r, prevIdx, rowBytes)) {
+          matches++;
+        }
+        remaining--;
+        if (
+          !isBetterRowShift(
+            matches + remaining,
+            candidateShift,
+            bestMatches,
+            bestShift,
+          )
+        ) {
+          break;
+        }
+      }
+
+      if (isBetterRowShift(matches, candidateShift, bestMatches, bestShift)) {
+        bestMatches = matches;
+        bestShift = candidateShift;
+      }
+    }
+
+    return bestShift;
+  }
+
   private _ensureRowTracking(): void {
     if (!this._rowTrackingStale) return;
     const rows = this._rows;
@@ -1251,36 +1447,22 @@ export class GhosttyCore implements TerminalCore {
     // Search for the best monotonic shift within the changed span (e.g.
     // DECSTBM scroll regions or alternate-screen scrolls where scrollback
     // counters do not change, and Ghostty may not flag shifted rows dirty).
-    let bestShift = 0;
-    let bestMatches = 0;
-    for (let r = firstChanged; r <= lastChanged; r++) {
-      if (this._sameInPlace[r] !== 0) bestMatches++;
-    }
-
-    const span = lastChanged - firstChanged;
-    for (let dist = 1; dist <= span; dist++) {
-      if (span + 1 - dist <= bestMatches) break;
-      for (let dir = 0; dir < 2; dir++) {
-        const shift = dir === 0 ? dist : -dist;
-        let matches = 0;
-        for (let r = firstChanged; r <= lastChanged; r++) {
-          const prevIdx = r + shift;
-          if (prevIdx < firstChanged || prevIdx > lastChanged) continue;
-          if (this._rowsMatch(r, prevIdx, rowBytes)) matches++;
-        }
-        if (matches > bestMatches) {
-          bestMatches = matches;
-          bestShift = shift;
-        }
-      }
-    }
+    const bestShift = this._findBestRowShift(
+      firstChanged,
+      lastChanged,
+      changedCount,
+      rowBytes,
+    );
 
     if (bestShift !== 0) {
+      const curHashes = this._currentRowHashes;
+      const baseHashes = this._baselineRowHashes;
       for (let r = firstChanged; r <= lastChanged; r++) {
         const prevIdx = r + bestShift;
         if (
           prevIdx >= firstChanged &&
           prevIdx <= lastChanged &&
+          curHashes[r] === baseHashes[prevIdx] &&
           this._rowsMatch(r, prevIdx, rowBytes)
         ) {
           this._currentRowIds[r] = this._baselineRowIds[prevIdx];
