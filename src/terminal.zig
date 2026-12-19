@@ -920,7 +920,7 @@ pub const Terminal = struct {
         switch (byte) {
             0x07 => self.bell_count +|= 1, // BEL
             0x08, 0x7F => self.backspace(),
-            0x09 => self.horizontalTab(),
+            0x09 => self.horizontalTab(1),
             0x0A, 0x0B, 0x0C => {
                 self.doLinefeed();
                 if (self.linefeed_mode) self.carriageReturn();
@@ -939,12 +939,27 @@ pub const Terminal = struct {
         }
     }
 
-    fn horizontalTab(self: *Terminal) void {
-        var col = self.cursor_col + 1;
-        while (col < self.cols) : (col += 1) {
-            if (self.tab_stops[col] == 1) break;
+    /// Moves forward `n` tab stops, stopping at the last column.
+    fn horizontalTab(self: *Terminal, n: u16) void {
+        var col = self.cursor_col;
+        var remaining = n;
+        while (remaining > 0 and col + 1 < self.cols) {
+            col += 1;
+            if (self.tab_stops[col] == 1) remaining -= 1;
         }
-        self.cursor_col = if (col >= self.cols) self.cols - 1 else col;
+        self.cursor_col = col;
+        self.wrap_pending = false;
+    }
+
+    /// Moves back `n` tab stops, stopping at the first column.
+    fn backTab(self: *Terminal, n: u16) void {
+        var col = self.cursor_col;
+        var remaining = n;
+        while (remaining > 0 and col > 0) {
+            col -= 1;
+            if (self.tab_stops[col] == 1) remaining -= 1;
+        }
+        self.cursor_col = col;
         self.wrap_pending = false;
     }
 
@@ -1139,6 +1154,7 @@ pub const Terminal = struct {
             },
             'G' => self.cursorToColumn(self.parser.getParam(0, 1)),
             'H', 'f' => self.cursorPosition(self.parser.getParam(0, 1), self.parser.getParam(1, 1)),
+            'I' => self.horizontalTab(self.parser.getParam(0, 1)),
             'J' => self.eraseInDisplay(self.parser.getParam(0, 0)),
             'K' => self.eraseInLine(self.parser.getParam(0, 0)),
             'L' => self.insertLines(self.parser.getParam(0, 1)),
@@ -1147,6 +1163,7 @@ pub const Terminal = struct {
             'S' => self.scrollUpN(self.parser.getParam(0, 1)),
             'T' => self.scrollDownN(self.parser.getParam(0, 1)),
             'X' => self.eraseChars(self.parser.getParam(0, 1)),
+            'Z' => self.backTab(self.parser.getParam(0, 1)),
             'a' => self.cursorForward(self.parser.getParam(0, 1)),
             'd' => self.cursorToRow(self.parser.getParam(0, 1)),
             'e' => self.cursorDown(self.parser.getParam(0, 1)),
@@ -1249,6 +1266,14 @@ pub const Terminal = struct {
                     self.parser.params[0] == 996)
                 {
                     self.reportColorScheme();
+                } else self.logUnhandled(final, '?');
+            },
+            'W' => {
+                // DECST8C: reset tab stops to every 8 columns.
+                if (self.parser.param_count == 1 and !self.parser.subparam[0] and
+                    self.parser.params[0] == 5)
+                {
+                    self.tab_stops = initTabStops();
                 } else self.logUnhandled(final, '?');
             },
             else => self.logUnhandled(final, '?'),
@@ -2284,6 +2309,57 @@ test "cursor movement CSI" {
     t.write("\x1b[5;10H");
     try @import("std").testing.expectEqual(@as(u16, 4), t.cursor_row);
     try @import("std").testing.expectEqual(@as(u16, 9), t.cursor_col);
+}
+
+test "CHT and CBT move across default tab stops" {
+    const testing = std.testing;
+    var t = Terminal.init(80, 24);
+    t.write("\x1b[2I");
+    try testing.expectEqual(@as(u16, 16), t.cursor_col);
+    t.write("\x1b[I");
+    try testing.expectEqual(@as(u16, 24), t.cursor_col);
+    t.write("\x1b[Z");
+    try testing.expectEqual(@as(u16, 16), t.cursor_col);
+    t.write("\x1b[1;13H\x1b[Z");
+    try testing.expectEqual(@as(u16, 8), t.cursor_col);
+    t.write("\x1b[5Z");
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+    t.write("\x1b[99I");
+    try testing.expectEqual(@as(u16, 79), t.cursor_col);
+}
+
+test "CHT and CBT honor custom tab stops" {
+    const testing = std.testing;
+    var t = Terminal.init(80, 24);
+    t.write("\x1b[3g\x1b[1;6H\x1bH\x1b[1;13H\x1bH\x1b[1;1H");
+    t.write("\x1b[I");
+    try testing.expectEqual(@as(u16, 5), t.cursor_col);
+    t.write("\x1b[I");
+    try testing.expectEqual(@as(u16, 12), t.cursor_col);
+    t.write("\x1b[I");
+    try testing.expectEqual(@as(u16, 79), t.cursor_col);
+    t.write("\x1b[Z");
+    try testing.expectEqual(@as(u16, 12), t.cursor_col);
+    t.write("\x1b[2Z");
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+}
+
+test "DECST8C restores tab stops every 8 columns" {
+    const testing = std.testing;
+    var t = Terminal.init(80, 24);
+    t.write("\x1b[3g\x1b[1;4H\x1bH\x1b[?5W\x1b[1;1H\t");
+    try testing.expectEqual(@as(u16, 8), t.cursor_col);
+    t.write("\x1b[1;4H\x1b[Z");
+    try testing.expectEqual(@as(u16, 0), t.cursor_col);
+}
+
+test "CBT after a far-right redraw puts later text at the tab stop" {
+    const testing = std.testing;
+    var t = Terminal.init(100, 24);
+    t.write("\x1b[?5W\x1b[9;88H\x1b[9ZX");
+    try testing.expectEqual(@as(u32, 'X'), t.grid.getCell(8, 16).char);
+    try testing.expectEqual(@as(u32, ' '), t.grid.getCell(8, 87).char);
+    try testing.expectEqual(@as(u16, 17), t.cursor_col);
 }
 
 test "queues consecutive CPR responses in order" {
