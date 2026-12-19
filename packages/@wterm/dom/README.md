@@ -77,7 +77,9 @@ Use `renderingPaused: true` when creating an inactive pane and
 `term.setRenderingPaused(paused)` to change it. React, Vue, and Svelte expose
 the same reactive prop. Parsing, history, core resizing, replies, titles, and
 bells continue while painting is paused. Resuming schedules the latest state
-on the next eligible frame without replaying output. Hidden browser documents
+on the next eligible frame without replaying output. Call `term.renderNow()`
+after resuming to paint in the current frame instead of waiting for
+`requestAnimationFrame`. Hidden browser documents
 also pause painting; returning does not override the pane option.
 
 Hosts still manage visibility, focus, `inert`, and `aria-hidden`; CSS visibility
@@ -230,6 +232,7 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `setOutputAnnouncements(enabled)` | Enable or stop polite output announcements without moving focus |
 | `setScrollbackLines(lines)` | Change how many lines of history the core keeps, dropping the oldest |
 | `setRenderingPaused(paused)` | Pause pane painting while parsing and terminal effects continue; resuming schedules the latest state |
+| `renderNow()` | Draw waiting output synchronously in the current frame instead of waiting for the next animation frame; no-op when paused, hidden, held by synchronized output, uninitialized, or destroyed |
 | `setWebMCP(options)` | Expose the terminal to in-page agents with `true` or `WebMCPOptions`, or withdraw it with `false` |
 | `fit()` | Resize the grid to the element's current content box and font metrics; hidden or uninitialized terminals stay unchanged |
 | `search(query, { caseSensitive? })` | Start plain-text search over retained history and the active screen |
