@@ -119,17 +119,16 @@ pub const Parser = struct {
         self.csi_private = 0;
     }
 
-    fn enterCsi(self: *Parser) void {
+    /// Starts collecting CSI parameters. Parameter slots are cleared as they
+    /// are entered, so handlers only ever see slots below `param_count`.
+    pub fn enterCsi(self: *Parser) void {
         self.state = .csi_param;
         self.param_count = 0;
         self.params_full = false;
         self.intermediate_count = 0;
         self.csi_private = 0;
-        var i: u8 = 0;
-        while (i < MAX_PARAMS) : (i += 1) {
-            self.params[i] = 0;
-            self.subparam[i] = false;
-        }
+        self.params[0] = 0;
+        self.subparam[0] = false;
     }
 
     // -- Ground state --
@@ -273,9 +272,8 @@ pub const Parser = struct {
                 if (self.param_count == 0) self.param_count = 1;
                 const next = self.param_count;
                 self.param_count += 1;
-                if (byte == ':') {
-                    self.subparam[next] = true;
-                }
+                self.params[next] = 0;
+                self.subparam[next] = byte == ':';
             } else {
                 self.params_full = true;
             }
@@ -361,6 +359,43 @@ pub const Parser = struct {
             }
         }
         return .none;
+    }
+
+    /// Collects OSC payload bytes until BEL, ESC, CAN or SUB, which are left
+    /// for `feed` to handle.
+    pub fn feedOscString(self: *Parser, data: []const u8) usize {
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            const byte = data[i];
+            if (byte == 0x07 or byte == 0x1B or byte == 0x18 or byte == 0x1A) break;
+            if (byte >= 0x20 and byte != 0x7F) {
+                if (self.osc_len < MAX_OSC) {
+                    self.osc_data[self.osc_len] = byte;
+                    self.osc_len += 1;
+                } else {
+                    self.osc_truncated = true;
+                }
+            }
+        }
+        return i;
+    }
+
+    /// Counts APC payload bytes until ESC, CAN or SUB, which are left for
+    /// `feed` to handle.
+    pub fn feedApcString(self: *Parser, data: []const u8) usize {
+        var i: usize = 0;
+        while (i < data.len) : (i += 1) {
+            const byte = data[i];
+            if (byte == 0x1B or byte == 0x18 or byte == 0x1A) break;
+            if (byte >= 0x20 and byte != 0x7F) {
+                if (self.apc_len < MAX_APC) {
+                    self.apc_len += 1;
+                } else {
+                    self.apc_truncated = true;
+                }
+            }
+        }
+        return i;
     }
 
     fn handleApcEscape(self: *Parser, byte: u8) Action {

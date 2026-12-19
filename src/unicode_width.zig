@@ -87,3 +87,11 @@ test "wide ranges are sorted, disjoint and agree with a linear scan" {
         if (displayWidth(cp) != want) return error.TestUnexpectedResult;
     }
 }
+
+test "printable ASCII and box drawing are single-width" {
+    for (0x20..0x7F) |cp| try std.testing.expectEqual(@as(u8, 1), displayWidth(@intCast(cp)));
+    for (0x2500..0x25A0) |cp| {
+        try std.testing.expect(!isWide(@intCast(cp)));
+        try std.testing.expectEqual(@as(u8, 1), displayWidth(@intCast(cp)));
+    }
+}
