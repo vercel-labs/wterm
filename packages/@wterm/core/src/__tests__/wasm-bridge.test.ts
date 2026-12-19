@@ -824,4 +824,150 @@ describe("WasmBridge", () => {
       expect(bridge.getScrollbackDiscardedCount()).toBeGreaterThan(0);
     });
   });
+
+  describe("readRowText", () => {
+    const reference = (
+      b: WasmBridge,
+      history: boolean,
+      index: number,
+      start: number,
+      end: number,
+      trimTrailing: boolean,
+    ) => {
+      const len = history ? b.getScrollbackLineLen(index) : b.getCols();
+      let text = "";
+      for (let col = Math.max(0, start); col < Math.min(len, end); col++) {
+        const cell = history
+          ? b.getScrollbackCell(index, col)
+          : b.getCell(index, col);
+        if (cell.width === 0 || cell.spacerHead) continue;
+        text += cell.chars ?? String.fromCodePoint(cell.char || 32);
+      }
+      return trimTrailing ? text.replace(/ +$/, "") : text;
+    };
+
+    it("reads live rows, trims trailing spaces, and clamps ranges", () => {
+      bridge.writeString("hello   ");
+      expect(bridge.readRowText!(false, 0, 0, 80, true)).toBe("hello");
+      expect(bridge.readRowText!(false, 0, 0, 80, false)).toBe(
+        reference(bridge, false, 0, 0, 80, false),
+      );
+      expect(bridge.readRowText!(false, 0, 1, 4, true)).toBe("ell");
+      expect(bridge.readRowText!(false, 0, -5, 3, true)).toBe("hel");
+      expect(bridge.readRowText!(false, 0, 70, 999, true)).toBe("");
+      expect(bridge.readRowText!(false, 0, 4, 2, true)).toBe("");
+      expect(bridge.readRowText!(false, 1, 0, 80, true)).toBe("");
+      expect(bridge.readRowText!(false, 1, 0, 80, false)).toBe(
+        reference(bridge, false, 1, 0, 80, false),
+      );
+    });
+
+    it("matches cell extraction for wide, cluster, and astral cells", () => {
+      const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+      bridge.writeString(`a中${family}b\u{1F680}e\u0301  `);
+      for (const trim of [true, false]) {
+        for (const [start, end] of [
+          [0, 80],
+          [0, 2],
+          [0, 3],
+          [0, 4],
+          [1, 12],
+          [5, 7],
+          [10, 80],
+        ]) {
+          expect(bridge.readRowText!(false, 0, start, end, trim)).toBe(
+            reference(bridge, false, 0, start, end, trim),
+          );
+        }
+      }
+      expect(bridge.readRowText!(false, 0, 0, 80, true)).toBe(
+        `a中${family}b\u{1F680}e\u0301`,
+      );
+    });
+
+    it("reads wrapped live rows and scrollback rows", () => {
+      bridge.init(10, 2);
+      bridge.writeString("0123456789ABCDEF\r\nold tail\r\n");
+      expect(bridge.readRowText!(false, 0, 0, 10, true)).toBe("old tail");
+      const count = bridge.getScrollbackCount();
+      expect(count).toBeGreaterThanOrEqual(2);
+      for (let offset = 0; offset < count; offset++) {
+        const len = bridge.getScrollbackLineLen(offset);
+        for (const trim of [true, false]) {
+          expect(bridge.readRowText!(true, offset, 0, len, trim)).toBe(
+            reference(bridge, true, offset, 0, len, trim),
+          );
+        }
+      }
+      expect(bridge.readRowText!(true, count - 1, 0, 10, true)).toBe(
+        "0123456789",
+      );
+      expect(bridge.readRowText!(true, 0, 0, 10, true)).toBe("ABCDEF");
+      expect(bridge.readRowText!(true, 0, 2, 5, false)).toBe("CDE");
+    });
+
+    it("returns null for invalid rows and unsupported layouts", () => {
+      for (const [history, index] of [
+        [false, -1],
+        [false, 24],
+        [false, 0.5],
+        [false, NaN],
+        [false, 2 ** 32],
+        [true, -1],
+        [true, 0],
+        [true, 0.5],
+        [true, 2 ** 32],
+      ] as const) {
+        expect(bridge.readRowText!(history, index, 0, 80, true)).toBeNull();
+      }
+      bridge.writeString("x\r\n".repeat(30));
+      const count = bridge.getScrollbackCount();
+      expect(bridge.readRowText!(true, count, 0, 80, true)).toBeNull();
+      expect(bridge.readRowText!(true, count - 1, 999, 1000, true)).toBe("");
+      const internals = bridge as unknown as {
+        exports: Record<string, unknown>;
+      };
+      const legacy = { ...internals.exports };
+      delete legacy.getDescriptorPtr;
+      internals.exports = legacy;
+      bridge.init(80, 24);
+      expect(bridge.readRowText!(false, 0, 0, 80, true)).toBeNull();
+    });
+
+    it("caches scrollback lines and invalidates on mutation", () => {
+      for (let i = 0; i < 30; i++) bridge.writeString(`${i}\r\n`);
+      const internals = bridge as unknown as {
+        exports: Record<string, (...args: number[]) => number>;
+      };
+      const original = internals.exports;
+      let lenCalls = 0;
+      let lineCalls = 0;
+      internals.exports = {
+        ...original,
+        getScrollbackLineLen: (offset: number) => {
+          lenCalls++;
+          return original.getScrollbackLineLen(offset);
+        },
+        getScrollbackLine: (offset: number) => {
+          lineCalls++;
+          return original.getScrollbackLine(offset);
+        },
+      };
+      const count = bridge.getScrollbackCount();
+      bridge.getScrollbackCell(count - 1, 0);
+      bridge.getScrollbackCell(count - 1, 1);
+      bridge.getScrollbackLinkIndex(count - 1, 2);
+      expect([lenCalls, lineCalls]).toEqual([1, 1]);
+      bridge.writeString("\r\n");
+      bridge.getScrollbackCell(count - 1, 0);
+      expect(lenCalls).toBe(2);
+      bridge.resize(80, 23);
+      bridge.getScrollbackCell(count - 1, 0);
+      expect(lenCalls).toBe(3);
+      bridge.init(80, 24);
+      for (let i = 0; i < 30; i++) bridge.writeString("x\r\n");
+      bridge.getScrollbackCell(0, 0);
+      expect(lenCalls).toBe(4);
+    });
+  });
 });
