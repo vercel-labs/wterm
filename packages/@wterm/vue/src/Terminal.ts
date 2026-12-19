@@ -12,6 +12,7 @@ import {
 import {
   WTerm,
   type TerminalCore,
+  type SearchState,
   type ShellIntegrationState,
   type WebMCPOptions,
 } from "@wterm/dom";
@@ -141,6 +142,8 @@ const Terminal = defineComponent({
     clipboardWrite: (_text: string) => true,
     /** Latest shell-reported OSC 133 state. */
     shellIntegration: (_state: ShellIntegrationState) => true,
+    /** Latest search state after query or match changes. */
+    searchChange: (_state: SearchState) => true,
     /**
      * Forwards `WTerm`'s `onResize` callback with the new column and row
      * counts.
@@ -195,6 +198,7 @@ const Terminal = defineComponent({
         onClipboardWrite: (text: string) => emit("clipboardWrite", text),
         onShellIntegration: (state: ShellIntegrationState) =>
           emit("shellIntegration", state),
+        onSearchChange: (state: SearchState) => emit("searchChange", state),
         onResize: (c: number, r: number) => emit("resize", c, r),
       });
 
@@ -215,7 +219,7 @@ const Terminal = defineComponent({
     });
 
     watch(
-      () => [props.cols, props.rows] as const,
+      () => [props.cols, props.rows, props.autoResize] as const,
       ([c, r]) => {
         const wt = wterm.value;
         if (
