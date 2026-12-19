@@ -2693,6 +2693,102 @@ describe("WTerm", () => {
       expect(requests).toEqual([]);
       expect(wheel.defaultPrevented).toBe(true);
     });
+
+    it("starts a new wheel gesture when tracking is re-enabled", async () => {
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(1000);
+      vi.mocked(mockBridge.mouseSgr).mockReturnValue(true);
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 264,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 264,
+      });
+      Object.defineProperty(element, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({ left: 0, top: 0, width: 800, height: 264 }),
+      });
+      const received: string[] = [];
+      const term = new WTerm(element, {
+        autoResize: false,
+        onData: (data) => received.push(data),
+      });
+      await term.init();
+      const wheel = (deltaY: number) =>
+        new WheelEvent("wheel", {
+          deltaY,
+          clientX: 105,
+          clientY: 22,
+          cancelable: true,
+        });
+
+      // Half a row of travel, below the 10px row step of this fixture.
+      element.dispatchEvent(wheel(5));
+      expect(received).toEqual([]);
+
+      // One program disables tracking and the next one enables it again, with
+      // no pointer event in between. The remainder of the first session must
+      // not finish the step of the second.
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(0);
+      term.write("\x1b[?1000l");
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(1000);
+      term.write("\x1b[?1000h");
+
+      element.dispatchEvent(wheel(5));
+      expect(received).toEqual([]);
+
+      // The second session still accumulates its own travel.
+      element.dispatchEvent(wheel(5));
+      expect(received).toEqual(["\x1b[<65;11;3M"]);
+      term.destroy();
+    });
+
+    it("starts a new wheel gesture when the alternate screen changes", async () => {
+      vi.mocked(mockBridge.mouseTracking).mockReturnValue(1000);
+      vi.mocked(mockBridge.mouseSgr).mockReturnValue(true);
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 264,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        value: 264,
+      });
+      Object.defineProperty(element, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({ left: 0, top: 0, width: 800, height: 264 }),
+      });
+      const received: string[] = [];
+      const term = new WTerm(element, {
+        autoResize: false,
+        onData: (data) => received.push(data),
+      });
+      await term.init();
+
+      element.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: 5,
+          clientX: 105,
+          clientY: 22,
+          cancelable: true,
+        }),
+      );
+      expect(received).toEqual([]);
+
+      vi.mocked(mockBridge.usingAltScreen).mockReturnValue(true);
+      term.write("\x1b[?1049h");
+      element.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: 5,
+          clientX: 105,
+          clientY: 22,
+          cancelable: true,
+        }),
+      );
+      expect(received).toEqual([]);
+      term.destroy();
+    });
   });
 
   describe("destroy", () => {
