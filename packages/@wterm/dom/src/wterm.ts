@@ -72,6 +72,13 @@ interface RenderFrame {
   dirtyCount: number;
   followOutput: boolean;
   restoreScroll: boolean;
+  rawRowScrollTop?: number;
+}
+
+interface PendingRowScroll {
+  row: number;
+  offsetPx: number;
+  discardedCount: number | undefined;
 }
 
 const THEME_PROPERTIES = [
@@ -223,6 +230,7 @@ export class WTerm {
   private _scrollbackDiscardedCount = 0;
   private _programmaticScrollTop: number | null = null;
   private _pendingResizeScrollTop: number | null = null;
+  private _pendingRowScroll: PendingRowScroll | null = null;
   private _rowHeight = 0;
   private _charWidth = 0;
   private _windowSizeQueryState: 0 | 1 | 2 | 3 | 4 | 6 = 0;
@@ -306,6 +314,7 @@ export class WTerm {
         if (match) {
           this._shouldScrollToBottom = false;
           this._pendingResizeScrollTop = null;
+          this._pendingRowScroll = null;
           this._setScrollTop(
             (match.start.row + 0.5) * this._rowHeight -
               this.element.clientHeight / 2,
@@ -488,6 +497,7 @@ export class WTerm {
         return;
       }
       this._programmaticScrollTop = null;
+      this._pendingRowScroll = null;
       this._shouldScrollToBottom = false;
       this._scheduleRender();
     };
@@ -624,6 +634,7 @@ export class WTerm {
   }
 
   private _scrollToBottom(): void {
+    this._pendingRowScroll = null;
     // Input handlers call this once per report, and one wheel event can carry
     // several steps. Assigning scrollTop while the viewport already shows the
     // bottom forces a synchronous layout without moving anything.
@@ -741,7 +752,9 @@ export class WTerm {
     this._historySelection.invalidate();
     this.renderer?.beforeMutation(this.bridge);
     if (this.debug) this.debug.traceWrite(data);
-    this._shouldScrollToBottom = this._pinnedToBottom;
+    if (this._pendingRowScroll === null) {
+      this._shouldScrollToBottom = this._pinnedToBottom;
+    }
     // Answer theme color queries with the colors the page shows right now.
     // The scanner carries sequence state across writes. A reply that reports
     // the new scheme on its own is enough, so only then does the update skip
@@ -956,7 +969,9 @@ export class WTerm {
     this._historySelection.invalidate();
     this.renderer?.beforeMutation(this.bridge);
     this._shouldScrollToBottom =
-      this._pendingResizeScrollTop === null && this._isScrolledToBottom();
+      this._pendingResizeScrollTop === null &&
+      this._pendingRowScroll === null &&
+      this._isScrolledToBottom();
     this.bridge.resize(cols, rows);
     this._outputAnnouncements.invalidate();
     this.cols = this.bridge.getCols();
@@ -993,6 +1008,32 @@ export class WTerm {
     return this._search.snapshot();
   }
 
+  /**
+   * Scroll so that `row` (history index, 0 = oldest retained row) is the first
+   * visible row, offset by `offsetPx`. The target rows are mounted in the same
+   * render. Stops following output unless the target is the bottom.
+   */
+  scrollToRow(row: number, offsetPx = 0): void {
+    if (
+      this._destroyed ||
+      !this.bridge ||
+      !this.renderer ||
+      this.bridge.usingAltScreen() ||
+      !Number.isFinite(row) ||
+      !Number.isFinite(offsetPx)
+    )
+      return;
+    this._shouldScrollToBottom = false;
+    this._pendingResizeScrollTop = null;
+    this._searchReveal = false;
+    this._pendingRowScroll = {
+      row,
+      offsetPx,
+      discardedCount: this.bridge.getScrollbackDiscardedCount?.(),
+    };
+    this._scheduleRender();
+  }
+
   /** Scroll to the previous (-1) or next (1) shell prompt from the viewport top. */
   scrollToPrompt(direction: -1 | 1): boolean {
     if (
@@ -1027,6 +1068,7 @@ export class WTerm {
       return false;
     const before = this.element.scrollTop;
     this._shouldScrollToBottom = false;
+    this._pendingRowScroll = null;
     this._searchReveal = false;
     this._pendingResizeScrollTop = target * this._rowHeight;
     this._doRender();
@@ -1490,7 +1532,11 @@ export class WTerm {
   }
 
   private _setupRenderer(): void {
-    if (!this._shouldScrollToBottom && this._pendingResizeScrollTop === null) {
+    if (
+      !this._shouldScrollToBottom &&
+      this._pendingResizeScrollTop === null &&
+      this._pendingRowScroll === null
+    ) {
       this._pendingResizeScrollTop = this.element.scrollTop;
     }
     this.renderer?.requestSetup();
@@ -1546,34 +1592,60 @@ export class WTerm {
     if (discardedCount !== undefined) {
       this._scrollbackDiscardedCount = discardedCount;
     }
-    let scrollTop =
-      this._pendingResizeScrollTop !== null
-        ? this._pendingResizeScrollTop
-        : viewportScrollTop;
-    if (!this._shouldScrollToBottom && discardedDelta > 0) {
-      scrollTop = Math.max(0, scrollTop - discardedDelta * rowHeight);
+    const maxScrollTop = Math.max(
+      0,
+      Math.round(
+        (scrollbackCount + this.rows) * rowHeight +
+          padding +
+          this._keyboardInset +
+          this._historySelection.statusHeight,
+      ) - clientHeight,
+    );
+    let scrollTop: number;
+    let followOutput = this._shouldScrollToBottom;
+    let restoreScroll =
+      this._pendingResizeScrollTop !== null || discardedDelta > 0;
+    let rawRowScrollTop: number | undefined;
+    if (this._pendingRowScroll !== null) {
+      if (this.bridge.usingAltScreen()) {
+        this._pendingRowScroll = null;
+        scrollTop = viewportScrollTop;
+      } else {
+        const pending = this._pendingRowScroll;
+        const rowDiscardedDelta =
+          discardedCount !== undefined &&
+          pending.discardedCount !== undefined &&
+          discardedCount >= pending.discardedCount
+            ? discardedCount - pending.discardedCount
+            : 0;
+        rawRowScrollTop =
+          (pending.row - rowDiscardedDelta) * rowHeight + pending.offsetPx;
+        scrollTop = Math.max(0, Math.min(rawRowScrollTop, maxScrollTop));
+        followOutput = maxScrollTop - scrollTop < 5;
+        restoreScroll = true;
+      }
+    } else {
+      scrollTop =
+        this._pendingResizeScrollTop !== null
+          ? this._pendingResizeScrollTop
+          : viewportScrollTop;
+      if (!followOutput && discardedDelta > 0) {
+        scrollTop = Math.max(0, scrollTop - discardedDelta * rowHeight);
+      }
     }
 
     return {
       scrollTop,
       viewportScrollTop,
       clientHeight,
-      maxScrollTop: Math.max(
-        0,
-        Math.round(
-          (scrollbackCount + this.rows) * rowHeight +
-            padding +
-            this._keyboardInset +
-            this._historySelection.statusHeight,
-        ) - clientHeight,
-      ),
+      maxScrollTop,
       rowHeight,
       scrollbackCount,
       discardedCount,
       dirtyCount,
-      followOutput: this._shouldScrollToBottom,
-      restoreScroll:
-        this._pendingResizeScrollTop !== null || discardedDelta > 0,
+      followOutput,
+      restoreScroll,
+      rawRowScrollTop,
     };
   }
 
@@ -1611,12 +1683,23 @@ export class WTerm {
         0,
         this.element.scrollHeight - frame.clientHeight,
       );
+      if (frame.rawRowScrollTop !== undefined) {
+        frame.scrollTop = Math.max(
+          0,
+          Math.min(frame.rawRowScrollTop, frame.maxScrollTop),
+        );
+        frame.followOutput = frame.maxScrollTop - frame.scrollTop < 5;
+      }
     }
   }
 
   private _scrollRender(frame: RenderFrame): void {
     this._pendingResizeScrollTop = null;
-    if (frame.followOutput) {
+    if (frame.rawRowScrollTop !== undefined) {
+      this._pendingRowScroll = null;
+      this._shouldScrollToBottom = frame.followOutput;
+      this._setScrollTop(frame.scrollTop, frame);
+    } else if (frame.followOutput) {
       this._setScrollTop(frame.maxScrollTop, frame);
     } else if (frame.restoreScroll) {
       this._setScrollTop(frame.scrollTop, frame);
@@ -1958,13 +2041,15 @@ export class WTerm {
     this._setKeyboardInset(contentHeight - height);
     if (newCols !== this.cols || newRows !== this.rows) {
       this.resize(newCols, newRows);
-    } else if (atBottom) {
+    } else if (atBottom && this._pendingRowScroll === null) {
       this._scrollToBottom();
     }
   }
 
   destroy(): void {
     this._destroyed = true;
+    this._pendingRowScroll = null;
+    this._pendingResizeScrollTop = null;
     this._unregisterWebMCP?.();
     this._unregisterWebMCP = null;
     this._outputListeners.clear();
