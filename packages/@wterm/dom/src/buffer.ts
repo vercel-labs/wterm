@@ -57,6 +57,12 @@ export function readBulkRowText(
   endCol: number,
   trimTrailing: boolean,
 ): string | null {
+  const hasOwn = Object.prototype.hasOwnProperty;
+  if (
+    !hasOwn.call(core, "readRowText") &&
+    hasOwn.call(core, info.history ? "getScrollbackCell" : "getCell")
+  )
+    return null;
   return (
     (core as BulkRowCore).readRowText?.(
       info.history,
