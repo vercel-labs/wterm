@@ -291,6 +291,12 @@ The React, Vue, and Svelte `<Terminal>` components and the vanilla `WTerm` const
       <td>Raw shell-reported OSC 7 URI from Ghostty; empty clears it. Treat as untrusted metadata. See <a href="/configuration#working-directories">Working directories</a>.</td>
     </tr>
     <tr>
+      <td><code>onSearchChange</code></td>
+      <td><code>(state: SearchState) =&gt; void</code></td>
+      <td>—</td>
+      <td>Latest search state after query or match changes. See <a href="#terminal-search">Terminal Search</a>.</td>
+    </tr>
+    <tr>
       <td><code>onResize</code></td>
       <td><code>(cols: number, rows: number) =&gt; void</code></td>
       <td>—</td>
@@ -398,6 +404,11 @@ The Vue `<Terminal>` component adds these props on top of the shared options abo
       <td>Raw OSC 7 URI from Ghostty; empty clears it. Use <code>@working-directory</code>; see <a href="/configuration#working-directories">Working directories</a>.</td>
     </tr>
     <tr>
+      <td><code>searchChange</code></td>
+      <td><code>(state: SearchState)</code></td>
+      <td>Latest search state after query or match changes. Use <code>@search-change</code>; see <a href="#terminal-search">Terminal Search</a>.</td>
+    </tr>
+    <tr>
       <td><code>resize</code></td>
       <td><code>(cols: number, rows: number)</code></td>
       <td>Emitted after the terminal is resized.</td>
@@ -469,6 +480,11 @@ attributes such as `class`, `style`, `id`, and ARIA attributes to its root
       <td><code>onWorkingDirectory</code></td>
       <td><code>(uri: string) =&gt; void</code></td>
       <td>Raw OSC 7 URI from Ghostty; empty clears it. Also accepts <code>onworkingdirectory</code>; see <a href="/configuration#working-directories">Working directories</a>.</td>
+    </tr>
+    <tr>
+      <td><code>onSearchChange</code></td>
+      <td><code>(state: SearchState) =&gt; void</code></td>
+      <td>Latest search state after query or match changes. Also accepts <code>onsearchchange</code>; see <a href="#terminal-search">Terminal Search</a>.</td>
     </tr>
     <tr>
       <td><code>onResize</code></td>
@@ -752,7 +768,7 @@ const options: SearchOptions = { caseSensitive: false };
 wt.search("connection refused", options);
 ```
 
-`onSearchChange` can also be passed in the WTerm constructor options. Framework users access it and the search methods through their underlying WTerm instance (`onReady` in React/Svelte, `ready` in Vue, or the instance ref).
+`onSearchChange` can also be passed in the WTerm constructor options, and the React, Vue, and Svelte wrappers forward it as a prop or event. Framework users access the search methods through their underlying WTerm instance (`onReady` in React/Svelte, `ready` in Vue, or the instance ref).
 
 `SearchState` contains `query`, `caseSensitive`, `count`, `activeIndex`, `searching`, and `limited`. Results arrive incrementally in chronological order. The first match is selected and revealed; `activeIndex` is zero-based or -1 when empty. Next/previous navigation wraps among matches found so far. Empty queries cancel work and remove highlights. Native text selection is preserved; the host owns Find controls and shortcuts.
 

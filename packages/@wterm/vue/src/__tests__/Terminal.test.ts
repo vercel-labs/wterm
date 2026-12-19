@@ -21,10 +21,14 @@ vi.mock("@wterm/dom", () => {
     this.onBell = options?.onBell ?? null;
     this.onClipboardWrite = options?.onClipboardWrite ?? null;
     this.onShellIntegration = options?.onShellIntegration ?? null;
+    this.onSearchChange = options?.onSearchChange ?? null;
     this.onResize = options?.onResize ?? null;
     this.autoResize = options?.autoResize !== false;
     this.write = vi.fn();
-    this.resize = vi.fn();
+    this.resize = vi.fn((cols: number, rows: number) => {
+      this.cols = cols;
+      this.rows = rows;
+    });
     this.focus = vi.fn();
     this.setOutputAnnouncements = vi.fn();
     this.setRenderingPaused = vi.fn();
@@ -351,6 +355,50 @@ describe("Terminal component", () => {
     await flushPromises();
     lastWTermInstance.onBell(3);
     expect(wrapper.emitted("bell")![0]).toEqual([3]);
+  });
+
+  it("emits search state when WTerm onSearchChange fires", async () => {
+    const onSearchChange = vi.fn();
+    const wrapper = await mountTerminal({}, { onSearchChange });
+    await flushPromises();
+    const state = {
+      query: "needle",
+      caseSensitive: false,
+      count: 2,
+      activeIndex: 1,
+      searching: false,
+      limited: false,
+    };
+    expect(lastWTermInstance.onSearchChange).toBeTypeOf("function");
+    lastWTermInstance.onSearchChange(state);
+    expect(onSearchChange).toHaveBeenCalledExactlyOnceWith(state);
+    expect(wrapper.emitted("searchChange")).toEqual([[state]]);
+  });
+
+  it("skips manual resizes while autoResize is enabled and applies size when disabled", async () => {
+    const wrapper = await mountTerminal({
+      cols: 80,
+      rows: 24,
+      autoResize: true,
+    });
+    await flushPromises();
+    const instance = lastWTermInstance;
+
+    await wrapper.setProps({ cols: 120, rows: 40 });
+    await nextTick();
+    expect(instance.resize).not.toHaveBeenCalled();
+
+    await wrapper.setProps({ autoResize: false });
+    await nextTick();
+    expect(instance.resize).toHaveBeenCalledExactlyOnceWith(120, 40);
+
+    await wrapper.setProps({ autoResize: true, cols: 100, rows: 30 });
+    await nextTick();
+    expect(instance.resize).toHaveBeenCalledTimes(1);
+
+    await wrapper.setProps({ autoResize: false });
+    await nextTick();
+    expect(instance.resize).toHaveBeenLastCalledWith(100, 30);
   });
 
   it("emits resize when WTerm onResize fires", async () => {
