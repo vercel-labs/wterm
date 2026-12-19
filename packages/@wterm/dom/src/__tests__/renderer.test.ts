@@ -222,6 +222,45 @@ describe("Renderer", () => {
       expect(row.querySelector(".term-canvas-run")?.textContent).toBe("▀");
     });
 
+    it("keeps a per-cell background off a wider glyph on a fractional row", () => {
+      const { context } = mockCanvas();
+      // A 17px row can measure a hair short under page zoom, and a document
+      // zoom can make the height properly fractional.
+      for (const { rowHeight, band } of [
+        { rowHeight: 16.995, band: 17 },
+        { rowHeight: 18.61, band: 19 },
+      ]) {
+        const host = document.createElement("div");
+        container.appendChild(host);
+        // A Nerd Font folder: one cell wide, but its ink overhangs the next cell.
+        const cells = [
+          { ...makeCell("\uf07b"), fgRgb: 0xf8f8f2, bgRgb: 0x444444 },
+          { ...makeCell(" "), fgRgb: 0xf8f8f2, bgRgb: 0x222222 },
+        ];
+        const bridge = createMockBridge(2, 1, [cells]);
+        bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+        const renderer = new Renderer(host);
+        renderer.setup(2, 1);
+        renderer.render(bridge, { ...viewport, rowHeight });
+
+        // No cell paints its own background over the icon's overhang.
+        for (const span of Array.from(
+          host.querySelectorAll<HTMLElement>(".term-row span"),
+        ))
+          expect(span.getAttribute("style") ?? "").not.toContain("background");
+
+        const canvas =
+          host.querySelector<HTMLCanvasElement>(".term-cell-canvas")!;
+        expect(canvas.hidden).toBe(false);
+        expect(canvas.width).toBe(edge(2));
+        expect(canvas.height).toBe(band);
+        const image = context.createImageData.mock.results.at(-1)!.value;
+        expect(pixel(image, center(0), 1)).toEqual([0x44, 0x44, 0x44, 255]);
+        expect(pixel(image, center(1), 1)).toEqual([0x22, 0x22, 0x22, 255]);
+        renderer.destroy();
+      }
+    });
+
     it("moves clean canvas bands with their DOM text in either direction", () => {
       const { context } = mockCanvas();
       context.putImageData.mockImplementation((image: ImageData) =>
@@ -266,6 +305,44 @@ describe("Renderer", () => {
       expect(pixel(restored, 0, 0)).toEqual([17, 34, 51, 255]);
       expect(pixel(restored, 0, 4)).toEqual([68, 85, 102, 255]);
       expect(pixel(restored, 0, 8)).toEqual([119, 136, 153, 255]);
+      renderer.destroy();
+    });
+
+    it("moves canvas bands of different pixel heights with their rows", () => {
+      const { context } = mockCanvas();
+      context.putImageData.mockImplementation((image: ImageData) =>
+        image.data.slice(),
+      );
+      const cells = [0x112233, 0x445566, 0x778899].map((fgRgb) => [
+        { ...opaque, fgRgb },
+      ]);
+      let ids = [1, 2, 3];
+      const bridge = {
+        ...createMockBridge(1, 3, cells),
+        getRowId: (row: number) => ids[row],
+      };
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      const renderer = new Renderer(container);
+      // 18.61px rows round to band edges at 0, 19, 37 and 56: the bands differ
+      // by a pixel, so a fixed band size would shift and clip every row.
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      const image = context.createImageData.mock.results[0].value;
+      expect(image.height).toBe(56);
+      context.putImageData.mockClear();
+      cells.push(cells.shift()!);
+      ids = [2, 3, 1];
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      expect(context.putImageData).toHaveBeenNthCalledWith(1, image, 0, 0);
+      const moved = {
+        ...image,
+        data: context.putImageData.mock.results[0].value,
+      };
+      expect(pixel(moved, 0, 0)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 18)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 19)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 36)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 37)).toEqual([17, 34, 51, 255]);
+      expect(pixel(moved, 0, 55)).toEqual([17, 34, 51, 255]);
       renderer.destroy();
     });
 
@@ -506,7 +583,8 @@ describe("Renderer", () => {
         { ...viewport, charWidth: undefined },
         { ...viewport, charWidth: 0 },
         { ...viewport, rowHeight: 0 },
-        { ...viewport, rowHeight: 4.5 },
+        { ...viewport, rowHeight: Number.NaN },
+        { ...viewport, rowHeight: -4 },
       ]) {
         const host = document.createElement("div");
         container.appendChild(host);
