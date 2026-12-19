@@ -237,18 +237,20 @@ or their imperative handle's `instance`.
 
 ## Application color changes
 
-Ghostty applications can set the default foreground, background, and cursor
-colors with OSC `10`, `11`, and `12`. OSC `110`, `111`, and `112` reset the
-corresponding color to the current CSS theme, including theme changes made
-while an override was active. Explicit SGR cell colors are unaffected. Inverse
-cells swap the actual foreground/background, including default colors, in both
-cores.
+Applications can set the default foreground, background, and cursor colors
+with OSC `10`, `11`, and `12`, in both cores. The background reaches the
+container's padding and the cells that keep it, so a full-screen application
+draws no frame in the CSS theme color around its own. OSC `110`, `111`, and
+`112` reset the corresponding color to the current CSS theme, including theme
+changes made while an override was active. Explicit SGR cell colors are
+unaffected. Inverse cells swap the actual foreground/background, including
+default colors, in both cores.
 
 Application overrides are separate from `--term-fg`, `--term-bg`, and
 `--term-cursor`; the renderer never overwrites these host theme properties.
 Updates follow normal rendering, including synchronized output and paused
-panes. Destroying the terminal removes its overrides. The built-in core and
-older Ghostty WASM binaries retain CSS theme defaults.
+panes. Destroying the terminal removes its overrides. Older Ghostty WASM
+binaries retain CSS theme defaults.
 
 ## Color queries
 
@@ -261,12 +263,12 @@ CSS color space. Replies end with the query's own terminator, BEL or ST. Each
 foreground and then the background.
 
 Colors set with `setThemeColors()` take precedence until it is called with
-`null`. A Ghostty application's own OSC `10`/`11` color changes are reported
-until it resets them. The queries are recognized in the parsed output, so a
-query split across several `write()` calls, as PTY and WebSocket chunks can be,
-gets the same answer as one written whole. An OSC `10` or `11` sequence that
-sets a color instead of asking with `?` is not a query and leaves the colors
-alone.
+`null`. An application's own OSC `10`/`11` color is reported in place of the
+theme until it resets it, in both cores. The queries are recognized in the
+parsed output, so a query split across several `write()` calls, as PTY and
+WebSocket chunks can be, gets the same answer as one written whole. An OSC `10`
+or `11` sequence that sets a color instead of asking with `?` is not a query,
+and a later query answers with that color.
 
 Headless Ghostty cores, which have no CSS, answer with their `foregroundColor`
 and `backgroundColor` options. See [Ghostty options](/ghostty).
@@ -283,9 +285,9 @@ notices a CSS theme change returns the background (`CSI ? 996 n`, OSC `11`, or
 `OSC 10 ; ? ; ?`), the reply reports the new scheme and no separate
 `CSI ? 997` report is sent. A query that returns only the foreground, such as
 OSC `10`, leaves the scheme out, so the `CSI ? 997` report goes out ahead of its
-reply. The same goes for an OSC `11` query that a Ghostty application's own
-background color answers: the reply carries that color, not the theme's, so the
-report still goes out.
+reply. The same goes for an OSC `11` query that an application's own background
+color answers: the reply carries that color, not the theme's, so the report
+still goes out.
 
 ## Font and cell alignment
 

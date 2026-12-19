@@ -227,19 +227,92 @@ for (const coreName of ["builtin", "ghostty"] as const) {
     expect(replies.lightAmbiguous).toHaveLength(2);
     expect(replies.lightAmbiguous[0]).toBe("\x1b[?997;2n");
     expect(replies.backgroundSet).toEqual([]);
-    // Only a Ghostty core keeps the application's own background, so only
-    // there does the reply need the scheme reported ahead of it.
-    expect(replies.overridden).toEqual(
-      coreName === "ghostty"
-        ? ["\x1b[?997;1n", "\x1b]11;rgb:1212/3434/5656\x07"]
-        : ["\x1b]11;rgb:1010/1010/1010\x07"],
-    );
+    // Both cores keep the application's own background, so the reply carries
+    // it and the scheme goes out ahead of it.
+    expect(replies.overridden).toEqual([
+      "\x1b[?997;1n",
+      "\x1b]11;rgb:1212/3434/5656\x07",
+    ]);
     expect(replies.overriddenSameWrite).toEqual([
       "\x1b[?997;2n",
-      coreName === "ghostty"
-        ? "\x1b]11;rgb:6565/4343/2121\x07"
-        : "\x1b]11;rgb:fafa/fafa/fafa\x07",
+      "\x1b]11;rgb:6565/4343/2121\x07",
     ]);
     expect(replies.schemeUnderOverride).toEqual(["\x1b[?997;1n"]);
+  });
+}
+
+for (const coreName of ["builtin", "ghostty", "worker"] as const) {
+  test(`${coreName} paints the padding with the background an application sets`, async ({
+    page,
+  }) => {
+    await page.route("**/theme.wasm", (route) =>
+      route.fulfill({ body: ghosttyWasm, contentType: "application/wasm" }),
+    );
+    await page.goto("/wasm-loading.html");
+    await page.waitForFunction(() => Boolean(window.terminalSizing));
+    const colors = await page.evaluate(async (coreName) => {
+      const style = document.createElement("style");
+      style.textContent = `
+        .dark { --term-fg: #d4d4d4; --term-bg: #1e1e1e; }
+      `;
+      document.head.append(style);
+      const host = document.createElement("div");
+      host.className = "dark";
+      document.body.append(host);
+      const core =
+        coreName === "builtin"
+          ? await window.builtinLoading.load()
+          : coreName === "worker"
+            ? await window.workerLoading.load()
+            : await window.ghosttyLoading.load({ wasmPath: "/theme.wasm" });
+      const term = new window.terminalSizing(host, {
+        cols: 20,
+        rows: 4,
+        autoResize: false,
+        core,
+      });
+      await term.init();
+      // A WorkerCore answers after the worker's next update, not inside write().
+      const settle = () =>
+        new Promise<null>((resolve) =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => setTimeout(resolve as () => void, 50)),
+          ),
+        );
+      const background = () => getComputedStyle(host).backgroundColor;
+      const theme = background();
+      term.write("\x1b]11;rgb:2626/2626/2626\x07");
+      await settle();
+      const pinned = background();
+      // A full-screen TUI paints its own ground, so the padding around the
+      // grid takes the application's background instead of the theme's.
+      term.write("\x1b[48;5;235m\x1b[2J");
+      await settle();
+      const painted = background();
+      term.write("\x1b]111\x07");
+      await settle();
+      const restored = background();
+      // `OSC 111 ; ST` carries an empty parameter and is the same reset.
+      term.write("\x1b]11;rgb:2626/2626/2626\x07");
+      await settle();
+      const pinnedAgain = background();
+      term.write("\x1b]111;\x07");
+      await settle();
+      return {
+        theme,
+        pinned,
+        painted,
+        restored,
+        pinnedAgain,
+        restoredAgain: background(),
+      };
+    }, coreName);
+
+    expect(colors.theme).toBe("rgb(30, 30, 30)");
+    expect(colors.pinned).toBe("rgb(38, 38, 38)");
+    expect(colors.painted).toBe("rgb(38, 38, 38)");
+    expect(colors.restored).toBe(colors.theme);
+    expect(colors.pinnedAgain).toBe("rgb(38, 38, 38)");
+    expect(colors.restoredAgain).toBe(colors.theme);
   });
 }

@@ -510,18 +510,20 @@ In the DOM renderer, `--term-block-bg` sets the background of the part a block e
 
 Text drawn in the default background color, such as inverse cells and the text under a focused block cursor, keeps `--term-bg`.
 
-Ghostty applications can set the default foreground, background, and cursor
-colors with OSC `10`, `11`, and `12`. OSC `110`, `111`, and `112` reset the
-corresponding color to the current CSS theme, including theme changes made
-while an override was active. Explicit SGR cell colors are unaffected. Inverse
-cells swap the actual foreground/background, including default colors, in both
-cores.
+Applications can set the default foreground, background, and cursor colors
+with OSC `10`, `11`, and `12`, in both cores. The background reaches the
+container's padding and the cells that keep it, so a full-screen application
+draws no frame in the CSS theme color around its own. OSC `110`, `111`, and
+`112` reset the corresponding color to the current CSS theme, including theme
+changes made while an override was active. Explicit SGR cell colors are
+unaffected. Inverse cells swap the actual foreground/background, including
+default colors, in both cores.
 
 Application overrides are separate from `--term-fg`, `--term-bg`, and
 `--term-cursor`; the renderer never overwrites these host theme properties.
 Updates follow normal rendering, including synchronized output and paused
-panes. Destroying the terminal removes its overrides. The built-in core and
-older Ghostty WASM binaries retain CSS theme defaults.
+panes. Destroying the terminal removes its overrides. Older Ghostty WASM
+binaries retain CSS theme defaults.
 
 For direct `Renderer` use, pass `{ colorHost: element }` if the themed host
 differs from the grid container. Otherwise overrides apply to the supplied
