@@ -5,12 +5,23 @@ const scrollback_mod = @import("scrollback.zig");
 const hyperlink_mod = @import("hyperlink.zig");
 
 const Terminal = terminal_mod.Terminal;
+const StateDescriptor = terminal_mod.StateDescriptor;
 
 var terminal: Terminal = undefined;
 var scrollback: scrollback_mod.Scrollback = .{};
 var alt_grid: grid_mod.Grid = .{};
 var input_buffer: [8192]u8 = undefined;
 var initialized: bool = false;
+var descriptor: StateDescriptor = undefined;
+
+fn syncDescriptor() void {
+    const g = &terminal.grid;
+    descriptor = .{
+        .version = 1, .cols = terminal.cols, .rows = terminal.rows, .stride = g.stride, .row_mask = g.capacity_rows - 1, .top_row = g.top_row,
+        .cells_ptr = @truncate(@intFromPtr(g.cells.ptr)), .dirty_ptr = @truncate(@intFromPtr(g.dirty.ptr)), .row_ids_ptr = @truncate(@intFromPtr(g.row_ids.ptr)),
+        .colors_ptr = @truncate(@intFromPtr(&terminal.colors.rgb)), .colors_count = terminal.colors.count, .write_buf_ptr = @truncate(@intFromPtr(&input_buffer)), .cursor_row = terminal.cursor_row, .cursor_col = terminal.cursor_col, .cursor_flags = @as(u32, @intFromEnum(terminal.cursor_shape)) | (@as(u32, @intFromBool(terminal.cursor_visible)) << 3) | (@as(u32, @intFromBool(terminal.cursor_blinking)) << 4),
+    };
+}
 
 // -- Lifecycle --
 
@@ -31,13 +42,14 @@ export fn init(cols: u32, rows: u32) void {
     scrollback.reset();
     initialized = true;
     terminal.grid.normalize();
+    syncDescriptor();
 }
 
 export fn resizeTerminal(cols: u32, rows: u32) void {
     const c: u16 = if (cols > grid_mod.MAX_COLS) grid_mod.MAX_COLS else if (cols == 0) 1 else @intCast(cols);
     const r: u16 = if (rows > grid_mod.MAX_ROWS) grid_mod.MAX_ROWS else if (rows == 0) 1 else @intCast(rows);
     terminal.resize(c, r);
-    terminal.grid.normalize();
+    syncDescriptor();
 }
 
 // -- Input --
@@ -49,8 +61,7 @@ export fn getWriteBuffer() [*]u8 {
 export fn writeBytes(len: u32) void {
     const n = if (len > input_buffer.len) input_buffer.len else len;
     terminal.write(input_buffer[0..n]);
-    // The host reads cells from getGridPtr() directly between calls.
-    terminal.grid.normalize();
+    syncDescriptor();
 }
 
 // -- Theme --
@@ -63,23 +74,32 @@ export fn setThemeColors(foreground: u32, background: u32, quiet: u32) void {
 
 // -- Grid data --
 
+export fn getDescriptorPtr() [*]const u32 {
+    syncDescriptor();
+    return @ptrCast(&descriptor);
+}
+
 export fn getGridPtr() [*]const u8 {
     terminal.grid.normalize();
+    syncDescriptor();
     return @ptrCast(terminal.grid.cells.ptr);
 }
 
 export fn getDirtyPtr() [*]const u8 {
+    terminal.grid.normalize();
+    syncDescriptor();
     return @ptrCast(terminal.grid.dirty.ptr);
 }
 
 /// Return the live row identity, or zero for an invalid row or exhausted identities.
 export fn getRowId(row: u32) u32 {
     if (row >= terminal.rows) return 0;
-    return terminal.grid.row_ids[row];
+    return terminal.grid.getRowId(@intCast(row));
 }
 
 export fn clearDirty() void {
     terminal.grid.clearDirty();
+    syncDescriptor();
 }
 
 // -- Terminal state --

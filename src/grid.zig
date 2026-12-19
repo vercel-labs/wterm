@@ -70,9 +70,11 @@ pub const Grid = struct {
         const stride = grownCapacity(self.stride, cols, MAX_COLS);
         const slack_rows: u16 = @min(@as(u32, rows) * 2, MAX_ROWS);
         const capacity_rows = grownCapacity(self.capacity_rows, slack_rows, MAX_ROWS);
+        std.debug.assert(capacity_rows >= rows and capacity_rows & (capacity_rows - 1) == 0);
         if (stride == self.stride and capacity_rows == self.capacity_rows) return;
 
         const cells = try allocator.alloc(Cell, @as(usize, stride) * capacity_rows);
+        @memset(cells, Cell{});
         errdefer allocator.free(cells);
         const dirty = try allocator.alloc(u8, capacity_rows);
         errdefer allocator.free(dirty);
@@ -107,13 +109,21 @@ pub const Grid = struct {
         self.top_row = 0;
     }
 
+    pub fn phys(self: *const Grid, row: u16) u16 { return (self.top_row + row) & (self.capacity_rows - 1); }
+    pub fn isDirty(self: *const Grid, row: u16) u8 { return self.dirty[self.phys(row)]; }
+    pub fn setDirty(self: *Grid, row: u16, value: u8) void { self.dirty[self.phys(row)] = value; }
+    pub fn getWrapped(self: *const Grid, row: u16) u8 { return self.wrapped[self.phys(row)]; }
+    pub fn setWrapped(self: *Grid, row: u16, value: u8) void { self.wrapped[self.phys(row)] = value; }
+    pub fn getRowId(self: *const Grid, row: u16) u32 { return self.row_ids[self.phys(row)]; }
+    pub fn setRowId(self: *Grid, row: u16, value: u32) void { self.row_ids[self.phys(row)] = value; }
+
     pub fn getRow(self: *Grid, index: u16) []Cell {
-        const start = (@as(usize, self.top_row) + index) * self.stride;
+        const start = @as(usize, self.phys(index)) * self.stride;
         return self.cells[start .. start + self.stride];
     }
 
     pub fn rowConst(self: *const Grid, index: u16) []const Cell {
-        const start = (@as(usize, self.top_row) + index) * self.stride;
+        const start = @as(usize, self.phys(index)) * self.stride;
         return self.cells[start .. start + self.stride];
     }
 
@@ -139,7 +149,7 @@ pub const Grid = struct {
             } else {
                 if (cols > old_cols) @memset(self.getRow(r)[old_cols..cols], Cell{});
                 self.sanitizeWideRowWidth(r, cols, Cell{});
-                self.dirty[r] = 1;
+                self.setDirty(r, 1);
             }
         }
     }
@@ -152,9 +162,9 @@ pub const Grid = struct {
     pub fn setCell(self: *Grid, row: u16, col: u16, cell: Cell) void {
         if (row >= self.rows or col >= self.cols) return;
         self.getRow(row)[col] = cell;
-        self.dirty[row] = 1;
+        self.setDirty(row, 1);
         // A write to the last column replaces any wide-glyph padding there.
-        if (col + 1 == self.cols and self.wrapped[row] == WRAPPED_PADDED) self.wrapped[row] = WRAPPED;
+        if (col + 1 == self.cols and self.getWrapped(row) == WRAPPED_PADDED) self.setWrapped(row, WRAPPED);
     }
 
     pub fn clear(self: *Grid) void {
@@ -171,9 +181,9 @@ pub const Grid = struct {
     pub fn clearRowAs(self: *Grid, row: u16, blank: Cell) void {
         if (row >= self.rows) return;
         @memset(self.getRow(row)[0..self.cols], blank);
-        self.dirty[row] = 1;
-        self.wrapped[row] = 0;
-        self.row_ids[row] = freshRowId();
+        self.setDirty(row, 1);
+        self.setWrapped(row, 0);
+        self.setRowId(row, freshRowId());
     }
 
     pub fn clearRange(self: *Grid, row: u16, start_col: u16, end_col: u16) void {
@@ -197,9 +207,9 @@ pub const Grid = struct {
         }
 
         @memset(self.getRow(row)[start..end], blank);
-        self.dirty[row] = 1;
-        if (end >= self.cols) self.wrapped[row] = 0;
-        if (start == 0 and end == self.cols) self.row_ids[row] = freshRowId();
+        self.setDirty(row, 1);
+        if (end >= self.cols) self.setWrapped(row, 0);
+        if (start == 0 and end == self.cols) self.setRowId(row, freshRowId());
     }
 
     pub fn clearWideCellAt(self: *Grid, row: u16, col: u16, blank: Cell) void {
@@ -210,7 +220,7 @@ pub const Grid = struct {
                 self.getRow(row)[col - 1] = blank;
             }
             self.getRow(row)[col] = blank;
-            self.dirty[row] = 1;
+            self.setDirty(row, 1);
             return;
         }
         if (cell.width == cell_mod.WIDTH_WIDE) {
@@ -218,7 +228,7 @@ pub const Grid = struct {
             if (col + 1 < self.cols and self.getRow(row)[col + 1].width == cell_mod.WIDTH_CONTINUATION) {
                 self.getRow(row)[col + 1] = blank;
             }
-            self.dirty[row] = 1;
+            self.setDirty(row, 1);
         }
     }
 
@@ -256,7 +266,7 @@ pub const Grid = struct {
                 c += 1;
             }
         }
-        if (changed) self.dirty[row] = 1;
+        if (changed) self.setDirty(row, 1);
     }
 
     /// Delete exactly `count` columns, blanking any wide pair split by the
@@ -300,40 +310,49 @@ pub const Grid = struct {
         const n = if (count > bottom - top) bottom - top else count;
 
         if (top == 0 and bottom == self.rows) {
-            if (@as(u32, self.top_row) + n + self.rows > self.capacity_rows) self.normalize();
-            if (@as(u32, self.top_row) + n + self.rows <= self.capacity_rows) {
-                self.top_row += n;
-                std.mem.copyForwards(u8, self.dirty[0 .. self.rows - n], self.dirty[n..self.rows]);
-                std.mem.copyForwards(u32, self.row_ids[0 .. self.rows - n], self.row_ids[n..self.rows]);
-                std.mem.copyForwards(u8, self.wrapped[0 .. self.rows - n], self.wrapped[n..self.rows]);
-                var r: u16 = self.rows - n;
-                while (r < self.rows) : (r += 1) self.clearRowAs(r, blank);
-                return;
-            }
+            self.top_row = (self.top_row + n) & (self.capacity_rows - 1);
+            var r: u16 = self.rows - n;
+            while (r < self.rows) : (r += 1) self.clearRowAs(r, blank);
+            return;
         }
 
         var row = top;
         while (row + n < bottom) : (row += 1) {
             @memcpy(self.getRow(row)[0..self.cols], self.getRow(row + n)[0..self.cols]);
-            self.dirty[row] = self.dirty[row + n];
-            self.row_ids[row] = self.row_ids[row + n];
-            self.wrapped[row] = self.wrapped[row + n];
+            self.setDirty(row, self.isDirty(row + n));
+            self.setRowId(row, self.getRowId(row + n));
+            self.setWrapped(row, self.getWrapped(row + n));
         }
         while (row < bottom) : (row += 1) {
             self.clearRowAs(row, blank);
         }
     }
 
-    /// Move the visible window back to physical row 0 so `cells.ptr` addresses
-    /// logical row 0, the layout the host reads.
+    fn swapRows(self: *Grid, a: u16, b: u16) void {
+        const ra = @as(usize, a) * self.stride;
+        const rb = @as(usize, b) * self.stride;
+        var c: usize = 0;
+        while (c < self.cols) : (c += 1) std.mem.swap(Cell, &self.cells[ra + c], &self.cells[rb + c]);
+        std.mem.swap(u8, &self.dirty[a], &self.dirty[b]);
+        std.mem.swap(u8, &self.wrapped[a], &self.wrapped[b]);
+        std.mem.swap(u32, &self.row_ids[a], &self.row_ids[b]);
+    }
+
+    fn reverseRows(self: *Grid, start: u16, end: u16) void {
+        var lo = start;
+        var hi = end;
+        while (lo + 1 < hi) : ({
+            lo += 1;
+            hi -= 1;
+        }) self.swapRows(lo, hi - 1);
+    }
+
+    /// Rotate all row arrays into logical order; `cells.ptr` starts at logical row 0.
     pub fn normalize(self: *Grid) void {
         if (self.top_row == 0) return;
-        var r: u16 = 0;
-        while (r < self.rows) : (r += 1) {
-            const dst = @as(usize, r) * self.stride;
-            const src = (@as(usize, self.top_row) + r) * self.stride;
-            @memcpy(self.cells[dst .. dst + self.cols], self.cells[src .. src + self.cols]);
-        }
+        self.reverseRows(0, self.top_row);
+        self.reverseRows(self.top_row, self.capacity_rows);
+        self.reverseRows(0, self.capacity_rows);
         self.top_row = 0;
     }
 
@@ -347,9 +366,9 @@ pub const Grid = struct {
             const dst = bottom - 1 - i;
             const src = dst - n;
             @memcpy(self.getRow(dst)[0..self.cols], self.getRow(src)[0..self.cols]);
-            self.dirty[dst] = self.dirty[src];
-            self.row_ids[dst] = self.row_ids[src];
-            self.wrapped[dst] = self.wrapped[src];
+            self.setDirty(dst, self.isDirty(src));
+            self.setRowId(dst, self.getRowId(src));
+            self.setWrapped(dst, self.getWrapped(src));
         }
         var row = top;
         while (row < top + n) : (row += 1) {
@@ -360,7 +379,7 @@ pub const Grid = struct {
     pub fn clearDirty(self: *Grid) void {
         var r: u16 = 0;
         while (r < self.rows) : (r += 1) {
-            self.dirty[r] = 0;
+            self.setDirty(r, 0);
         }
     }
 };
@@ -372,11 +391,34 @@ test "exhausted row identities disable reuse instead of wrapping" {
     defer grid.deinit();
     next_row_id = std.math.maxInt(u32);
     grid.clearRow(0);
-    const final_id = grid.row_ids[0];
+    const final_id = grid.getRowId(0);
     grid.clearRow(1);
-    try std.testing.expectEqual(@as(u32, 0), grid.row_ids[1]);
+    try std.testing.expectEqual(@as(u32, 0), grid.getRowId(1));
     grid.scrollUp(0, 2, 1, Cell{});
-    try std.testing.expectEqual(@as(u32, 0), grid.row_ids[0]);
-    try std.testing.expectEqual(@as(u32, 0), grid.row_ids[1]);
-    try std.testing.expect(final_id != grid.row_ids[1]);
+    try std.testing.expectEqual(@as(u32, 0), grid.getRowId(0));
+    try std.testing.expectEqual(@as(u32, 0), grid.getRowId(1));
+    try std.testing.expect(final_id != grid.getRowId(1));
+}
+
+test "ring scrolls wrap and normalize preserves row state" {
+    var grid = Grid.init(3, 5);
+    defer grid.deinit();
+    var step: u16 = 0;
+    while (step < grid.capacity_rows + 3) : (step += 1) {
+        var r: u16 = 0;
+        while (r < grid.rows) : (r += 1) {
+            grid.setCell(r, 0, Cell{ .char = 'A' + @as(u32, @intCast(step + r)) });
+            grid.setWrapped(r, @intCast(step + r));
+            grid.setDirty(r, @intCast(step + r));
+            grid.setRowId(r, step + r + 1);
+        }
+        grid.scrollUp(0, grid.rows, 1, Cell{});
+    }
+    grid.normalize();
+    const r = grid.rows - 2;
+    const want = @as(u32, grid.capacity_rows) + 3 + @as(u32, r);
+    try std.testing.expectEqual(@as(u32, 'A' + want), grid.cells[@as(usize, r) * grid.stride].char);
+    try std.testing.expectEqual(@as(u8, @intCast(want)), grid.wrapped[r]);
+    try std.testing.expectEqual(@as(u8, @intCast(want)), grid.dirty[r]);
+    try std.testing.expectEqual(@as(u32, want + 1), grid.row_ids[r]);
 }
