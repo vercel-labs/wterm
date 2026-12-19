@@ -10,6 +10,7 @@ import { GpuGrid, type GpuCursor, type GpuPalette } from "./gpu-renderer.js";
 import {
   getSelectionText,
   offsetAtCell,
+  ownsNativeSelection,
   textPoint,
   type RenderedRowText,
 } from "./selection.js";
@@ -1528,6 +1529,12 @@ export class Renderer {
         element: this.rowEls[i],
       };
     }
+  }
+
+  /** Whether the browser selection is non-collapsed and wholly inside this terminal. */
+  hasNativeSelection(): boolean {
+    const terminal = this.container.parentElement;
+    return terminal !== null && ownsNativeSelection(terminal);
   }
 
   /** Plain text for the native selection, or null when this terminal does not own it. */
