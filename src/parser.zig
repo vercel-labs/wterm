@@ -182,9 +182,12 @@ pub const Parser = struct {
             self.utf8_buf[idx] = byte;
             self.utf8_remaining -= 1;
             if (self.utf8_remaining == 0) {
-                self.print_char = decodeUtf8(self.utf8_buf[0..self.utf8_expected]);
                 self.state = .ground;
-                return .print;
+                if (decodeUtf8Valid(self.utf8_buf[0..self.utf8_expected])) |cp| {
+                    self.print_char = cp;
+                    return .print;
+                }
+                return .none;
             }
             return .none;
         }
@@ -270,12 +273,11 @@ pub const Parser = struct {
                 if (self.param_count == 0) self.param_count = 1;
                 const next = self.param_count;
                 self.param_count += 1;
-                if (self.param_count > MAX_PARAMS) {
-                    self.param_count = MAX_PARAMS;
-                    self.params_full = true;
-                } else if (byte == ':') {
+                if (byte == ':') {
                     self.subparam[next] = true;
                 }
+            } else {
+                self.params_full = true;
             }
             return .none;
         }
@@ -402,29 +404,36 @@ pub fn utf8Continuations(bytes: []const u8) bool {
     return true;
 }
 
-pub fn decodeUtf8(bytes: []const u8) u21 {
-    if (bytes.len == 0) return 0xFFFD;
-    return switch (bytes.len) {
-        2 => {
-            const b0: u21 = bytes[0] & 0x1F;
-            const b1: u21 = bytes[1] & 0x3F;
-            return (b0 << 6) | b1;
-        },
-        3 => {
-            const b0: u21 = bytes[0] & 0x0F;
-            const b1: u21 = bytes[1] & 0x3F;
-            const b2: u21 = bytes[2] & 0x3F;
-            return (b0 << 12) | (b1 << 6) | b2;
-        },
-        4 => {
-            const b0: u21 = bytes[0] & 0x07;
-            const b1: u21 = bytes[1] & 0x3F;
-            const b2: u21 = bytes[2] & 0x3F;
-            const b3: u21 = bytes[3] & 0x3F;
-            return (b0 << 18) | (b1 << 12) | (b2 << 6) | b3;
-        },
-        else => 0xFFFD,
+/// Decodes one complete UTF-8 sequence, rejecting overlong forms, surrogates
+/// and values above U+10FFFF.
+pub fn decodeUtf8Valid(bytes: []const u8) ?u21 {
+    if (bytes.len == 0) return null;
+    const b0 = bytes[0];
+    if (b0 < 0x80) return if (bytes.len == 1) b0 else null;
+    const expected: usize = switch (b0) {
+        0xC2...0xDF => 2,
+        0xE0...0xEF => 3,
+        0xF0...0xF4 => 4,
+        else => return null,
     };
+    if (bytes.len != expected) return null;
+    var i: usize = 1;
+    while (i < expected) : (i += 1) {
+        if (bytes[i] < 0x80 or bytes[i] > 0xBF) return null;
+    }
+    const cp: u21 = switch (expected) {
+        2 => (@as(u21, b0 & 0x1F) << 6) | @as(u21, bytes[1] & 0x3F),
+        3 => (@as(u21, b0 & 0x0F) << 12) | (@as(u21, bytes[1] & 0x3F) << 6) | @as(u21, bytes[2] & 0x3F),
+        4 => (@as(u21, b0 & 0x07) << 18) | (@as(u21, bytes[1] & 0x3F) << 12) | (@as(u21, bytes[2] & 0x3F) << 6) | @as(u21, bytes[3] & 0x3F),
+        else => return null,
+    };
+    if (expected == 3 and (cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF))) return null;
+    if (expected == 4 and (cp < 0x10000 or cp > 0x10FFFF)) return null;
+    return cp;
+}
+
+pub fn decodeUtf8(bytes: []const u8) u21 {
+    return decodeUtf8Valid(bytes) orelse 0xFFFD;
 }
 
 test "bulk CSI parameters match bytewise parsing across every split" {
@@ -529,4 +538,63 @@ test "cancelled and oversized APC payloads do not leak bytes" {
     _ = parser.feed(0x1a);
     try testing.expectEqual(State.ground, parser.state);
     try testing.expectEqual(Action.print, parser.feed('Y'));
+}
+
+test "parameters past MAX_PARAMS stay out of the last slot" {
+    const testing = @import("std").testing;
+    const input = "0;" ** 15 ++ "1;2m";
+    var slow = Parser{};
+    for ("\x1b[") |byte| _ = slow.feed(byte);
+    for (input) |byte| _ = slow.feed(byte);
+    try testing.expectEqual(@as(u8, MAX_PARAMS), slow.param_count);
+    try testing.expect(slow.params_full);
+    try testing.expectEqual(@as(u16, 1), slow.params[MAX_PARAMS - 1]);
+    var fast = Parser{};
+    for ("\x1b[") |byte| _ = fast.feed(byte);
+    _ = fast.feedCsiParams(input);
+    _ = fast.feed('m');
+    try testing.expectEqual(@as(u8, MAX_PARAMS), fast.param_count);
+    try testing.expect(fast.params_full);
+    try testing.expectEqual(@as(u16, 1), fast.params[MAX_PARAMS - 1]);
+}
+
+test "strict UTF-8 decoding rejects overlong, surrogate and out-of-range forms" {
+    const testing = @import("std").testing;
+    const invalid = [_][]const u8{
+        &.{0x80},                   &.{ 0xC0, 0x80 },          &.{ 0xC1, 0xBF },
+        &.{0xC3},                   &.{ 0xE0, 0x80, 0x80 },    &.{ 0xE0, 0x9F, 0xBF },
+        &.{ 0xED, 0xA0, 0x80 },     &.{ 0xED, 0xBF, 0xBF },    &.{ 0xE2, 0x82 },
+        &.{ 0xE2, 0x28, 0xA1 },     &.{ 0xE2, 0x82, 0x28 },    &.{ 0xF0, 0x80, 0x80, 0x80 },
+        &.{ 0xF0, 0x8F, 0xBF, 0xBF }, &.{ 0xF4, 0x90, 0x80, 0x80 }, &.{ 0xF5, 0x80, 0x80, 0x80 },
+        &.{ 0xF7, 0xBF, 0xBF, 0xBF }, &.{ 0xF8, 0x88, 0x80, 0x80 }, &.{0xFF},
+        &.{ 0xC2, 0x41 },           &.{ 0xC2, 0x80, 0x80 },
+    };
+    for (invalid) |bytes| try testing.expectEqual(@as(?u21, null), decodeUtf8Valid(bytes));
+    try testing.expectEqual(@as(?u21, 'A'), decodeUtf8Valid("A"));
+    try testing.expectEqual(@as(?u21, 0x80), decodeUtf8Valid("\xC2\x80"));
+    try testing.expectEqual(@as(?u21, 0x7FF), decodeUtf8Valid("\xDF\xBF"));
+    try testing.expectEqual(@as(?u21, 0x800), decodeUtf8Valid("\xE0\xA0\x80"));
+    try testing.expectEqual(@as(?u21, 0xD7FF), decodeUtf8Valid("\xED\x9F\xBF"));
+    try testing.expectEqual(@as(?u21, 0xE000), decodeUtf8Valid("\xEE\x80\x80"));
+    try testing.expectEqual(@as(?u21, 0xFFFF), decodeUtf8Valid("\xEF\xBF\xBF"));
+    try testing.expectEqual(@as(?u21, 0x10000), decodeUtf8Valid("\xF0\x90\x80\x80"));
+    try testing.expectEqual(@as(?u21, 0x10FFFF), decodeUtf8Valid("\xF4\x8F\xBF\xBF"));
+}
+
+test "every Unicode scalar value round-trips through strict UTF-8" {
+    const std = @import("std");
+    var buf: [4]u8 = undefined;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        if (cp >= 0xD800 and cp <= 0xDFFF) continue;
+        const len = std.unicode.utf8Encode(cp, &buf) catch return error.TestUnexpectedResult;
+        if (len == 1) {
+            if (buf[0] >= 0x80) return error.TestUnexpectedResult;
+        } else {
+            if (utf8SequenceLength(buf[0]) != @as(u8, @intCast(len))) return error.TestUnexpectedResult;
+            if (!utf8Continuations(buf[1..len])) return error.TestUnexpectedResult;
+        }
+        if ((decodeUtf8Valid(buf[0..len]) orelse 0) != cp) return error.TestUnexpectedResult;
+        if (decodeUtf8(buf[0..len]) != cp) return error.TestUnexpectedResult;
+    }
 }

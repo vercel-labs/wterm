@@ -11,7 +11,8 @@ else
 
 var next_row_id: u32 = 1;
 
-fn freshRowId() u32 {
+/// Returns a fresh nonzero row identity, or zero once identities are exhausted.
+pub fn freshRowId() u32 {
     if (next_row_id == 0) return 0;
     const id = next_row_id;
     next_row_id +%= 1;
@@ -333,9 +334,12 @@ pub const Grid = struct {
     /// logical row 0, the layout the host reads.
     pub fn normalize(self: *Grid) void {
         if (self.top_row == 0) return;
-        const len = @as(usize, self.rows) * self.stride;
-        const start = @as(usize, self.top_row) * self.stride;
-        std.mem.copyForwards(Cell, self.cells[0..len], self.cells[start .. start + len]);
+        var r: u16 = 0;
+        while (r < self.rows) : (r += 1) {
+            const dst = @as(usize, r) * self.stride;
+            const src = (@as(usize, self.top_row) + r) * self.stride;
+            @memcpy(self.cells[dst .. dst + self.cols], self.cells[src .. src + self.cols]);
+        }
         self.top_row = 0;
     }
 
