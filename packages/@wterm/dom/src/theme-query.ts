@@ -56,17 +56,32 @@ export class ThemeQueryScanner {
   private _oscNamed = true;
   private _oscColors = 0;
 
-  /** The theme colors the query sequences in `data` ask for, as a bit set. */
-  scan(data: string | Uint8Array): number {
+  /**
+   * The theme colors the query sequences in `data` ask for, as a bit set.
+   * Window size queries found along the way are appended to `windowQueries`.
+   */
+  scan(data: string | Uint8Array, windowQueries?: (14 | 16)[]): number {
     let colors = 0;
-    for (let i = 0; i < data.length; i++) {
+    let i = 0;
+    while (i < data.length) {
+      if (this._state === "ground") {
+        i =
+          typeof data === "string"
+            ? data.indexOf("\x1b", i)
+            : data.indexOf(ESC, i);
+        if (i < 0) break;
+        this._state = "escape";
+        i++;
+        continue;
+      }
       const byte = typeof data === "string" ? data.charCodeAt(i) : data[i];
-      colors |= this._step(byte);
+      colors |= this._step(byte, windowQueries);
+      i++;
     }
     return colors;
   }
 
-  private _step(byte: number): number {
+  private _step(byte: number, windowQueries?: (14 | 16)[]): number {
     switch (this._state) {
       case "ground":
         if (byte === ESC) this._state = "escape";
@@ -74,7 +89,7 @@ export class ThemeQueryScanner {
       case "escape":
         return this._escaped(byte);
       case "csi":
-        return this._csi(byte);
+        return this._csi(byte, windowQueries);
       case "osc":
         return this._osc(byte);
     }
@@ -110,19 +125,24 @@ export class ThemeQueryScanner {
     }
   }
 
-  private _csi(byte: number): number {
+  private _csi(byte: number, windowQueries?: (14 | 16)[]): number {
     if (byte === ESC) {
       this._state = "escape";
       return 0;
     }
     if (byte >= 0x40 && byte <= 0x7e) {
+      const ok = !this._csiIntermediate && !this._csiTooLong;
+      const plain = ok && this._csiPrivate === 0;
       const query =
+        ok &&
         this._csiPrivate === 0x3f &&
-        !this._csiIntermediate &&
-        !this._csiTooLong &&
         this._csiHead !== "" &&
         Number(this._csiHead) === 996 &&
         byte === 0x6e;
+      if (plain && windowQueries && byte === 0x74) {
+        if (this._csiHead === "14") windowQueries.push(14);
+        else if (this._csiHead === "16") windowQueries.push(16);
+      }
       this._state = "ground";
       return query ? THEME_BACKGROUND | THEME_SCHEME : 0;
     }

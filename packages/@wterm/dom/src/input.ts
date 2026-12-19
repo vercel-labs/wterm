@@ -1,7 +1,6 @@
 import type { TerminalCore } from "@wterm/core";
 import { InputAccessibility } from "./input-accessibility.js";
-import { isLinkActivationModifier } from "./hyperlink.js";
-import { markSelectionChanged } from "./selection-state.js";
+import { markSelectionChanged } from "./selection.js";
 import {
   encodeKittyKey,
   KITTY_REPORT_ALL,
@@ -125,8 +124,21 @@ function stripTouchSentinel(text: string, hadSentinel: boolean): string {
   return text;
 }
 
-function isMacPlatform(view: Window | null): boolean {
-  return (view?.navigator ?? navigator).platform.startsWith("Mac");
+function isMacPlatform(
+  view: Window | null,
+  nav: Navigator = navigator,
+): boolean {
+  return (view?.navigator ?? nav).platform.startsWith("Mac");
+}
+
+type ModifierEvent = Pick<KeyboardEvent, "ctrlKey" | "metaKey">;
+
+/** Whether a link opens with the platform's activation modifier. */
+export function isLinkActivationModifier(
+  event: ModifierEvent,
+  nav: Navigator = navigator,
+): boolean {
+  return isMacPlatform(null, nav) ? event.metaKey : event.ctrlKey;
 }
 
 function isAltGraphTextInput(
@@ -1069,7 +1081,7 @@ export class InputHandler {
       kind === "press" &&
       isLinkActivationModifier(
         event,
-        this.element.ownerDocument.defaultView?.navigator ?? navigator,
+        this.element.ownerDocument.defaultView?.navigator,
       ) &&
       event.target instanceof Element &&
       event.target.closest(".term-link")
