@@ -7,6 +7,15 @@ export interface RowInfo {
   clipped: boolean;
   metadata: TerminalRowMetadata | null;
 }
+type BulkRowCore = TerminalCore & {
+  readRowText?(
+    history: boolean,
+    index: number,
+    startCol: number,
+    endCol: number,
+    trimTrailing: boolean,
+  ): string | null;
+};
 /** Retained rows: scrollback history plus the live grid. */
 export function retainedRowCount(core: TerminalCore): number {
   return core.getScrollbackCount() + core.getRows();
@@ -39,6 +48,24 @@ export function rowInfo(
     clipped: false,
     metadata: core.getRowMetadata?.(row - history) ?? null,
   };
+}
+/** Read a retained row range through the core's bulk text path when provided. */
+export function readBulkRowText(
+  core: TerminalCore,
+  info: RowInfo,
+  startCol: number,
+  endCol: number,
+  trimTrailing: boolean,
+): string | null {
+  return (
+    (core as BulkRowCore).readRowText?.(
+      info.history,
+      info.index,
+      startCol,
+      endCol,
+      trimTrailing,
+    ) ?? null
+  );
 }
 /** Read a cell from a row resolved by rowInfo. */
 export function readCell(core: TerminalCore, info: RowInfo, col: number) {
@@ -87,6 +114,8 @@ export function extractRowText(
   trimTrailing: boolean,
   info = rowInfo(core, history, row, endCol),
 ): string {
+  const bulk = readBulkRowText(core, info, startCol, endCol, trimTrailing);
+  if (bulk !== null && !info.clipped) return bulk;
   const fromHistory = info.history;
   const rowIndex = info.index;
   const clipped = info.clipped;
