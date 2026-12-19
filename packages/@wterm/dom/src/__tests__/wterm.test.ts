@@ -913,6 +913,65 @@ describe("WTerm", () => {
   });
 
   describe("resize", () => {
+    it.each([
+      { cell: 6.15, scale: 0.5, host: 768.75, cols: 125 },
+      { cell: 8.4375, scale: 0.5, host: 800, cols: 94 },
+      { cell: 9.609375, scale: 0.5, host: 800, cols: 83 },
+      { cell: 9.609375, scale: 1.00004, host: 768.75, cols: 80 },
+      { cell: 9.609375, scale: 1, host: 1201.171875, cols: 125 },
+    ])(
+      "fits scaled cells of $cell px at scale($scale)",
+      async ({ cell, scale, host, cols }) => {
+        let width = host;
+        const layout = (node: Element) => ({
+          width: node === element ? width : node.textContent === "W" ? cell : 8,
+          height: node === element ? 400 : 17,
+        });
+        const style = getComputedStyle(element);
+        vi.spyOn(globalThis, "getComputedStyle").mockImplementation((node) => {
+          const size = layout(node);
+          return {
+            ...style,
+            width: `${Number(size.width.toPrecision(6))}px`,
+            height: `${size.height}px`,
+            paddingTop: "0px",
+            paddingBottom: "0px",
+          } as CSSStyleDeclaration;
+        });
+        vi.spyOn(
+          HTMLElement.prototype,
+          "getBoundingClientRect",
+        ).mockImplementation(function (this: HTMLElement) {
+          const size = layout(this);
+          return {
+            width: size.width * scale,
+            height: size.height * scale,
+          } as DOMRect;
+        });
+
+        const term = new WTerm(element);
+        await term.init();
+        expect(element.style.getPropertyValue("--term-cell-width")).toBe(
+          `${cell}px`,
+        );
+        expect(element.style.getPropertyValue("--term-row-height")).toBe(
+          "17px",
+        );
+        expect(element.style.getPropertyValue("--term-block-spacing")).toBe(
+          `${cell - 8}px`,
+        );
+        expect([term.cols, term.rows]).toEqual([cols, 23]);
+        for (const count of [80, 125]) {
+          width = count * cell;
+          term.fit();
+          expect([term.cols, term.rows]).toEqual([count, 23]);
+          width -= 1 / 64;
+          term.fit();
+          expect([term.cols, term.rows]).toEqual([count - 1, 23]);
+        }
+      },
+    );
+
     it("keeps fractional CSS row heights during initialization", async () => {
       vi.spyOn(
         HTMLElement.prototype,
@@ -2731,7 +2790,7 @@ describe("visual viewport", () => {
     scale: number;
   };
 
-  beforeEach(() => {
+  beforeEach(({ onTestFinished }) => {
     vi.mocked(MockedWasmBridge.load).mockResolvedValue(createMockBridge());
     element = document.createElement("div");
     document.body.appendChild(element);
@@ -2751,16 +2810,19 @@ describe("visual viewport", () => {
       offsetTop: 0,
       scale: 1,
     });
-    vi.stubGlobal("visualViewport", viewport);
-    Object.defineProperty(window, "innerHeight", {
-      value: 424,
-      configurable: true,
-    });
-    Object.defineProperty(window, "visualViewport", {
-      value: viewport,
-      configurable: true,
-    });
-    vi.stubGlobal(
+    // unstubAllGlobals would also remove the shared getComputedStyle stub.
+    function stub(target: object, name: string, value: unknown) {
+      const previous = Object.getOwnPropertyDescriptor(target, name);
+      Object.defineProperty(target, name, { value, configurable: true });
+      onTestFinished(() => {
+        if (previous) Object.defineProperty(target, name, previous);
+        else Reflect.deleteProperty(target, name);
+      });
+    }
+    stub(window, "innerHeight", 424);
+    stub(window, "visualViewport", viewport);
+    stub(
+      globalThis,
       "ResizeObserver",
       class {
         constructor(cb: ResizeObserverCallback) {
@@ -2775,18 +2837,17 @@ describe("visual viewport", () => {
 
   afterEach(() => {
     element.remove();
-    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  async function mount() {
+  async function mount(charWidth = 10, rowHeight = 20) {
     const term = new WTerm(element);
     vi.spyOn(
       term as unknown as { _measureCharSize(): unknown },
       "_measureCharSize",
     ).mockReturnValue({
-      charWidth: 10,
-      rowHeight: 20,
+      charWidth,
+      rowHeight,
     });
     await term.init();
     observerCallback!(
@@ -2837,6 +2898,23 @@ describe("visual viewport", () => {
     vi.mocked(MockedWasmBridge.load).mockResolvedValue(bridge);
     return { bridge, context };
   }
+
+  it("fits exact decimal cells on resize without rounding up partial cells", async () => {
+    const term = await mount(6.15, 16.1);
+    for (const inset of [0, 1 / 60, 0]) {
+      observerCallback!(
+        [
+          {
+            target: element,
+            contentRect: { width: 768.75 - inset, height: 402.5 - inset },
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver,
+      );
+      expect([term.cols, term.rows]).toEqual(inset ? [124, 24] : [125, 25]);
+    }
+    term.destroy();
+  });
 
   it("drops rows the keyboard covers and restores them when it closes", async () => {
     const term = await mount();
