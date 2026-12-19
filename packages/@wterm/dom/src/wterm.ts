@@ -66,6 +66,7 @@ interface RenderFrame {
   viewportScrollTop: number;
   clientHeight: number;
   maxScrollTop: number;
+  paddingTop: number;
   rowHeight: number;
   scrollbackCount: number;
   discardedCount: number | undefined;
@@ -1403,7 +1404,7 @@ export class WTerm {
           if (phase === "render") terminal._renderFrame(frame);
           else if (phase === "measure") terminal._measureRenderScroll(frame);
           else if (phase === "scroll") terminal._scrollRender(frame);
-          else terminal._finishRender();
+          else terminal._finishRender(frame);
         } catch (error) {
           frames.delete(terminal);
           queueMicrotask(() => {
@@ -1508,7 +1509,7 @@ export class WTerm {
     this._renderFrame(frame);
     this._measureRenderScroll(frame);
     this._scrollRender(frame);
-    this._finishRender();
+    this._finishRender(frame);
   }
 
   private _readRender(): RenderFrame | null {
@@ -1533,9 +1534,8 @@ export class WTerm {
     this._pinnedToBottom =
       this.element.scrollHeight - viewportScrollTop - clientHeight < 5;
     const style = getComputedStyle(this.element);
-    const padding =
-      (parseFloat(style.paddingTop) || 0) +
-      (parseFloat(style.paddingBottom) || 0);
+    const paddingTop = parseFloat(style.paddingTop) || 0;
+    const padding = paddingTop + (parseFloat(style.paddingBottom) || 0);
     const scrollbackCount = this.bridge.getScrollbackCount();
     const discardedCount = this.bridge.getScrollbackDiscardedCount?.();
     const discardedDelta =
@@ -1567,6 +1567,7 @@ export class WTerm {
             this._historySelection.statusHeight,
         ) - clientHeight,
       ),
+      paddingTop,
       rowHeight,
       scrollbackCount,
       discardedCount,
@@ -1587,7 +1588,9 @@ export class WTerm {
             (frame.scrollbackCount + this.rows) * frame.rowHeight -
               frame.clientHeight,
           )
-        : frame.scrollTop,
+        : this.renderer.hasImageFlow
+          ? frame.scrollTop
+          : Math.min(frame.scrollTop, frame.maxScrollTop),
       clientHeight: frame.clientHeight,
       rowHeight: frame.rowHeight,
       scrollbackDiscardedCount: frame.discardedCount,
@@ -1603,6 +1606,14 @@ export class WTerm {
     const hasScrollback =
       frame.scrollbackCount > 0 || this.renderer.hasImageFlow;
     this.element.classList.toggle("has-scrollback", hasScrollback);
+    this.input?.clampInputPosition(this._inputContentBottom(frame));
+  }
+
+  private _inputContentBottom(frame: RenderFrame): number | undefined {
+    if (this.renderer?.hasImageFlow) return undefined;
+    return (
+      frame.paddingTop + (frame.scrollbackCount + this.rows) * frame.rowHeight
+    );
   }
 
   private _measureRenderScroll(frame: RenderFrame): void {
@@ -1625,7 +1636,7 @@ export class WTerm {
     }
   }
 
-  private _finishRender(): void {
+  private _finishRender(frame: RenderFrame): void {
     if (
       !this.bridge ||
       !this.renderer ||
@@ -1633,7 +1644,7 @@ export class WTerm {
       this._synchronizedOutputState === "held"
     )
       return;
-    this.input?.syncInputPosition();
+    this.input?.syncInputPosition(this._inputContentBottom(frame));
     if (this._searchReveal) {
       this._searchReveal = false;
       const match = this._search.matches[this.getSearchState().activeIndex];
