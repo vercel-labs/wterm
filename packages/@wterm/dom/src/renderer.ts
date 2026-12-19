@@ -212,15 +212,52 @@ function cellSpanPart(className: string, style: string, text: string): RowPart {
   };
 }
 
+const LINK_HREF_CACHE = new Map<string, string | null>();
+
 function safeLinkHref(uri: string | undefined): string | undefined {
   if (!uri) return undefined;
+  const cached = LINK_HREF_CACHE.get(uri);
+  if (cached !== undefined) return cached ?? undefined;
+  let href: string | null = null;
   try {
     const url = new URL(uri);
-    return url.protocol === "http:" || url.protocol === "https:"
-      ? url.href
-      : undefined;
+    if (url.protocol === "http:" || url.protocol === "https:") href = url.href;
   } catch {
-    return undefined;
+    href = null;
+  }
+  if (LINK_HREF_CACHE.size >= 256) LINK_HREF_CACHE.clear();
+  LINK_HREF_CACHE.set(uri, href);
+  return href ?? undefined;
+}
+
+let paletteContext: CanvasRenderingContext2D | null | undefined;
+
+function readCssColor(color: string): number {
+  const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+  if (rgb)
+    return (
+      (Math.round(Number(rgb[1])) << 16) |
+      (Math.round(Number(rgb[2])) << 8) |
+      Math.round(Number(rgb[3]))
+    );
+  if (paletteContext === undefined) {
+    try {
+      paletteContext = document
+        .createElement("canvas")
+        .getContext("2d", { willReadFrequently: true });
+    } catch {
+      paletteContext = null;
+    }
+  }
+  if (!paletteContext) return 0;
+  try {
+    paletteContext.clearRect(0, 0, 1, 1);
+    paletteContext.fillStyle = color;
+    paletteContext.fillRect(0, 0, 1, 1);
+    const [r, g, b] = paletteContext.getImageData(0, 0, 1, 1).data;
+    return (r << 16) | (g << 8) | b;
+  } catch {
+    return 0;
   }
 }
 
@@ -400,6 +437,7 @@ export class Renderer {
   private _scrollbackGapSpacers: HTMLDivElement[] = [];
   private _renderedScrollbackCount = -1;
   private _renderedDiscardedCount = -1;
+  private scrollbackHistoryValid = false;
   private _scrollbackTopSpacer: HTMLDivElement | null = null;
   private _scrollbackBottomSpacer: HTMLDivElement | null = null;
   private graphics: GraphicsLayer;
@@ -489,6 +527,7 @@ export class Renderer {
     this._scrollbackGapSpacers = [];
     this._renderedScrollbackCount = -1;
     this._renderedDiscardedCount = -1;
+    this.scrollbackHistoryValid = false;
     this.cellEnabled = false;
     this.cellRowHeight = 0;
     this.cellCharWidth = 0;
@@ -668,7 +707,7 @@ export class Renderer {
     const content: RenderedRowText = {
       text: "",
       specialCells: [],
-      metadata: null,
+      metadata: undefined,
     };
     const recordText = (text: string, col: number, width = 1, omit = false) => {
       const start = content.text.length;
@@ -1222,6 +1261,25 @@ export class Renderer {
       hasDiscardedCount &&
       scrollbackCount === this._renderedScrollbackCount &&
       discardedCount === this._renderedDiscardedCount;
+    const prevTotal =
+      this._renderedDiscardedCount + this._renderedScrollbackCount;
+    const total = discardedCount + scrollbackCount;
+    if (
+      !hasDiscardedCount ||
+      this.colorsChanged ||
+      discardedCount < this._renderedDiscardedCount ||
+      total < prevTotal
+    )
+      this.scrollbackHistoryValid = false;
+    const appendedOnly =
+      hasDiscardedCount &&
+      this._renderedScrollbackCount >= 0 &&
+      discardedCount >= this._renderedDiscardedCount &&
+      total > prevTotal;
+    const reuseHistory =
+      this.scrollbackHistoryValid &&
+      !this.colorsChanged &&
+      (this.painted || appendedOnly);
     // Keep the existing overscan window until the viewport approaches its edge.
     const first = (this._scrollbackKeys[0] ?? Infinity) - discardedCount;
     const last =
@@ -1312,7 +1370,7 @@ export class Renderer {
         rowEl = document.createElement("div");
         rowEl.className = "term-row term-scrollback-row";
         this._updateScrollbackRow(core, offset, rowEl);
-      } else if (!contentUnchanged) {
+      } else if (!reuseHistory) {
         this._updateScrollbackRow(core, offset, rowEl);
       }
 
@@ -1329,6 +1387,7 @@ export class Renderer {
     this._scrollbackKeys = keys;
     this._renderedScrollbackCount = scrollbackCount;
     this._renderedDiscardedCount = discardedCount;
+    this.scrollbackHistoryValid = hasDiscardedCount;
     this._scrollbackRowHeight = rowHeight;
 
     if (this._scrollbackTopSpacer) {
@@ -1373,6 +1432,17 @@ export class Renderer {
     for (let row = 0; row < previous.length; row++)
       oldRows.set(previous[row], row);
     const sources = ids.map((id) => oldRows.get(id) ?? -1);
+    let shift = 0;
+    if (this.rows > 1 && sources[0] > 0) {
+      const candidate = sources[0];
+      let monotonic = candidate < this.rows;
+      for (let row = 0; monotonic && row < this.rows; row++)
+        monotonic =
+          row < this.rows - candidate
+            ? sources[row] === row + candidate
+            : sources[row] === -1;
+      if (monotonic) shift = candidate;
+    }
     const retained = new Set(sources);
     const available = this.rowEls
       .map((_, row) => row)
@@ -1408,18 +1478,29 @@ export class Renderer {
     }
 
     if (this.cellPixels && this.cellBandUsed.some(Boolean)) {
-      const pixels = this.cellPixels.slice();
       const bandSize = this.cellImage!.width * this.cellRowHeight;
-      for (let row = 0; row < this.rows; row++) {
-        const start = sources[row] * bandSize;
-        this.cellPixels.set(
-          pixels.subarray(start, start + bandSize),
-          row * bandSize,
-        );
+      if (shift > 0) {
+        const end = this.rows * bandSize;
+        this.cellPixels.copyWithin(0, shift * bandSize, end);
+        this.cellPixels.fill(0, (this.rows - shift) * bandSize, end);
+        this.cellDirtyMin = 0;
+        this.cellDirtyMax = this.rows - 1;
+      } else {
+        const pixels = this.cellPixels.slice();
+        for (let row = 0; row < this.rows; row++) {
+          const start = sources[row] * bandSize;
+          this.cellPixels.set(
+            pixels.subarray(start, start + bandSize),
+            row * bandSize,
+          );
+        }
+        this.cellContext!.putImageData(this.cellImage!, 0, 0);
       }
-      this.cellContext!.putImageData(this.cellImage!, 0, 0);
     }
-    this.cellBandUsed = sources.map((source) => this.cellBandUsed[source]);
+    const previousBandUsed = this.cellBandUsed;
+    this.cellBandUsed = sources.map((source, row) =>
+      shift > 0 && row >= this.rows - shift ? false : previousBandUsed[source],
+    );
     return fresh;
   }
 
@@ -1504,6 +1585,7 @@ export class Renderer {
       const hadCursor = r === this.prevCursorRow && needsCursorUpdate;
       const hasCursor = r === cursor.row;
 
+      let rebuilt = false;
       if (isDirty || hadCursor || (hasCursor && needsCursorUpdate)) {
         const cCol = hasCursor && cursorVisible ? cursor.col : -1;
         this._buildRowContent(
@@ -1513,9 +1595,10 @@ export class Renderer {
           cCol,
           r,
         );
+        rebuilt = true;
       }
       const content = this.rowText.get(this.rowEls[r]);
-      if (content) {
+      if (content && (rebuilt || content.metadata === undefined)) {
         const metadata = core.getRowMetadata?.(r);
         content.metadata = metadata ? { ...metadata } : null;
       }
@@ -1697,6 +1780,7 @@ export class Renderer {
   /** Re-read indexed colors in live and retained rows without rebuilding the grid. */
   invalidateColors(): void {
     this.colorsChanged = true;
+    this.scrollbackHistoryValid = false;
     this.gpuFont = null;
   }
 
@@ -1932,8 +2016,7 @@ export class Renderer {
     this.colorHost.appendChild(probe);
     const read = (name: string, fallback: string) => {
       probe.style.color = `var(${name}, ${fallback})`;
-      const m = getComputedStyle(probe).color.match(/\d+(\.\d+)?/g);
-      return m ? (Number(m[0]) << 16) | (Number(m[1]) << 8) | Number(m[2]) : 0;
+      return readCssColor(getComputedStyle(probe).color);
     };
     const palette = {
       // Application overrides win over the theme, as in the CSS.

@@ -13,7 +13,7 @@ export interface RenderedRowText {
     width: number;
     omit: boolean;
   }[];
-  metadata: TerminalRowMetadata | null;
+  metadata: TerminalRowMetadata | null | undefined;
 }
 
 export interface SelectedRow {
