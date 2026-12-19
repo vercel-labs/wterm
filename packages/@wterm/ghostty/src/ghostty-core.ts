@@ -16,8 +16,10 @@ import type {
 } from "@wterm/core";
 import {
   type GhosttyWasm,
+  type WasmCellData,
   loadGhosttyWasm,
-  parseCell,
+  isBlankCellBytes,
+  parseCellInto,
   writeString as wasmWriteString,
   writeBytes as wasmWriteBytes,
   allocBuffer,
@@ -74,6 +76,59 @@ void _FLAG_SANITY_CHECK;
 
 function packRgb(r: number, g: number, b: number): number {
   return (r << 16) | (g << 8) | b;
+}
+
+function hashRowWords(
+  words: Uint32Array,
+  start: number,
+  count: number,
+): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < count; i++) {
+    h = Math.imul(h ^ words[start + i], 0x01000193);
+  }
+  return h;
+}
+
+function hashRowBytes(bytes: Uint8Array, start: number, count: number): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < count; i += 4) {
+    const word =
+      bytes[start + i] |
+      (bytes[start + i + 1] << 8) |
+      (bytes[start + i + 2] << 16) |
+      (bytes[start + i + 3] << 24);
+    h = Math.imul(h ^ word, 0x01000193);
+  }
+  return h;
+}
+
+function finalizeRowHash(h: number, aux: string | null): number {
+  if (aux !== null) {
+    h = Math.imul(h ^ aux.length, 0x01000193);
+    for (let i = 0; i < aux.length; i++) {
+      h = Math.imul(h ^ aux.charCodeAt(i), 0x01000193);
+    }
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function isBetterRowShift(
+  matches: number,
+  shift: number,
+  bestMatches: number,
+  bestShift: number,
+): boolean {
+  if (matches !== bestMatches) return matches > bestMatches;
+  if (bestShift === 0) return false;
+  const dist = shift < 0 ? -shift : shift;
+  const bestDist = bestShift < 0 ? -bestShift : bestShift;
+  return dist < bestDist || (dist === bestDist && shift > bestShift);
 }
 
 const BLANK_CELL: CellData = {
@@ -159,9 +214,55 @@ export class GhosttyCore implements TerminalCore {
   private _viewportBufPtr = 0;
   private _viewportBufSize = 0;
   private _viewportView: DataView | null = null;
+  private _viewportBytes: Uint8Array | null = null;
+  private _viewportWords: Uint32Array | null = null;
   private _viewportStale = true;
   private _cols = 0;
   private _rows = 0;
+
+  // Reusable scratch buffer for zero-allocation internal cell decoding.
+  private _parsedCell: WasmCellData = {
+    codepoint: 0,
+    fgR: 0,
+    fgG: 0,
+    fgB: 0,
+    bgR: 0,
+    bgG: 0,
+    bgB: 0,
+    flags: 0,
+    width: 0,
+    colorFlags: 0,
+    hasGrapheme: false,
+    hasHyperlink: false,
+    spacerHead: false,
+  };
+  private readonly _textDecoder = new TextDecoder();
+
+  // Live row identity & content-dirty tracking relative to the last clearDirty().
+  private _nextRowId = 0;
+  private _rowTrackingStale = true;
+  private _baselineValid = false;
+  private _baselineDirty = true;
+  private _baselineCols = 0;
+  private _baselineRows = 0;
+  private _baselineAltScreen = false;
+  private _baselineScrollTotal = 0;
+  private _baselineBytes = new Uint8Array(0);
+  private _baselineWords = new Uint32Array(0);
+  private _baselineRowIds = new Uint32Array(0);
+  private _baselineRowHasAux = new Uint8Array(0);
+  private _nextBaselineRowHasAux = new Uint8Array(0);
+  private _baselineRowAux: (string | null)[] = [];
+  private _nextBaselineRowAux: (string | null)[] = [];
+  private _currentRowIds = new Uint32Array(0);
+  private _currentRowContentDirty = new Uint8Array(0);
+  private _currentSourceRow = new Int32Array(0);
+  private _currentRowAux: (string | null)[] = [];
+  private _sameInPlace = new Uint8Array(0);
+  private _currentRowHashes = new Uint32Array(0);
+  private _baselineRowHashes = new Uint32Array(0);
+  private _baselineHashNext = new Int32Array(0);
+  private _shiftCounts = new Int32Array(0);
 
   // One decoded scrollback row, reused across the per-column reads the
   // renderer does for that row.
@@ -249,6 +350,7 @@ export class GhosttyCore implements TerminalCore {
     this._hyperlinkBufSize = HYPERLINK_BUFFER_BYTES;
     this._hyperlinkBufPtr = allocBuffer(this.wasm, HYPERLINK_BUFFER_BYTES);
     this._allocViewportBuffer();
+    this._resetRowTracking();
     this._invalidate();
   }
 
@@ -258,6 +360,7 @@ export class GhosttyCore implements TerminalCore {
     this._rows = rows;
     this.wasm.exports.resize(this.termPtr, cols, rows);
     this._allocViewportBuffer();
+    this._resetRowTracking();
     this._invalidate();
   }
 
@@ -332,62 +435,72 @@ export class GhosttyCore implements TerminalCore {
     return this._readRowMetadata(this.wasm.exports.get_row_wraps, row);
   }
 
+  getRowId(row: number): number | null {
+    if (
+      this._disposed ||
+      this.termPtr === 0 ||
+      !Number.isInteger(row) ||
+      row < 0 ||
+      row >= this._rows
+    )
+      return null;
+    this._ensureViewport();
+    this._ensureRowTracking();
+    const id = this._currentRowIds[row];
+    return id === 0 ? null : id;
+  }
+
+  isRowContentDirty(row: number): boolean {
+    if (
+      this._disposed ||
+      this.termPtr === 0 ||
+      !Number.isInteger(row) ||
+      row < 0 ||
+      row >= this._rows
+    )
+      return false;
+    this._ensureViewport();
+    this._ensureRowTracking();
+    return this._currentRowContentDirty[row] !== 0;
+  }
+
   getCell(row: number, col: number): CellData {
-    if (this._disposed || this.termPtr === 0) return BLANK_CELL;
+    if (
+      this._disposed ||
+      this.termPtr === 0 ||
+      !(row >= 0 && row < this._rows && col >= 0 && col < this._cols)
+    )
+      return BLANK_CELL;
     this._ensureViewport();
     const view = this._viewportView;
     if (!view) return BLANK_CELL;
 
-    const idx = row * this._cols + col;
-    const byteOffset = idx * this._cellBytes;
+    const byteOffset = (row * this._cols + col) * this._cellBytes;
     if (byteOffset + this._cellBytes > this._viewportBufSize) return BLANK_CELL;
 
-    const cell = parseCell(view, byteOffset, this._cellBytes);
-    // A continuation cell carries no content of its own, so the blank test
-    // matches it. Returning BLANK_CELL would hide the width the renderer
-    // needs to skip it.
-    if (
-      cell.codepoint === 0 &&
-      cell.flags === 0 &&
-      cell.colorFlags === 0 &&
-      !cell.hasHyperlink &&
-      !cell.spacerHead &&
-      cell.width !== 0
-    )
-      return BLANK_CELL;
-
-    const result: CellData = {
-      char: cell.codepoint || 32,
-      fg: DEFAULT_COLOR,
-      bg: DEFAULT_COLOR,
-      flags: cell.flags,
-      width: cell.width,
-    };
-    if (cell.underlineStyle !== undefined)
-      result.underlineStyle = cell.underlineStyle;
-    if (cell.underlineRgb !== undefined)
-      result.underlineRgb = cell.underlineRgb;
-    if (cell.hasGrapheme) result.chars = this._readGrapheme(row, col);
-    if (cell.spacerHead) result.spacerHead = true;
-    if (cell.hasHyperlink)
-      Object.assign(result, this._readHyperlink(row, col, false));
-    if (cell.colorFlags & 1)
-      result.fgRgb = packRgb(cell.fgR, cell.fgG, cell.fgB);
-    if (cell.colorFlags & 2)
-      result.bgRgb = packRgb(cell.bgR, cell.bgG, cell.bgB);
-    return result;
+    return this._decodeCell(view, byteOffset, row, col, false);
   }
 
   isDirtyRow(row: number): boolean {
-    if (this._disposed || this.termPtr === 0) return false;
+    if (
+      this._disposed ||
+      this.termPtr === 0 ||
+      !Number.isInteger(row) ||
+      row < 0 ||
+      row >= this._rows
+    )
+      return false;
     this._ensureViewport();
-    return this.wasm.exports.is_dirty_row(this.termPtr, row) !== 0;
+    return (this.wasm.exports.is_dirty_row?.(this.termPtr, row) ?? 0) !== 0;
   }
 
   clearDirty(): void {
     if (this._disposed || this.termPtr === 0) return;
-    this.wasm.exports.clear_dirty(this.termPtr);
-    this._viewportStale = true;
+    this._ensureViewport();
+    this._ensureRowTracking();
+    this._commitRowBaseline();
+    this.wasm.exports.clear_dirty?.(this.termPtr);
+    this._rowTrackingStale = false;
   }
 
   getCols(): number {
@@ -687,10 +800,13 @@ export class GhosttyCore implements TerminalCore {
         0;
     this._viewportBufSize = this._scrollbackBufSize = this._graphicsBufSize = 0;
     this._viewportView = this._scrollbackView = null;
+    this._viewportBytes = null;
+    this._viewportWords = null;
     this._scrollbackOffset = -1;
     this._scrollbackLen = 0;
     this._viewportStale = true;
     this._graphicsState = null;
+    this._resetRowTracking();
   }
 
   // -- Side outputs --
@@ -798,33 +914,12 @@ export class GhosttyCore implements TerminalCore {
   }
 
   getScrollbackCell(offset: number, col: number): CellData {
-    if (this._disposed || this.termPtr === 0) return BLANK_CELL;
+    if (this._disposed || this.termPtr === 0 || !(col >= 0)) return BLANK_CELL;
     const len = this._ensureScrollbackLine(offset);
     const view = this._scrollbackView;
     if (!view || col >= len) return BLANK_CELL;
 
-    const cell = parseCell(view, col * this._cellBytes, this._cellBytes);
-    const result: CellData = {
-      char: cell.codepoint || 32,
-      fg: DEFAULT_COLOR,
-      bg: DEFAULT_COLOR,
-      flags: cell.flags,
-      width: cell.width,
-    };
-    if (cell.underlineStyle !== undefined)
-      result.underlineStyle = cell.underlineStyle;
-    if (cell.underlineRgb !== undefined)
-      result.underlineRgb = cell.underlineRgb;
-    if (cell.hasGrapheme)
-      result.chars = this._readScrollbackGrapheme(offset, col);
-    if (cell.spacerHead) result.spacerHead = true;
-    if (cell.hasHyperlink)
-      Object.assign(result, this._readHyperlink(offset, col, true));
-    if (cell.colorFlags & 1)
-      result.fgRgb = packRgb(cell.fgR, cell.fgG, cell.fgB);
-    if (cell.colorFlags & 2)
-      result.bgRgb = packRgb(cell.bgR, cell.bgG, cell.bgB);
-    return result;
+    return this._decodeCell(view, col * this._cellBytes, offset, col, true);
   }
 
   getScrollbackLineLen(offset: number): number {
@@ -911,14 +1006,540 @@ export class GhosttyCore implements TerminalCore {
       const view = new DataView(this.wasm.exports.memory.buffer, ptr, bytes);
       values.forEach((value, index) => view.setUint32(index * 4, value, true));
       apply(this.termPtr, ptr, options?.quiet ? 1 : 0);
+      this._resetRowTracking();
       this._invalidate();
     } finally {
       freeBuffer(this.wasm, ptr, bytes);
     }
   }
 
+  private _decodeCell(
+    view: DataView,
+    byteOffset: number,
+    rowOrOffset: number,
+    col: number,
+    scrollback: boolean,
+  ): CellData {
+    if (isBlankCellBytes(view, byteOffset, this._cellBytes)) return BLANK_CELL;
+
+    const cell = parseCellInto(
+      view,
+      byteOffset,
+      this._parsedCell,
+      this._cellBytes,
+    );
+    const result: CellData = {
+      char: cell.codepoint || 32,
+      fg: DEFAULT_COLOR,
+      bg: DEFAULT_COLOR,
+      flags: cell.flags,
+      width: cell.width,
+    };
+    if (cell.underlineStyle !== undefined)
+      result.underlineStyle = cell.underlineStyle;
+    if (cell.underlineRgb !== undefined)
+      result.underlineRgb = cell.underlineRgb;
+    if (cell.hasGrapheme) {
+      result.chars = scrollback
+        ? this._readScrollbackGrapheme(rowOrOffset, col)
+        : this._readGrapheme(rowOrOffset, col);
+    }
+    if (cell.spacerHead) result.spacerHead = true;
+    if (cell.hasHyperlink)
+      Object.assign(result, this._readHyperlink(rowOrOffset, col, scrollback));
+    if (cell.colorFlags & 1)
+      result.fgRgb = packRgb(cell.fgR, cell.fgG, cell.fgB);
+    if (cell.colorFlags & 2)
+      result.bgRgb = packRgb(cell.bgR, cell.bgG, cell.bgB);
+    return result;
+  }
+
+  private _allocRowId(): number {
+    const next = (this._nextRowId + 1) >>> 0;
+    this._nextRowId = next === 0 ? 1 : next;
+    return this._nextRowId;
+  }
+
+  private _resetRowTracking(): void {
+    this._baselineValid = false;
+    this._baselineDirty = true;
+    this._baselineCols = 0;
+    this._baselineRows = 0;
+    this._baselineAltScreen = false;
+    this._baselineScrollTotal = 0;
+    this._rowTrackingStale = true;
+    this._baselineRowAux.fill(null);
+    this._nextBaselineRowAux.fill(null);
+    this._currentRowAux.fill(null);
+  }
+
+  private _ensureRowTrackingBuffers(rows: number, viewportSize: number): void {
+    if (this._currentRowIds.length < rows) {
+      this._currentRowIds = new Uint32Array(rows);
+      this._currentRowContentDirty = new Uint8Array(rows);
+      this._currentSourceRow = new Int32Array(rows);
+      this._baselineRowIds = new Uint32Array(rows);
+      this._baselineRowHasAux = new Uint8Array(rows);
+      this._nextBaselineRowHasAux = new Uint8Array(rows);
+      this._sameInPlace = new Uint8Array(rows);
+      this._currentRowHashes = new Uint32Array(rows);
+      this._baselineRowHashes = new Uint32Array(rows);
+      this._baselineHashNext = new Int32Array(rows);
+      this._shiftCounts = new Int32Array(rows * 2);
+    }
+    if (this._baselineBytes.length < viewportSize) {
+      this._baselineBytes = new Uint8Array(viewportSize);
+      this._baselineWords = new Uint32Array(
+        this._baselineBytes.buffer,
+        0,
+        viewportSize >>> 2,
+      );
+    }
+    if (this._currentRowAux.length !== rows) {
+      this._currentRowAux = new Array<string | null>(rows).fill(null);
+      this._baselineRowAux = new Array<string | null>(rows).fill(null);
+      this._nextBaselineRowAux = new Array<string | null>(rows).fill(null);
+    }
+  }
+
+  private _getScrollTotal(): number {
+    const count = this.wasm.exports.get_scrollback_count?.(this.termPtr) ?? 0;
+    const discarded =
+      this.wasm.exports.get_scrollback_discarded_count?.(this.termPtr) ?? 0;
+    return count + discarded;
+  }
+
+  private _getViewportBytes(): Uint8Array {
+    const buf = this.wasm.exports.memory.buffer;
+    if (this._viewportBytes?.buffer !== buf) {
+      this._viewportBytes = new Uint8Array(
+        buf,
+        this._viewportBufPtr,
+        this._viewportBufSize,
+      );
+      this._viewportWords =
+        (this._viewportBufPtr & 3) === 0
+          ? new Uint32Array(
+              buf,
+              this._viewportBufPtr,
+              this._viewportBufSize >>> 2,
+            )
+          : null;
+    }
+    return this._viewportBytes;
+  }
+
+  private _rowBytesEqual(
+    currentRow: number,
+    baselineRow: number,
+    rowBytes: number,
+  ): boolean {
+    const currentBytes = this._getViewportBytes();
+    const currentWords = this._viewportWords;
+    if (currentWords) {
+      const rowWords = rowBytes >>> 2;
+      const curStart = currentRow * rowWords;
+      const baseStart = baselineRow * rowWords;
+      const baselineWords = this._baselineWords;
+      for (let i = 0; i < rowWords; i++) {
+        if (currentWords[curStart + i] !== baselineWords[baseStart + i])
+          return false;
+      }
+      return true;
+    }
+    const baselineBytes = this._baselineBytes;
+    const curStart = currentRow * rowBytes;
+    const baseStart = baselineRow * rowBytes;
+    for (let i = 0; i < rowBytes; i++) {
+      if (currentBytes[curStart + i] !== baselineBytes[baseStart + i])
+        return false;
+    }
+    return true;
+  }
+
+  private _rowHasAux(row: number, rowBytes: number): boolean {
+    const bytes = this._getViewportBytes();
+    const start = row * rowBytes;
+    const cols = this._cols;
+    const cellBytes = this._cellBytes;
+    for (let col = 0; col < cols; col++) {
+      if ((bytes[start + col * cellBytes + 13] & 3) !== 0) return true;
+    }
+    return false;
+  }
+
+  private _readRowAux(row: number, rowBytes: number): string {
+    const cols = this._cols;
+    const cellBytes = this._cellBytes;
+    const start = row * rowBytes;
+    let out = "";
+    for (let col = 0; col < cols; col++) {
+      const contentFlags =
+        this._getViewportBytes()[start + col * cellBytes + 13];
+      if ((contentFlags & 3) === 0) continue;
+      const grapheme =
+        contentFlags & 1 ? (this._readGrapheme(row, col) ?? "") : "";
+      const link =
+        contentFlags & 2 ? (this._readRawHyperlink(row, col, false) ?? "") : "";
+      out += `${col}:${grapheme.length}:${grapheme}:${link.length}:${link};`;
+    }
+    return out;
+  }
+
+  private _getCurrentRowAux(row: number, rowBytes: number): string {
+    let aux = this._currentRowAux[row];
+    if (aux === null) {
+      aux = this._readRowAux(row, rowBytes);
+      this._currentRowAux[row] = aux;
+    }
+    return aux;
+  }
+
+  private _rowsMatch(
+    currentRow: number,
+    baselineRow: number,
+    rowBytes: number,
+  ): boolean {
+    if (!this._rowBytesEqual(currentRow, baselineRow, rowBytes)) return false;
+    if (this._baselineRowHasAux[baselineRow] === 0) return true;
+    return (
+      this._getCurrentRowAux(currentRow, rowBytes) ===
+      this._baselineRowAux[baselineRow]
+    );
+  }
+
+  private _hashCurrentRow(row: number, rowBytes: number): number {
+    const bytes = this._getViewportBytes();
+    const words = this._viewportWords;
+    const h = words
+      ? hashRowWords(words, row * (rowBytes >>> 2), rowBytes >>> 2)
+      : hashRowBytes(bytes, row * rowBytes, rowBytes);
+    const aux = this._rowHasAux(row, rowBytes)
+      ? this._getCurrentRowAux(row, rowBytes)
+      : null;
+    return finalizeRowHash(h, aux);
+  }
+
+  private _hashBaselineRow(
+    row: number,
+    rowBytes: number,
+    useWords: boolean,
+  ): number {
+    const h = useWords
+      ? hashRowWords(
+          this._baselineWords,
+          row * (rowBytes >>> 2),
+          rowBytes >>> 2,
+        )
+      : hashRowBytes(this._baselineBytes, row * rowBytes, rowBytes);
+    const aux =
+      this._baselineRowHasAux[row] !== 0 ? this._baselineRowAux[row] : null;
+    return finalizeRowHash(h, aux);
+  }
+
+  private _findBestRowShift(
+    firstChanged: number,
+    lastChanged: number,
+    changedCount: number,
+    rowBytes: number,
+  ): number {
+    const span = lastChanged - firstChanged;
+    const inPlaceMatches = span + 1 - changedCount;
+    const maxDist = changedCount - 1;
+
+    this._getViewportBytes();
+    const useWords = this._viewportWords !== null;
+    const curHashes = this._currentRowHashes;
+    const baseHashes = this._baselineRowHashes;
+    const baselineHashNext = this._baselineHashNext;
+    const baseHashHead = new Map<number, number>();
+
+    for (let r = firstChanged; r <= lastChanged; r++) {
+      curHashes[r] = this._hashCurrentRow(r, rowBytes);
+      const baseHash = this._hashBaselineRow(r, rowBytes, useWords);
+      baseHashes[r] = baseHash;
+      const prev = baseHashHead.get(baseHash);
+      baselineHashNext[r] = prev === undefined ? -1 : prev;
+      baseHashHead.set(baseHash, r);
+    }
+
+    const shiftCounts = this._shiftCounts;
+    shiftCounts.fill(0, span - maxDist, span + maxDist + 1);
+
+    for (let r = firstChanged; r <= lastChanged; r++) {
+      let b = baseHashHead.get(curHashes[r]);
+      while (b !== undefined && b !== -1) {
+        const shift = b - r;
+        if (shift < -maxDist) break;
+        if (shift !== 0 && shift <= maxDist) {
+          shiftCounts[shift + span]++;
+        }
+        b = baselineHashNext[b];
+      }
+    }
+
+    let bestShift = 0;
+    let bestMatches = inPlaceMatches;
+
+    // Verify candidate shifts from highest hash-match count downward so exact
+    // row comparisons only run on promising shifts instead of all O(rows^2) pairs.
+    while (true) {
+      let candidateShift = 0;
+      let candidateCount = 0;
+
+      for (let dist = 1; dist <= maxDist; dist++) {
+        if (!isBetterRowShift(span + 1 - dist, dist, bestMatches, bestShift)) {
+          break;
+        }
+        for (let dir = 0; dir < 2; dir++) {
+          const shift = dir === 0 ? dist : -dist;
+          const count = shiftCounts[span + shift];
+          if (
+            count > 0 &&
+            isBetterRowShift(count, shift, bestMatches, bestShift) &&
+            (candidateShift === 0 ||
+              isBetterRowShift(count, shift, candidateCount, candidateShift))
+          ) {
+            candidateShift = shift;
+            candidateCount = count;
+          }
+        }
+      }
+
+      if (candidateShift === 0) break;
+      shiftCounts[span + candidateShift] = -1;
+
+      const rStart =
+        candidateShift < 0 ? firstChanged - candidateShift : firstChanged;
+      const rEnd =
+        candidateShift > 0 ? lastChanged - candidateShift : lastChanged;
+      let matches = 0;
+      let remaining = candidateCount;
+      for (let r = rStart; r <= rEnd; r++) {
+        const prevIdx = r + candidateShift;
+        if (curHashes[r] !== baseHashes[prevIdx]) continue;
+        if (this._rowsMatch(r, prevIdx, rowBytes)) {
+          matches++;
+        }
+        remaining--;
+        if (
+          !isBetterRowShift(
+            matches + remaining,
+            candidateShift,
+            bestMatches,
+            bestShift,
+          )
+        ) {
+          break;
+        }
+      }
+
+      if (isBetterRowShift(matches, candidateShift, bestMatches, bestShift)) {
+        bestMatches = matches;
+        bestShift = candidateShift;
+      }
+    }
+
+    return bestShift;
+  }
+
+  private _ensureRowTracking(): void {
+    if (!this._rowTrackingStale) return;
+    const rows = this._rows;
+    const cols = this._cols;
+    if (rows <= 0 || cols <= 0) {
+      this._rowTrackingStale = false;
+      return;
+    }
+    const rowBytes = cols * this._cellBytes;
+    const viewportSize = rows * rowBytes;
+    this._ensureRowTrackingBuffers(rows, viewportSize);
+    this._currentRowAux.fill(null);
+
+    const altScreen =
+      (this.wasm.exports.using_alt_screen?.(this.termPtr) ?? 0) !== 0;
+
+    if (
+      this._viewportBufPtr === 0 ||
+      !this._baselineValid ||
+      this._baselineCols !== cols ||
+      this._baselineRows !== rows ||
+      this._baselineAltScreen !== altScreen
+    ) {
+      for (let r = 0; r < rows; r++) {
+        this._currentRowIds[r] = this._allocRowId();
+        this._currentRowContentDirty[r] = 1;
+        this._currentSourceRow[r] = -1;
+      }
+      this._rowTrackingStale = false;
+      return;
+    }
+
+    const scrollTotal = this._getScrollTotal();
+    const rawScrollDelta = altScreen
+      ? 0
+      : scrollTotal - this._baselineScrollTotal;
+    const scrollDelta = rawScrollDelta > 0 ? rawScrollDelta : 0;
+
+    if (scrollDelta > 0) {
+      const kept = rows - scrollDelta;
+      for (let r = 0; r < kept; r++) {
+        const prevIdx = r + scrollDelta;
+        const unchanged = this._rowsMatch(r, prevIdx, rowBytes);
+        this._currentRowIds[r] = this._baselineRowIds[prevIdx];
+        this._currentRowContentDirty[r] = unchanged ? 0 : 1;
+        this._currentSourceRow[r] = unchanged ? prevIdx : -1;
+      }
+      for (let r = Math.max(0, kept); r < rows; r++) {
+        this._currentRowIds[r] = this._allocRowId();
+        this._currentRowContentDirty[r] = 1;
+        this._currentSourceRow[r] = -1;
+      }
+      this._rowTrackingStale = false;
+      return;
+    }
+
+    let changedCount = 0;
+    let firstChanged = rows;
+    let lastChanged = -1;
+
+    for (let r = 0; r < rows; r++) {
+      if (this._rowsMatch(r, r, rowBytes)) {
+        this._sameInPlace[r] = 1;
+      } else {
+        this._sameInPlace[r] = 0;
+        changedCount++;
+        if (r < firstChanged) firstChanged = r;
+        lastChanged = r;
+      }
+    }
+
+    if (changedCount === 0) {
+      for (let r = 0; r < rows; r++) {
+        this._currentRowIds[r] = this._baselineRowIds[r];
+        this._currentRowContentDirty[r] = 0;
+        this._currentSourceRow[r] = r;
+      }
+      this._rowTrackingStale = false;
+      return;
+    }
+
+    // Lock rows outside the changed span at their exact positions.
+    for (let r = 0; r < firstChanged; r++) {
+      this._currentRowIds[r] = this._baselineRowIds[r];
+      this._currentRowContentDirty[r] = 0;
+      this._currentSourceRow[r] = r;
+    }
+    for (let r = lastChanged + 1; r < rows; r++) {
+      this._currentRowIds[r] = this._baselineRowIds[r];
+      this._currentRowContentDirty[r] = 0;
+      this._currentSourceRow[r] = r;
+    }
+
+    if (firstChanged === lastChanged) {
+      this._currentRowIds[firstChanged] = this._baselineRowIds[firstChanged];
+      this._currentRowContentDirty[firstChanged] = 1;
+      this._currentSourceRow[firstChanged] = -1;
+      this._rowTrackingStale = false;
+      return;
+    }
+
+    // Search for the best monotonic shift within the changed span (e.g.
+    // DECSTBM scroll regions or alternate-screen scrolls where scrollback
+    // counters do not change, and Ghostty may not flag shifted rows dirty).
+    const bestShift = this._findBestRowShift(
+      firstChanged,
+      lastChanged,
+      changedCount,
+      rowBytes,
+    );
+
+    if (bestShift !== 0) {
+      const curHashes = this._currentRowHashes;
+      const baseHashes = this._baselineRowHashes;
+      for (let r = firstChanged; r <= lastChanged; r++) {
+        const prevIdx = r + bestShift;
+        if (
+          prevIdx >= firstChanged &&
+          prevIdx <= lastChanged &&
+          curHashes[r] === baseHashes[prevIdx] &&
+          this._rowsMatch(r, prevIdx, rowBytes)
+        ) {
+          this._currentRowIds[r] = this._baselineRowIds[prevIdx];
+          this._currentRowContentDirty[r] = 0;
+          this._currentSourceRow[r] = prevIdx;
+        } else {
+          this._currentRowIds[r] = this._allocRowId();
+          this._currentRowContentDirty[r] = 1;
+          this._currentSourceRow[r] = -1;
+        }
+      }
+    } else {
+      for (let r = firstChanged; r <= lastChanged; r++) {
+        const unchanged = this._sameInPlace[r] !== 0;
+        this._currentRowIds[r] = this._baselineRowIds[r];
+        this._currentRowContentDirty[r] = unchanged ? 0 : 1;
+        this._currentSourceRow[r] = unchanged ? r : -1;
+      }
+    }
+
+    this._rowTrackingStale = false;
+  }
+
+  private _commitRowBaseline(): void {
+    const rows = this._rows;
+    const cols = this._cols;
+    if (rows <= 0 || cols <= 0 || this._viewportBufPtr === 0) return;
+    if (this._baselineValid && !this._baselineDirty) {
+      this._currentRowContentDirty.fill(0, 0, rows);
+      return;
+    }
+
+    const rowBytes = cols * this._cellBytes;
+    const viewportSize = rows * rowBytes;
+    this._ensureRowTrackingBuffers(rows, viewportSize);
+
+    // Copy viewport bytes first so any memory growth triggered while reading
+    // grapheme/hyperlink aux data cannot detach the committed snapshot.
+    this._baselineBytes.set(this._getViewportBytes());
+    this._baselineRowIds.set(this._currentRowIds.subarray(0, rows));
+
+    const nextHasAux = this._nextBaselineRowHasAux;
+    const nextAux = this._nextBaselineRowAux;
+    for (let r = 0; r < rows; r++) {
+      const source = this._currentSourceRow[r];
+      if (this._baselineValid && source >= 0) {
+        nextHasAux[r] = this._baselineRowHasAux[source];
+        nextAux[r] = this._baselineRowAux[source];
+      } else if (this._rowHasAux(r, rowBytes)) {
+        nextHasAux[r] = 1;
+        nextAux[r] = this._currentRowAux[r] ?? this._readRowAux(r, rowBytes);
+      } else {
+        nextHasAux[r] = 0;
+        nextAux[r] = null;
+      }
+      this._currentSourceRow[r] = r;
+    }
+
+    this._nextBaselineRowHasAux = this._baselineRowHasAux;
+    this._baselineRowHasAux = nextHasAux;
+    this._nextBaselineRowAux = this._baselineRowAux;
+    this._baselineRowAux = nextAux;
+
+    this._currentRowContentDirty.fill(0, 0, rows);
+    this._baselineValid = true;
+    this._baselineDirty = false;
+    this._baselineCols = cols;
+    this._baselineRows = rows;
+    this._baselineAltScreen =
+      (this.wasm.exports.using_alt_screen?.(this.termPtr) ?? 0) !== 0;
+    this._baselineScrollTotal = this._getScrollTotal();
+  }
+
   private _invalidate(): void {
     this._viewportStale = true;
+    this._rowTrackingStale = true;
+    this._baselineDirty = true;
     this._scrollbackOffset = -1;
     // Graphics state is an O(records) snapshot. Mark it stale here and let
     // the renderer/resource inspector request it when it is actually needed.
@@ -927,7 +1548,7 @@ export class GhosttyCore implements TerminalCore {
 
   private _decodeGrapheme(len: number): string | undefined {
     if (len === 0 || this._graphemeBufPtr === 0) return undefined;
-    return new TextDecoder().decode(
+    return this._textDecoder.decode(
       new Uint8Array(
         this.wasm.exports.memory.buffer,
         this._graphemeBufPtr,
@@ -954,15 +1575,16 @@ export class GhosttyCore implements TerminalCore {
     this._hyperlinkBufPtr = allocBuffer(this.wasm, required);
   }
 
-  private _readHyperlink(
+  private _readRawHyperlink(
     rowOrOffset: number,
     col: number,
     scrollback: boolean,
-  ): { linkUri: string; linkId?: string; linkKey: string } | undefined {
+  ): string | undefined {
     if (this._hyperlinkBufPtr === 0) return undefined;
     const read = scrollback
       ? this.wasm.exports.get_scrollback_hyperlink
       : this.wasm.exports.get_viewport_hyperlink;
+    if (!read) return undefined;
     let len = read(
       this.termPtr,
       rowOrOffset,
@@ -982,13 +1604,22 @@ export class GhosttyCore implements TerminalCore {
       );
     }
     if (len === 0 || len > this._hyperlinkBufSize) return undefined;
-    const text = new TextDecoder().decode(
+    return this._textDecoder.decode(
       new Uint8Array(
         this.wasm.exports.memory.buffer,
         this._hyperlinkBufPtr,
         len,
       ),
     );
+  }
+
+  private _readHyperlink(
+    rowOrOffset: number,
+    col: number,
+    scrollback: boolean,
+  ): { linkUri: string; linkId?: string; linkKey: string } | undefined {
+    const text = this._readRawHyperlink(rowOrOffset, col, scrollback);
+    if (!text) return undefined;
     const [linkUri, linkId = "", implicitId = ""] = text.split("\0");
     if (!linkUri) return undefined;
     const linkKey = linkId
@@ -1060,6 +1691,8 @@ export class GhosttyCore implements TerminalCore {
     this._viewportBufSize = this._cols * this._rows * this._cellBytes;
     this._viewportBufPtr = allocBuffer(this.wasm, this._viewportBufSize);
     this._viewportView = null;
+    this._viewportBytes = null;
+    this._viewportWords = null;
     this._viewportStale = true;
 
     if (this._scrollbackBufPtr !== 0) {
@@ -1116,6 +1749,8 @@ export class GhosttyCore implements TerminalCore {
       this._viewportStale = false;
       // The update may have grown memory; rebuild over the current buffer.
       this._viewportView = null;
+      this._viewportBytes = null;
+      this._viewportWords = null;
     }
     // Reading memory.buffer for every cell is costly. Memory growth detaches
     // the old buffer, and a detached view throws on byteLength.
