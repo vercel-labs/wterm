@@ -74,6 +74,10 @@ export interface GhosttyOptions {
 }
 
 const DEFAULT_SCROLLBACK_LINES = 1000;
+const CELL_WIDTH_OFFSET = 11;
+const CELL_CONTENT_OFFSET = 13;
+const ROW_TEXT_CHUNK = 8192;
+let rowTextScratch = new Uint16Array(0);
 
 function assertScrollbackLines(lines: number): void {
   if (!Number.isInteger(lines) || lines < 0 || lines > 0xffffffff)
@@ -325,6 +329,113 @@ export class GhosttyCore implements TerminalCore {
     if (!view || byteOffset + this._cellBytes > this._viewportBufSize)
       return BLANK_CELL;
     return this._cell(view, byteOffset, row, col, false);
+  }
+
+  /** Read a row range directly from WASM memory without per-cell objects. */
+  readRowText(
+    history: boolean,
+    index: number,
+    startCol: number,
+    endCol: number,
+    trimTrailing: boolean,
+  ): string | null {
+    if (
+      !this.termPtr ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index > MAX_WASM_U32
+    )
+      return null;
+    let view: DataView | null;
+    let rowOffset = 0;
+    let lineLen: number;
+    if (history) {
+      const len = this._ensureScrollbackLine(index);
+      if (len === 0 && index >= this.getScrollbackCount()) return null;
+      view = this._scrollbackView;
+      lineLen = len;
+    } else {
+      if (index >= this._rows) return null;
+      this._ensureViewport();
+      view = this._viewportView;
+      rowOffset = index * this._cols * this._cellBytes;
+      lineLen = this._cols;
+    }
+    if (!view) return null;
+    const start = Math.max(0, Math.min(lineLen, Math.trunc(startCol) || 0));
+    let end = Math.max(0, Math.min(lineLen, Math.trunc(endCol) || 0));
+    if (trimTrailing) {
+      while (end > start) {
+        const off = rowOffset + (end - 1) * this._cellBytes;
+        const content = view.getUint8(off + CELL_CONTENT_OFFSET);
+        if ((content & 4) !== 0) {
+          end--;
+          continue;
+        }
+        if (view.getUint8(off + CELL_WIDTH_OFFSET) === 0 || (content & 1) !== 0)
+          break;
+        const cp = view.getUint32(off, true);
+        if (cp !== 0 && cp !== 32) break;
+        end--;
+      }
+    }
+    if (end <= start) return "";
+    const len = end - start;
+    if (rowTextScratch.length < len)
+      rowTextScratch = new Uint16Array(Math.max(len, 256));
+    let fast = true;
+    for (let col = start; col < end; col++) {
+      const off = rowOffset + col * this._cellBytes;
+      const width = view.getUint8(off + CELL_WIDTH_OFFSET);
+      const content = view.getUint8(off + CELL_CONTENT_OFFSET);
+      const cp = view.getUint32(off, true);
+      if (width === 0 || (content & 5) !== 0 || cp > 0xffff) {
+        fast = false;
+        break;
+      }
+      rowTextScratch[col - start] = cp || 32;
+    }
+    if (fast) {
+      let out = "";
+      for (let i = 0; i < len; i += ROW_TEXT_CHUNK)
+        out += String.fromCharCode.apply(
+          null,
+          rowTextScratch.subarray(
+            i,
+            Math.min(len, i + ROW_TEXT_CHUNK),
+          ) as unknown as number[],
+        );
+      return out;
+    }
+    const read = history
+      ? this.wasm.exports.get_scrollback_grapheme
+      : this.wasm.exports.get_viewport_grapheme;
+    let out = "";
+    for (let col = start; col < end; col++) {
+      const off = rowOffset + col * this._cellBytes;
+      const content = view.getUint8(off + CELL_CONTENT_OFFSET);
+      if (view.getUint8(off + CELL_WIDTH_OFFSET) === 0 || (content & 4) !== 0)
+        continue;
+      const cp = view.getUint32(off, true);
+      const grapheme =
+        (content & 1) !== 0
+          ? this._readUtf8(read, index, col, this._graphemeBuf)
+          : undefined;
+      if (view.buffer !== this.wasm.exports.memory.buffer) {
+        if (history) {
+          this._scrollbackView = null;
+          this._ensureScrollbackLine(index);
+          view = this._scrollbackView;
+        } else {
+          this._viewportView = null;
+          this._ensureViewport();
+          view = this._viewportView;
+        }
+        if (!view) return null;
+      }
+      out += grapheme ?? String.fromCodePoint(cp || 32);
+    }
+    return out;
   }
 
   isDirtyRow(row: number): boolean {
