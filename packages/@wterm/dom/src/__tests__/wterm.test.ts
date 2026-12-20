@@ -52,6 +52,7 @@ vi.mock("@wterm/core", () => ({
 import { WasmBridge as MockedWasmBridge } from "@wterm/core";
 import { WTerm } from "../wterm.js";
 import { Renderer } from "../renderer.js";
+import { mockWebGL } from "./webgl-context-stub.js";
 
 describe("WTerm", () => {
   let element: HTMLDivElement;
@@ -1248,6 +1249,116 @@ describe("WTerm", () => {
       await term.init();
 
       expect(onTitle).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("WebGL lifecycle", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+        width: 8,
+        height: 16,
+      } as DOMRect);
+      const readStyle = getComputedStyle;
+      vi.spyOn(globalThis, "getComputedStyle").mockImplementation(
+        (element) => ({
+          ...readStyle(element),
+          color: "rgb(255, 255, 255)",
+          fontFamily: "monospace",
+          fontSize: "14px",
+        }),
+      );
+    });
+
+    afterEach(() => vi.useRealTimers());
+
+    async function showGpu() {
+      // jsdom has no layout: two 16px rows plus 24px of terminal padding fit.
+      Object.defineProperties(element, {
+        clientHeight: { value: 56 },
+        scrollHeight: { value: 56 },
+      });
+      const term = new WTerm(element, {
+        autoResize: false,
+        cols: 4,
+        rows: 2,
+        renderer: "webgl",
+      });
+      await term.init();
+      term.write("live");
+      await vi.advanceTimersByTimeAsync(20);
+      const canvas =
+        element.querySelector<HTMLCanvasElement>(".term-gpu-canvas")!;
+      expect(canvas).not.toBeNull();
+      expect(canvas.hidden).toBe(false);
+      return { term, canvas };
+    }
+
+    it.each(["pane", "document"])(
+      "releases the context when the %s is hidden and draws on a new one when shown",
+      async (scope) => {
+        const { contexts } = mockWebGL();
+        const visibility = vi
+          .spyOn(document, "visibilityState", "get")
+          .mockReturnValue("visible");
+        const { term, canvas } = await showGpu();
+        const firstContext = contexts.find((entry) => entry.canvas === canvas)!;
+        const setHidden = (hidden: boolean) => {
+          if (scope === "pane") term.setRenderingPaused(hidden);
+          else {
+            visibility.mockReturnValue(hidden ? "hidden" : "visible");
+            document.dispatchEvent(new Event("visibilitychange"));
+          }
+        };
+
+        setHidden(true);
+        expect(canvas.isConnected).toBe(false);
+        expect(firstContext.loseContext).toHaveBeenCalledOnce();
+        expect(element.querySelector(".term-gpu-active")).toBeNull();
+        term.write("while hidden");
+        // A pending idle text sync must not force the resumed frame onto DOM.
+        await vi.advanceTimersByTimeAsync(200);
+        expect(contexts).toHaveLength(1);
+
+        setHidden(false);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(contexts).toHaveLength(2);
+        const resumed = contexts[1];
+        expect(element.querySelector(".term-gpu-canvas")).toBe(resumed.canvas);
+        expect(resumed.canvas).not.toBe(canvas);
+        expect(resumed.canvas.hidden).toBe(false);
+        expect(resumed.gl.drawArraysInstanced).toHaveBeenCalled();
+      },
+    );
+
+    it("repaints current text in the DOM on unexpected context loss without waiting for input", async () => {
+      const { contexts } = mockWebGL();
+      const { term, canvas } = await showGpu();
+      const context = contexts.find((entry) => entry.canvas === canvas)!;
+      vi.mocked(mockBridge.getCell).mockReturnValue({
+        char: 88,
+        fg: 256,
+        bg: 256,
+        flags: 0,
+        width: 1,
+      });
+      term.write("new content");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(element.querySelector(".term-row")?.textContent).not.toContain(
+        "X",
+      );
+      vi.mocked(mockBridge.isDirtyRow).mockReturnValue(false);
+
+      context.lose();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(element.querySelector(".term-gpu-canvas")).toBeNull();
+      expect(element.querySelector(".term-gpu-active")).toBeNull();
+      expect(element.querySelector(".term-row")?.textContent).toContain("XXXX");
+      expect(context.loseContext).not.toHaveBeenCalled();
+
+      term.write("again");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(contexts).toHaveLength(1);
     });
   });
 

@@ -63,13 +63,18 @@ Mounted output remains readable separately from input. Use `readText()` to prese
 
 ## WebGL renderer
 
-Pass `renderer: "webgl"` to paint live output on a WebGL2 canvas. Full-screen
-redraws, images and large pane grids stop paying for DOM layout on every frame,
-and all terminals on a page share one WebGL2 context. DOM text stays current for
-selection, browser find and screen readers: it catches up when output goes
-quiet and whenever the pointer or wheel touches the terminal. Selection, search
-and scrolled-back history show the DOM text until the next live output. Without
-WebGL2 the option falls back to `"dom"`.
+Pass `renderer: "webgl"` to paint live output directly on each terminal's WebGL2
+canvas, without copying from a shared offscreen framebuffer. Full-screen redraws
+and images avoid DOM layout on every frame. Each active WebGL terminal uses its
+own context and glyph atlas. Pausing an inactive pane releases its context;
+resuming recreates it. Browsers limit live contexts, so large visible pane grids
+may fall back to DOM rendering.
+
+DOM text stays available for selection, browser find, and screen readers: it
+catches up when output goes quiet and whenever the pointer or wheel touches the
+terminal. Selection, search, and scrolled-back history show the DOM text until
+the next live output. If WebGL2 is unavailable or its context is lost, the
+terminal falls back to `"dom"`.
 
 ## Inactive panes
 
