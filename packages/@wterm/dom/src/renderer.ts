@@ -464,7 +464,6 @@ export class Renderer {
   private gpuPalette: GpuPalette | null = null;
   private gpuCursor: GpuCursor | null = null;
   private gpuCoreCursor: CursorState | null = null;
-  private gpuFont: [string, number] | null = null;
   private gpuAtlasGeneration = -1;
   private hostObserver: MutationObserver | null = null;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
@@ -560,7 +559,6 @@ export class Renderer {
     this.graphics.setup();
     this.prevCursorRow = -1;
     this.prevCursorCol = -1;
-    this.gpuFont = null;
     this.cellCanvasTop = -1;
   }
 
@@ -1499,7 +1497,7 @@ export class Renderer {
 
   render(core: TerminalCore, viewport?: RenderViewport): void {
     if (this.syncColorOverrides(core.getColorOverrides?.()))
-      this.gpuPalette = this.gpuFont = null;
+      this.gpuPalette = null;
     this.viewport = viewport;
     this.selection ??= new TrackedSelection(
       this.container.parentElement ?? this.container,
@@ -1774,7 +1772,6 @@ export class Renderer {
   invalidateColors(): void {
     this.colorsChanged = true;
     this.scrollbackHistoryValid = false;
-    this.gpuFont = null;
   }
 
   /** Replaces decorations only, preserving native text selection. */
@@ -1848,22 +1845,17 @@ export class Renderer {
       this.gpuWanted = false;
       return false;
     }
-    if (this.colorsChanged || !this.gpuPalette) {
+    if (this.colorsChanged || !this.gpuPalette)
       this.gpuPalette = this._readPalette();
-      this.gpuFont = null;
-    }
-    if (!this.gpuFont) {
-      const s = getComputedStyle(this.container);
-      this.gpuFont = [s.fontFamily, parseFloat(s.fontSize)];
-    }
+    const style = getComputedStyle(this.container);
     const reconfigured = this.gpu.configure(
       this.cols,
       this.rows,
       {
         charWidth: viewport.charWidth ?? 0,
         rowHeight: viewport.rowHeight,
-        fontFamily: this.gpuFont[0],
-        fontSize: this.gpuFont[1],
+        fontFamily: style.fontFamily,
+        fontSize: parseFloat(style.fontSize),
       },
       this.gpuPalette,
     );

@@ -111,11 +111,11 @@ void main() {
   if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = fg;
   if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = fg;
   float cursorThick = max(2.0, floor(cellSize.x / 8.0));
-  if (vCursor > 1.5 && vCursor < 2.5 && vLocal.x * cellSize.x * vSpan < cursorThick) c = cursorColor;
+  if (vCursor > 1.5 && vCursor < 2.5 && vLocal.x * cellSize.x < cursorThick) c = cursorColor;
   if (vCursor > 2.5 && vCursor < 3.5 && py >= cellSize.y - cursorThick) c = cursorColor;
   if (vCursor > 3.5) {
     vec2 cellPx = vec2(cellSize.x * vSpan, cellSize.y);
-    vec2 px = vLocal * cellPx;
+    vec2 px = vLocal * cellSize;
     float edge = min(min(px.x, cellPx.x - px.x), min(px.y, cellPx.y - px.y));
     if (edge < max(1.0, floor(cellSize.x / 10.0))) c = cursorColor;
   }
