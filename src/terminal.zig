@@ -870,6 +870,7 @@ pub const Terminal = struct {
 
         if (self.cursor_col >= cols) self.cursor_col = cols - 1;
         if (self.cursor_row >= rows) self.cursor_row = rows - 1;
+        if (self.wrap_pending and self.cursor_col != cols - 1) self.wrap_pending = false;
 
         // Mark all rows dirty so the renderer picks up the changes
         var r: u16 = 0;
@@ -1970,6 +1971,10 @@ pub const Terminal = struct {
                     i += self.parseExtendedColor(i, &self.current_bg);
                 },
                 49 => self.current_bg = cell_mod.DEFAULT_COLOR,
+                58 => {
+                    var ignored: u16 = cell_mod.DEFAULT_COLOR;
+                    i += self.parseExtendedColor(i, &ignored);
+                },
                 90...97 => self.current_fg = @intCast(p - 90 + 8),
                 100...107 => self.current_bg = @intCast(p - 100 + 8),
                 else => {
@@ -1999,20 +2004,22 @@ pub const Terminal = struct {
             return remaining;
         }
         if (kind == 2) {
-            if (remaining >= 4) {
-                const r = self.parser.params[start + 2];
-                const g = self.parser.params[start + 3];
-                const b_val = self.parser.params[start + 4];
+            const extra: u8 = if (remaining >= 5 and self.parser.subparam[start + 2] and self.parser.subparam[start + 5]) 1 else 0;
+            if (remaining >= 4 + extra) {
+                const base = start + 2 + extra;
+                const r = self.parser.params[base];
+                const g = self.parser.params[base + 1];
+                const b_val = self.parser.params[base + 2];
                 if (r <= 255 and g <= 255 and b_val <= 255) {
                     const rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | b_val;
                     color.* = self.colors.intern(rgb) orelse
                         rgbTo256(@intCast(r), @intCast(g), @intCast(b_val));
                 }
-                return 4;
+                return 4 + extra;
             }
             return remaining;
         }
-        return 1;
+        return remaining;
     }
 
     fn resetStyle(self: *Terminal) void {
@@ -2180,6 +2187,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
 test {
     _ = grapheme_mod;
     _ = color_mod;
+    _ = @import("property_tests.zig");
 }
 
 test "truecolor SGR keeps exact RGB values" {
