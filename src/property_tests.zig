@@ -323,8 +323,8 @@ fn sgrStep(t: *Terminal, rng: std.Random, s: *RefStyle) void {
         23 => { const n = rng.int(u8); s.bg = .{ .index = n }; writeFmt(t, &b, "\x1b[48;5;{d}m", .{n}); },
         24 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.fg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; writeFmt(t, &b, "\x1b[38;2;{d};{d};{d}m", .{ r, g, bl }); },
         25 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.bg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; writeFmt(t, &b, "\x1b[48;2;{d};{d};{d}m", .{ r, g, bl }); },
-        26 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.fg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; writeFmt(t, &b, "\x1b[38:2::{d}:{d}:{d}m", .{ r, g, bl }); },
-        27 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.bg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; writeFmt(t, &b, "\x1b[48:2::{d}:{d}:{d}m", .{ r, g, bl }); },
+        26 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.fg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; s.flags |= cell_mod.FLAG_BOLD; writeFmt(t, &b, "\x1b[38:2::{d}:{d}:{d};1m", .{ r, g, bl }); },
+        27 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); s.bg = .{ .rgb = (@as(u32, r) << 16) | (@as(u32, g) << 8) | bl }; s.flags |= cell_mod.FLAG_ITALIC; writeFmt(t, &b, "\x1b[48:2:{d}:{d}:{d};3m", .{ r, g, bl }); },
         28 => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); writeFmt(t, &b, "\x1b[58;2;{d};{d};{d}m", .{ r, g, bl }); },
         else => { const r = rng.int(u8); const g = rng.int(u8); const bl = rng.int(u8); writeFmt(t, &b, "\x1b[58:2::{d}:{d}:{d}m", .{ r, g, bl }); },
     }

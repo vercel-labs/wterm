@@ -2004,7 +2004,7 @@ pub const Terminal = struct {
             return remaining;
         }
         if (kind == 2) {
-            const extra: u8 = if (remaining >= 5 and self.parser.subparam[start + 2]) 1 else 0;
+            const extra: u8 = if (remaining >= 5 and self.parser.subparam[start + 2] and self.parser.subparam[start + 5]) 1 else 0;
             if (remaining >= 4 + extra) {
                 const base = start + 2 + extra;
                 const r = self.parser.params[base];
