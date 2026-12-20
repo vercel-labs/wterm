@@ -1271,15 +1271,8 @@ export class Renderer {
       total < prevTotal
     )
       this.scrollbackHistoryValid = false;
-    const appendedOnly =
-      hasDiscardedCount &&
-      this._renderedScrollbackCount >= 0 &&
-      discardedCount >= this._renderedDiscardedCount &&
-      total > prevTotal;
     const reuseHistory =
-      this.scrollbackHistoryValid &&
-      !this.colorsChanged &&
-      (this.painted || appendedOnly);
+      this.scrollbackHistoryValid && !this.colorsChanged && this.painted;
     // Keep the existing overscan window until the viewport approaches its edge.
     const first = (this._scrollbackKeys[0] ?? Infinity) - discardedCount;
     const last =

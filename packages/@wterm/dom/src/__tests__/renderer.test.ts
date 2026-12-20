@@ -1835,7 +1835,7 @@ describe("Renderer", () => {
       selection.removeAllRanges();
     });
 
-    it("reuses retained scrollback rows across streaming appends and rereads after clear or color changes", () => {
+    it("reuses retained scrollback rows while unmutated and rereads after mutation, clear, or color changes", () => {
       let discardedCount = 0;
       let count = 500;
       let prefix = "A";
@@ -1860,28 +1860,42 @@ describe("Renderer", () => {
       expect(initial).toHaveLength(4);
       cells.mockClear();
 
+      renderer.render(bridge as any, {
+        ...viewport,
+        scrollTop: 10,
+        scrollbackDiscardedCount: discardedCount,
+      });
+      const scrolled = Array.from(
+        container.querySelectorAll(".term-scrollback-row"),
+      );
+      expect(scrolled.slice(0, 3)).toEqual(initial.slice(1));
+      expect(initial).not.toContain(scrolled[3]);
+      expect(cells).toHaveBeenCalledTimes(2);
+
+      cells.mockClear();
       renderer.beforeMutation(bridge as any);
+      prefix = "M";
       discardedCount = 1;
       renderer.render(bridge as any, {
         ...viewport,
+        scrollTop: 10,
         scrollbackDiscardedCount: discardedCount,
       });
-      const streamed = Array.from(
-        container.querySelectorAll(".term-scrollback-row"),
+      expect(container.querySelector(".term-scrollback-row")?.textContent).toBe(
+        "MM",
       );
-      expect(streamed.slice(0, 3)).toEqual(initial.slice(1));
-      expect(initial).not.toContain(streamed[3]);
-      expect(cells).toHaveBeenCalledTimes(2);
+      expect(cells).toHaveBeenCalledTimes(8);
 
       cells.mockClear();
       prefix = "B";
       count = 100;
       renderer.render(bridge as any, {
         ...viewport,
+        scrollTop: 0,
         scrollbackDiscardedCount: discardedCount,
       });
-      expect(container.querySelector(".term-scrollback-row")).toBe(streamed[0]);
-      expect(streamed[0].textContent).toBe("BB");
+      const shrunk = container.querySelector(".term-scrollback-row");
+      expect(shrunk?.textContent).toBe("BB");
       expect(cells).toHaveBeenCalledTimes(8);
 
       cells.mockClear();
@@ -1889,6 +1903,7 @@ describe("Renderer", () => {
       renderer.invalidateColors();
       renderer.render(bridge as any, {
         ...viewport,
+        scrollTop: 0,
         scrollbackDiscardedCount: discardedCount,
       });
       expect(container.querySelector(".term-scrollback-row")?.textContent).toBe(
@@ -1901,6 +1916,7 @@ describe("Renderer", () => {
       discardedCount = 0;
       renderer.render(bridge as any, {
         ...viewport,
+        scrollTop: 0,
         scrollbackDiscardedCount: discardedCount,
       });
       expect(container.querySelectorAll(".term-scrollback-row")).toHaveLength(
@@ -1910,6 +1926,7 @@ describe("Renderer", () => {
       prefix = "D";
       renderer.render(bridge as any, {
         ...viewport,
+        scrollTop: 0,
         scrollbackDiscardedCount: discardedCount,
       });
       expect(container.querySelector(".term-scrollback-row")?.textContent).toBe(
