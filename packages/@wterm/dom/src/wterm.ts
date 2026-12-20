@@ -1675,7 +1675,7 @@ export class WTerm {
   }
 
   private _pixelSize(): { width: number; height: number } {
-    const box = this._box();
+    const box = (this._boxCache = readBoxMetrics(this.element));
     let width = this.element.clientWidth - box.paddingX;
     let height = this.element.clientHeight - box.paddingY;
     if (width <= 0 || height <= 0) {
@@ -1698,7 +1698,7 @@ export class WTerm {
 
   private _lockHeight(): void {
     const rh = this._rowHeight || 17;
-    const box = this._box();
+    const box = (this._boxCache = readBoxMetrics(this.element));
     const extra = box.paddingY + (box.borderBox ? box.borderY : 0);
     this.element.style.height = `${this.rows * rh + extra}px`;
   }
