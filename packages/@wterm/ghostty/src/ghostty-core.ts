@@ -421,6 +421,18 @@ export class GhosttyCore implements TerminalCore {
         (content & 1) !== 0
           ? this._readUtf8(read, index, col, this._graphemeBuf)
           : undefined;
+      if (view.buffer !== this.wasm.exports.memory.buffer) {
+        if (history) {
+          this._scrollbackView = null;
+          this._ensureScrollbackLine(index);
+          view = this._scrollbackView;
+        } else {
+          this._viewportView = null;
+          this._ensureViewport();
+          view = this._viewportView;
+        }
+        if (!view) return null;
+      }
       out += grapheme ?? String.fromCodePoint(cp || 32);
     }
     return out;
