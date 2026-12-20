@@ -28,6 +28,9 @@ pub const Props = struct {
     emoji_vs_base: bool,
 };
 
+/// Segmentation properties shared by printable ASCII and box-drawing glyphs.
+pub const plain_other: Props = .{ .gcb = .other, .ext_pict = false, .incb = .none, .emoji_vs_base = false };
+
 pub fn props(cp: u21) Props {
     var low: usize = 0;
     var high: usize = table.runs.len;
@@ -59,6 +62,24 @@ pub const Segmenter = struct {
     /// Returns true when a cluster boundary falls before `cp`.
     pub fn breaksBefore(self: *Segmenter, cp: u21) bool {
         const cur = props(cp);
+        const result = if (self.prev) |prev| self.rule(prev, cur) else true;
+        self.advance(cur);
+        return result;
+    }
+
+    /// True when the segmenter holds the state left by a plain-other code point.
+    pub fn inPlainOtherState(self: *const Segmenter) bool {
+        const prev = self.prev orelse return false;
+        return prev.gcb == .other and !prev.ext_pict and prev.incb == .none and
+            self.ri_count == 0 and !self.pict_run and !self.pict_zwj and
+            !self.conjunct and !self.conjunct_linker;
+    }
+
+    /// Segments a code point with `plain_other` properties without searching
+    /// the table once the segmenter is already in that state.
+    pub fn breaksBeforePlainOther(self: *Segmenter) bool {
+        if (self.inPlainOtherState()) return true;
+        const cur = plain_other;
         const result = if (self.prev) |prev| self.rule(prev, cur) else true;
         self.advance(cur);
         return result;
@@ -226,5 +247,57 @@ test "grapheme break runs are sorted, total and agree with a linear scan" {
             (@as(u8, @intFromEnum(got.incb)) << 5) |
             (@as(u8, @intFromBool(got.emoji_vs_base)) << 7);
         if (bits != want) return error.TestUnexpectedResult;
+    }
+}
+
+test "printable ASCII and box drawing are plain other" {
+    const testing = std.testing;
+    for (0x20..0x7F) |cp| {
+        const p = props(@intCast(cp));
+        try testing.expectEqual(Gcb.other, p.gcb);
+        try testing.expect(!p.ext_pict);
+        try testing.expectEqual(InCb.none, p.incb);
+    }
+    for (0x2500..0x25A0) |cp| {
+        const p = props(@intCast(cp));
+        try testing.expectEqual(Gcb.other, p.gcb);
+        try testing.expect(!p.ext_pict);
+        try testing.expectEqual(InCb.none, p.incb);
+    }
+}
+
+test "plain-other fast path matches full segmentation" {
+    const testing = std.testing;
+    const inputs = [_][]const u21{
+        &.{ 'A', 'B', '#', '*', '0', '9', 0x2580, 0x259F },
+        &.{ 0x0600, 'A', 'B' },
+        &.{ 0x1F600, 'A', 'B', 0x301, 'C' },
+        &.{ 0x1F1EF, 0x1F1F5, 'A', 'B' },
+        &.{ 0x0915, 0x094D, 0x0915, 'A', 'B' },
+        &.{ 'A', 0x200D, 0x1F469, 'B', 0x2580 },
+        &.{ 0x301, 'A', 0x2580, 0xFE0F, 'B' },
+    };
+    for (inputs) |input| {
+        var slow: Segmenter = .{};
+        var fast: Segmenter = .{};
+        for (input) |cp| {
+            const p = props(cp);
+            const plain = p.gcb == .other and !p.ext_pict and p.incb == .none;
+            const want = slow.breaksBefore(cp);
+            const got = if (plain) fast.breaksBeforePlainOther() else fast.breaksBefore(cp);
+            try testing.expectEqual(want, got);
+            try testing.expectEqual(slow.inPlainOtherState(), fast.inPlainOtherState());
+            try testing.expectEqual(slow.ri_count, fast.ri_count);
+            try testing.expectEqual(slow.pict_run, fast.pict_run);
+            try testing.expectEqual(slow.pict_zwj, fast.pict_zwj);
+            try testing.expectEqual(slow.conjunct, fast.conjunct);
+            try testing.expectEqual(slow.conjunct_linker, fast.conjunct_linker);
+            if (slow.prev) |sp| {
+                const fp = fast.prev.?;
+                try testing.expectEqual(sp.gcb, fp.gcb);
+                try testing.expectEqual(sp.ext_pict, fp.ext_pict);
+                try testing.expectEqual(sp.incb, fp.incb);
+            } else try testing.expect(fast.prev == null);
+        }
     }
 }
