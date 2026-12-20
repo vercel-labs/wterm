@@ -1785,7 +1785,7 @@ describe("WTerm", () => {
 
       expect(() => term.write("data")).toThrow(error);
       expect(onData.mock.calls).toEqual([["response-a"], ["response-b"]]);
-      expect(mockBridge.getResponse).toHaveBeenCalledTimes(5);
+      expect(mockBridge.getResponse).toHaveBeenCalledTimes(4);
       expect(scheduleRender).toHaveBeenCalledTimes(1);
     });
 

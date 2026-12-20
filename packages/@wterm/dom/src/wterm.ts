@@ -7,14 +7,13 @@ import {
   type ShellIntegrationState,
 } from "@wterm/core";
 import { Renderer } from "./renderer.js";
-import { InputHandler } from "./input.js";
+import { InputHandler, isLinkActivationModifier } from "./input.js";
 import { HistorySelection } from "./history-selection.js";
 import { RectangleDrag } from "./rectangle-drag.js";
 import { TextCapture } from "./text-capture.js";
 import { OutputAnnouncements } from "./output-announcements.js";
 import { DebugAdapter } from "./debug.js";
-import { isLinkActivationModifier } from "./hyperlink.js";
-import { markSelectionChanged } from "./selection-state.js";
+import { markSelectionChanged } from "./selection.js";
 import {
   ThemeQueryScanner,
   THEME_BACKGROUND,
@@ -35,28 +34,6 @@ import {
 const SYNCHRONIZED_OUTPUT_TIMEOUT_MS = 1000;
 const PROGRAMMATIC_SCROLL_TOLERANCE = 1;
 const TEXT_SYNC_IDLE_MS = 150;
-
-function findQueryPrefix(data: string | Uint8Array, from: number): number {
-  if (typeof data === "string") return data.indexOf("\x1b[1", from);
-  for (
-    let i = data.indexOf(0x1b, from);
-    i >= 0;
-    i = data.indexOf(0x1b, i + 1)
-  ) {
-    if (data[i + 1] === 0x5b && data[i + 2] === 0x31) return i;
-  }
-  return -1;
-}
-
-/** Query state for an `ESC` or `ESC [` that ends the data. */
-function trailingQueryState(data: string | Uint8Array): 0 | 1 | 2 {
-  const at = (i: number) =>
-    typeof data === "string" ? data.charCodeAt(i) : data[i];
-  const n = data.length;
-  if (n >= 1 && at(n - 1) === 0x1b) return 1;
-  if (n >= 2 && at(n - 2) === 0x1b && at(n - 1) === 0x5b) return 2;
-  return 0;
-}
 
 const pendingRenders = new Set<WTerm>();
 let renderFrameId: number | null = null;
@@ -85,6 +62,32 @@ function assertScrollbackLines(lines: number): void {
   if (!Number.isInteger(lines) || lines < 0 || lines > 0xffffffff)
     throw new RangeError(`Invalid scrollback line count: ${lines}`);
 }
+
+function runEffect(effect: () => void, record: (error: unknown) => void): void {
+  try {
+    effect();
+  } catch (error) {
+    record(error);
+  }
+}
+
+function readBoxMetrics(element: HTMLElement) {
+  const style = getComputedStyle(element);
+  const px = (value: string) => parseFloat(value) || 0;
+  const borderTop = px(style.borderTopWidth);
+  const paddingTop = px(style.paddingTop);
+  return {
+    paddingTop,
+    paddingX: px(style.paddingLeft) + px(style.paddingRight),
+    paddingY: paddingTop + px(style.paddingBottom),
+    borderTop,
+    borderX: px(style.borderLeftWidth) + px(style.borderRightWidth),
+    borderY: borderTop + px(style.borderBottomWidth),
+    borderBox: style.boxSizing === "border-box",
+  };
+}
+
+type BoxMetrics = ReturnType<typeof readBoxMetrics>;
 
 /** Resolves the theme custom properties on `element` to 24-bit RGB values. */
 function readCssThemeColors(element: HTMLElement): TerminalThemeColors | null {
@@ -225,7 +228,7 @@ export class WTerm {
   private _pendingResizeScrollTop: number | null = null;
   private _rowHeight = 0;
   private _charWidth = 0;
-  private _windowSizeQueryState: 0 | 1 | 2 | 3 | 4 | 6 = 0;
+  private _boxCache: BoxMetrics | null = null;
   /** Theme color queries in the output, including ones cut by a write boundary. */
   private _themeQueries = new ThemeQueryScanner();
   private _search: SearchController;
@@ -393,7 +396,7 @@ export class WTerm {
         if (
           isLinkActivationModifier(
             event,
-            this.element.ownerDocument.defaultView?.navigator ?? navigator,
+            this.element.ownerDocument.defaultView?.navigator,
           ) ||
           event.detail === 0
         ) {
@@ -443,7 +446,7 @@ export class WTerm {
         "link-modifier-active",
         isLinkActivationModifier(
           event,
-          this.element.ownerDocument.defaultView?.navigator ?? navigator,
+          this.element.ownerDocument.defaultView?.navigator,
         ),
       );
     };
@@ -517,6 +520,7 @@ export class WTerm {
 
   async init(): Promise<this> {
     try {
+      this._boxCache = null;
       if (this._coreOption) {
         this.bridge = this._coreOption;
       } else {
@@ -682,6 +686,7 @@ export class WTerm {
    * Pass `null` to drop them and answer color queries from the page's CSS again.
    */
   setThemeColors(colors: TerminalThemeColors | null): void {
+    this._boxCache = null;
     if (colors === null) {
       if (this._destroyed) return;
       this._themeColors = null;
@@ -746,20 +751,22 @@ export class WTerm {
     // The scanner carries sequence state across writes. A reply that reports
     // the new scheme on its own is enough, so only then does the update skip
     // the mode 2031 report.
-    const themeQuery = this._themeQueries.scan(data);
+    const windowSizeQueries: (14 | 16)[] = [];
+    const themeQuery = this._themeQueries.scan(data, windowSizeQueries);
     if (themeQuery)
       this._syncCssThemeColors({
         quiet: this._queryReportsScheme(themeQuery),
       });
-    const windowSizeQueries = this._collectWindowSizeQueries(data);
     let deliveryError: unknown;
     let hasDeliveryError = false;
+    let drained = false;
     const recordDeliveryError = (error: unknown) => {
       if (hasDeliveryError) return;
       hasDeliveryError = true;
       deliveryError = error;
     };
     const drain = () => {
+      drained = true;
       const result = this._deliverCoreEffects();
       if (result.hasError) recordDeliveryError(result.error);
     };
@@ -768,15 +775,8 @@ export class WTerm {
     } else {
       this.bridge.writeRaw(data, drain);
     }
-    const synchronized = this.bridge.synchronizedOutput?.() ?? false;
-    const generation = this.bridge.synchronizedOutputGeneration?.() ?? 0;
-    this._updateSynchronizedOutput(synchronized, generation);
-    this._invalidateSearch(true);
-    if (this._synchronizedOutputState !== "held") {
-      this._setupRendererIfNeeded();
-      this._scheduleRender();
-    }
-    drain();
+    this._syncAfterChange();
+    if (!drained) drain();
     for (const listener of this._outputListeners) listener();
     for (const query of windowSizeQueries) {
       try {
@@ -841,39 +841,23 @@ export class WTerm {
     const result = this._drainResponses();
     if (result.hasError) record(result.error);
     const bells = this.bridge?.getBellCount?.() ?? 0;
-    if (bells > 0) {
-      try {
-        this.onBell?.(bells);
-      } catch (error) {
-        record(error);
-      }
-    }
+    if (bells > 0) runEffect(() => this.onBell?.(bells), record);
     // Titles, like replies and bells, must reach the host even without paint.
-    try {
-      this._deliverTitle();
-    } catch (error) {
-      record(error);
-    }
-    try {
+    runEffect(() => this._deliverTitle(), record);
+    runEffect(() => {
       const text = this.bridge?.getClipboardWrite?.() ?? null;
       if (text !== null && !this._destroyed) this.onClipboardWrite?.(text);
-    } catch (error) {
-      record(error);
-    }
-    try {
+    }, record);
+    runEffect(() => {
       const state = this.bridge?.getShellIntegrationState?.() ?? null;
       if (state !== null) this._shellIntegration = state;
       if (state !== null && !this._destroyed) this.onShellIntegration?.(state);
-    } catch (error) {
-      record(error);
-    }
-    try {
+    }, record);
+    runEffect(() => {
       const uri = this.bridge?.getWorkingDirectory?.() ?? null;
       if (uri !== null) this._workingDirectory = uri || null;
       if (uri !== null && !this._destroyed) this.onWorkingDirectory?.(uri);
-    } catch (error) {
-      record(error);
-    }
+    }, record);
     return { hasError, error: firstError };
   }
 
@@ -886,14 +870,7 @@ export class WTerm {
     this.renderer?.beforeMutation(this.bridge);
     this._historySelection.invalidate();
     const result = this._deliverCoreEffects();
-    const synchronized = this.bridge.synchronizedOutput?.() ?? false;
-    const generation = this.bridge.synchronizedOutputGeneration?.() ?? 0;
-    this._updateSynchronizedOutput(synchronized, generation);
-    this._invalidateSearch(true);
-    if (this._synchronizedOutputState !== "held") {
-      this._setupRendererIfNeeded();
-      this._scheduleRender();
-    }
+    this._syncAfterChange();
     for (const listener of this._outputListeners) listener();
     if (result.hasError) {
       // There is no write call to throw from; surface it like an event handler.
@@ -912,36 +889,25 @@ export class WTerm {
       this.resize(size.cols, size.rows);
   }
 
+  private _box(): BoxMetrics {
+    return (this._boxCache ??= readBoxMetrics(this.element));
+  }
+
   private _measureGridSize(): { cols: number; rows: number } | null {
     const measured = this._measureCharSize();
     if (!measured) return null;
-    const style = getComputedStyle(this.element);
+    const box = this._box();
     const rect = this.element.getBoundingClientRect();
-    const pixels = (value: string) => parseFloat(value) || 0;
-    const bordersX =
-      pixels(style.borderLeftWidth) + pixels(style.borderRightWidth);
-    const bordersY =
-      pixels(style.borderTopWidth) + pixels(style.borderBottomWidth);
     const scrollbarWidth = Math.max(
       0,
-      this.element.offsetWidth - this.element.clientWidth - bordersX,
+      this.element.offsetWidth - this.element.clientWidth - box.borderX,
     );
     const scrollbarHeight = Math.max(
       0,
-      this.element.offsetHeight - this.element.clientHeight - bordersY,
+      this.element.offsetHeight - this.element.clientHeight - box.borderY,
     );
-    const width =
-      rect.width -
-      pixels(style.paddingLeft) -
-      pixels(style.paddingRight) -
-      bordersX -
-      scrollbarWidth;
-    const height =
-      rect.height -
-      pixels(style.paddingTop) -
-      pixels(style.paddingBottom) -
-      bordersY -
-      scrollbarHeight;
+    const width = rect.width - box.paddingX - box.borderX - scrollbarWidth;
+    const height = rect.height - box.paddingY - box.borderY - scrollbarHeight;
     if (width <= 0 || height <= 0) return null;
     const cols = Math.max(1, Math.floor(width / measured.charWidth));
     const rows = Math.max(1, Math.floor(height / measured.rowHeight));
@@ -950,6 +916,7 @@ export class WTerm {
 
   resize(cols: number, rows: number): void {
     if (!this.bridge || this._destroyed) return;
+    this._boxCache = null;
     markSelectionChanged(this.element.ownerDocument);
     this._textCapture.cancel();
     this._rectangleDrag.cancel();
@@ -1385,10 +1352,6 @@ export class WTerm {
     renderFrameId = null;
     const frames = new Map<WTerm, RenderFrame>();
     const terminals = Array.from(pendingRenders);
-    for (const document of new Set(
-      terminals.map((terminal) => terminal.element.ownerDocument),
-    ))
-      markSelectionChanged(document);
     for (const phase of ["read", "render", "measure", "scroll", "finish"]) {
       for (const terminal of terminals) {
         try {
@@ -1483,6 +1446,17 @@ export class WTerm {
     else this._scheduleRender();
   }
 
+  private _syncAfterChange(): void {
+    const synchronized = this.bridge?.synchronizedOutput?.() ?? false;
+    const generation = this.bridge?.synchronizedOutputGeneration?.() ?? 0;
+    this._updateSynchronizedOutput(synchronized, generation);
+    this._invalidateSearch(true);
+    if (this._synchronizedOutputState !== "held") {
+      this._setupRendererIfNeeded();
+      this._scheduleRender();
+    }
+  }
+
   private _setupRendererIfNeeded(): void {
     if (!this._rendererNeedsSetup) return;
     this._setupRenderer();
@@ -1532,10 +1506,7 @@ export class WTerm {
     const clientHeight = this.element.clientHeight;
     this._pinnedToBottom =
       this.element.scrollHeight - viewportScrollTop - clientHeight < 5;
-    const style = getComputedStyle(this.element);
-    const padding =
-      (parseFloat(style.paddingTop) || 0) +
-      (parseFloat(style.paddingBottom) || 0);
+    const padding = this._box().paddingY;
     const scrollbackCount = this.bridge.getScrollbackCount();
     const discardedCount = this.bridge.getScrollbackDiscardedCount?.();
     const discardedDelta =
@@ -1693,57 +1664,6 @@ export class WTerm {
     return { hasError, error: firstError };
   }
 
-  /**
-   * Kitty uses xterm window reports to discover the pixel geometry needed for
-   * image placement. The core intentionally does not know about the browser
-   * viewport, so these two queries are answered at the DOM boundary.
-   */
-  private _collectWindowSizeQueries(data: string | Uint8Array): (14 | 16)[] {
-    const queries: (14 | 16)[] = [];
-    let state = this._windowSizeQueryState;
-    let index = 0;
-    while (index < data.length) {
-      if (state === 0) {
-        // Skip ordinary output in bulk, jumping straight to `ESC [ 1`: SGR-heavy
-        // output has an ESC every few bytes. ASCII queries can be recognized in
-        // raw bytes without allocating or decoding a copy of every write.
-        const found = findQueryPrefix(data, index);
-        if (found < 0) {
-          // A prefix cut by the end of this write resumes in the next one.
-          state = trailingQueryState(data);
-          index = data.length;
-          break;
-        }
-        state = 3;
-        index = found + 3;
-        continue;
-      }
-      const code =
-        typeof data === "string" ? data.charCodeAt(index) : data[index];
-      index++;
-      const restart = code === 0x1b ? 1 : 0;
-      switch (state) {
-        case 1: // ESC
-          state = code === 0x5b ? 2 : restart;
-          break;
-        case 2: // ESC [
-          state = code === 0x31 ? 3 : restart;
-          break;
-        case 3: // ESC [ 1
-          state = code === 0x34 ? 4 : code === 0x36 ? 6 : restart;
-          break;
-        case 4:
-        case 6:
-          if (code === 0x74) queries.push(state === 4 ? 14 : 16);
-          state = restart;
-          break;
-      }
-    }
-    // Only the matched ASCII prefix survives, including across mixed writes.
-    this._windowSizeQueryState = state;
-    return queries;
-  }
-
   private _windowSizeResponse(query: 14 | 16): string {
     const { width, height } = this._pixelSize();
     if (query === 14) {
@@ -1755,20 +1675,13 @@ export class WTerm {
   }
 
   private _pixelSize(): { width: number; height: number } {
-    const style = getComputedStyle(this.element);
-    const horizontalPadding =
-      (parseFloat(style.paddingLeft) || 0) +
-      (parseFloat(style.paddingRight) || 0);
-    const verticalPadding =
-      (parseFloat(style.paddingTop) || 0) +
-      (parseFloat(style.paddingBottom) || 0);
-
-    let width = this.element.clientWidth - horizontalPadding;
-    let height = this.element.clientHeight - verticalPadding;
+    const box = (this._boxCache = readBoxMetrics(this.element));
+    let width = this.element.clientWidth - box.paddingX;
+    let height = this.element.clientHeight - box.paddingY;
     if (width <= 0 || height <= 0) {
       const rect = this.element.getBoundingClientRect();
-      width = rect.width - horizontalPadding;
-      height = rect.height - verticalPadding;
+      width = rect.width - box.paddingX;
+      height = rect.height - box.paddingY;
     }
 
     // A hidden element has no layout box. The measured cell geometry still
@@ -1785,16 +1698,9 @@ export class WTerm {
 
   private _lockHeight(): void {
     const rh = this._rowHeight || 17;
-    const gridHeight = this.rows * rh;
-    const cs = getComputedStyle(this.element);
-    let extra =
-      (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-    if (cs.boxSizing === "border-box") {
-      extra +=
-        (parseFloat(cs.borderTopWidth) || 0) +
-        (parseFloat(cs.borderBottomWidth) || 0);
-    }
-    this.element.style.height = `${gridHeight + extra}px`;
+    const box = (this._boxCache = readBoxMetrics(this.element));
+    const extra = box.paddingY + (box.borderBox ? box.borderY : 0);
+    this.element.style.height = `${this.rows * rh + extra}px`;
   }
 
   private _setRowHeight(): void {
@@ -1816,6 +1722,7 @@ export class WTerm {
     charWidth: number;
     rowHeight: number;
   } | null {
+    this._boxCache = null;
     const row = document.createElement("div");
     row.className = "term-row";
     row.style.visibility = "hidden";
@@ -1870,7 +1777,9 @@ export class WTerm {
         if (entry.target === this.element) containerRect = entry.contentRect;
       }
       this._lastContainerRect = containerRect ?? null;
-      this._fitAutoResize();
+      this._boxCache = null;
+      if (this.autoResize) this._fitAutoResize();
+      else this._measureCharSize();
     });
     this.resizeObserver.observe(probe);
     if (this.autoResize) this.resizeObserver.observe(this.element);
@@ -1915,11 +1824,8 @@ export class WTerm {
     const coveredTop = viewport.offsetTop + viewport.height;
     if (coveredTop >= layoutBottom) return contentHeight;
     const rect = this.element.getBoundingClientRect();
-    const style = getComputedStyle(this.element);
-    const top =
-      rect.top +
-      (parseFloat(style.borderTopWidth) || 0) +
-      (parseFloat(style.paddingTop) || 0);
+    const box = this._box();
+    const top = rect.top + box.borderTop + box.paddingTop;
     const covered = Math.max(
       0,
       Math.min(top + contentHeight, layoutBottom) - Math.max(top, coveredTop),
@@ -1945,10 +1851,10 @@ export class WTerm {
   }
 
   private _fitAutoResize(): void {
+    if (!this.autoResize || this._destroyed) return;
     const containerRect = this._lastContainerRect;
     const measured = this._measureCharSize();
-    if (!measured || !this.autoResize || !containerRect || this._destroyed)
-      return;
+    if (!measured || !containerRect) return;
     const { charWidth, rowHeight } = measured;
     const contentHeight = containerRect.height;
     const height = this._visibleContentHeight(contentHeight);
@@ -1975,7 +1881,6 @@ export class WTerm {
     this._outputAnnouncements.destroy();
     this._search.cancel();
     this.onSearchChange = null;
-    this._windowSizeQueryState = 0;
     this._themeQueries = new ThemeQueryScanner();
     this._cancelScheduledRender();
     this._cancelSynchronizedOutputFallback();

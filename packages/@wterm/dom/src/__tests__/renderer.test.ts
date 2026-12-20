@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Renderer } from "../renderer.js";
-import { markSelectionChanged } from "../selection-state.js";
+import { markSelectionChanged } from "../selection.js";
 import type { CellData, CursorState, TerminalPosition } from "@wterm/core";
 
 function createMockBridge(cols: number, rows: number, grid: CellData[][] = []) {

@@ -2,7 +2,7 @@ import type { TerminalCore } from "@wterm/core";
 
 import { scanText } from "./text-capture.js";
 import type { RectangleSelection } from "./rectangle-selection.js";
-import { markSelectionChanged, selectionMayExist } from "./selection-state.js";
+import { markSelectionChanged, selectionMayExist } from "./selection.js";
 
 const owners = new WeakMap<Document, HistorySelection>();
 
@@ -37,7 +37,7 @@ export class HistorySelection {
 
   /** Height the sticky status line adds to the terminal's scroll height. */
   get statusHeight(): number {
-    return this.status.offsetHeight;
+    return this.status.textContent ? this.status.offsetHeight : 0;
   }
 
   getText(): string | null {
