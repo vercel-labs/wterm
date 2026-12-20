@@ -187,6 +187,14 @@ export interface TerminalCore {
 
   // -- Grid --
   getCell(row: number, col: number): CellData;
+  /** Reads one row range directly when supported; null means unavailable or out of range. */
+  readRowText?(
+    history: boolean,
+    index: number,
+    startCol: number,
+    endCol: number,
+    trimTrailing: boolean,
+  ): string | null;
   /** Zero-based live row. Null means unavailable or out of range. */
   getRowMetadata?(row: number): TerminalRowMetadata | null;
   /** Live row identity that follows content across scrolls; null when unavailable. */
