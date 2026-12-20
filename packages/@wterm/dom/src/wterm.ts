@@ -37,6 +37,12 @@ const TEXT_SYNC_IDLE_MS = 150;
 
 const pendingRenders = new Set<WTerm>();
 let renderFrameId: number | null = null;
+type ListenerRecord = [
+  EventTarget,
+  string,
+  EventListener,
+  boolean | AddEventListenerOptions | undefined,
+];
 
 interface RenderFrame {
   scrollTop: number;
@@ -63,12 +69,34 @@ function assertScrollbackLines(lines: number): void {
     throw new RangeError(`Invalid scrollback line count: ${lines}`);
 }
 
-function runEffect(effect: () => void, record: (error: unknown) => void): void {
+type ErrorSink = (error: unknown) => void;
+
+function runEffect(effect: () => void, fail?: ErrorSink): void {
   try {
     effect();
   } catch (error) {
-    record(error);
+    fail?.(error);
   }
+}
+
+function captureFailure() {
+  const result = { hasError: false } as { hasError: boolean; error?: unknown };
+  const fail: ErrorSink = (error) => {
+    if (!result.hasError) {
+      result.hasError = true;
+      result.error = error;
+    }
+  };
+  return [result, fail] as const;
+}
+
+function themeValues(colors: TerminalThemeColors): number[] {
+  return [
+    colors.foreground,
+    colors.background,
+    colors.cursor,
+    ...colors.palette,
+  ];
 }
 
 function readBoxMetrics(element: HTMLElement) {
@@ -242,9 +270,6 @@ export class WTerm {
   private _onClickFocus: (event: MouseEvent) => void;
   private _onScroll: () => void;
   private _onModifierChange: (event: KeyboardEvent) => void;
-  private _onWindowBlur: () => void;
-  private _onBeforePrint: () => void;
-  private _onAfterPrint: () => void;
   private _onCopy: (event: ClipboardEvent) => void;
   private _onMouseSelect: (event: MouseEvent) => void;
   private _webmcp: WebMCPOptions | null;
@@ -265,17 +290,32 @@ export class WTerm {
   onSearchChange: ((state: SearchState) => void) | null;
 
   private _container: HTMLDivElement;
+  private _listeners: ListenerRecord[] = [];
+
+  private _listen<E extends Event = Event>(
+    target: EventTarget | null | undefined,
+    type: string,
+    listener: (event: E) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (!target) return;
+    const handler = listener as EventListener;
+    target.addEventListener(type, handler, options);
+    this._listeners.push([target, type, handler, options]);
+  }
 
   constructor(element: HTMLElement, options: WTermOptions = {}) {
     this.element = element;
+    const doc = element.ownerDocument;
+    const view = doc.defaultView;
     this._coreOption = options.core;
     this._initialColsExplicit = options.cols !== undefined;
     this._initialRowsExplicit = options.rows !== undefined;
     this.wasmUrl = options.wasmUrl;
     this._rendererOption = options.renderer ?? "dom";
     if (this._rendererOption === "webgl") {
-      element.addEventListener("mousedown", this._onTextNeeded, true);
-      element.addEventListener("wheel", this._onTextNeeded, {
+      this._listen(element, "mousedown", this._onTextNeeded, true);
+      this._listen(element, "wheel", this._onTextNeeded, {
         capture: true,
         passive: true,
       });
@@ -379,10 +419,7 @@ export class WTerm {
         this._outputAnnouncements.invalidate();
       }
     };
-    this.element.ownerDocument.addEventListener(
-      "visibilitychange",
-      this._onVisibilityChange,
-    );
+    this._listen(doc, "visibilitychange", this._onVisibilityChange);
     this.element.classList.toggle("cursor-blink", options.cursorBlink === true);
     this.element.classList.toggle(
       "cursor-steady",
@@ -439,8 +476,8 @@ export class WTerm {
     // Expand after native mouse selection finishes. Cancelling mousedown
     // leaves Chromium/WebKit's previous selection gesture active, which can
     // collapse a replacement range on mouseup. Run before click-to-focus.
-    this.element.addEventListener("click", this._onMouseSelect);
-    this.element.addEventListener("click", this._onClickFocus);
+    this._listen(element, "click", this._onMouseSelect);
+    this._listen(element, "click", this._onClickFocus);
     this._onModifierChange = (event) => {
       this.element.classList.toggle(
         "link-modifier-active",
@@ -450,31 +487,13 @@ export class WTerm {
         ),
       );
     };
-    this._onWindowBlur = () => {
+    this._listen(doc, "keydown", this._onModifierChange);
+    this._listen(doc, "keyup", this._onModifierChange);
+    this._listen(view, "blur", () => {
       this.element.classList.remove("link-modifier-active");
-    };
-    this.element.ownerDocument.addEventListener(
-      "keydown",
-      this._onModifierChange,
-    );
-    this.element.ownerDocument.addEventListener(
-      "keyup",
-      this._onModifierChange,
-    );
-    this.element.ownerDocument.defaultView?.addEventListener(
-      "blur",
-      this._onWindowBlur,
-    );
-    this._onBeforePrint = () => this._setPrintMode(true);
-    this._onAfterPrint = () => this._setPrintMode(false);
-    this.element.ownerDocument.defaultView?.addEventListener(
-      "beforeprint",
-      this._onBeforePrint,
-    );
-    this.element.ownerDocument.defaultView?.addEventListener(
-      "afterprint",
-      this._onAfterPrint,
-    );
+    });
+    this._listen(view, "beforeprint", () => this._setPrintMode(true));
+    this._listen(view, "afterprint", () => this._setPrintMode(false));
     this._onScroll = () => {
       if (this._pendingResizeScrollTop !== null) return;
       const atBottom = this._isScrolledToBottom();
@@ -494,7 +513,7 @@ export class WTerm {
       this._shouldScrollToBottom = false;
       this._scheduleRender();
     };
-    this.element.addEventListener("scroll", this._onScroll, { passive: true });
+    this._listen(element, "scroll", this._onScroll, { passive: true });
     this._onCopy = (event) => {
       if (event.defaultPrevented || !event.clipboardData) return;
       const target = event.target;
@@ -515,7 +534,7 @@ export class WTerm {
       event.clipboardData.setData("text/plain", text);
       event.preventDefault();
     };
-    this.element.ownerDocument.addEventListener("copy", this._onCopy);
+    this._listen(doc, "copy", this._onCopy);
   }
 
   async init(): Promise<this> {
@@ -571,16 +590,10 @@ export class WTerm {
           this._charWidth > 0 && this._rowHeight > 0
             ? { charWidth: this._charWidth, rowHeight: this._rowHeight }
             : null,
-        () => {
-          this._rectangleDrag.cancel();
-          this._historySelection.clear();
-          this._scrollToBottom();
-        },
+        () => this._resetInputState(),
         (data) => {
           this._outputAnnouncements.input();
-          this._rectangleDrag.cancel();
-          this._historySelection.clear();
-          this._scrollToBottom();
+          this._resetInputState();
           if (this.onBinary) {
             this.onBinary(data);
           } else if (!this.onData) {
@@ -594,10 +607,7 @@ export class WTerm {
             void this.selectAll();
           },
           hasSelection: () => this._historySelection.active,
-          clearSelection: () => {
-            this._rectangleDrag.cancel();
-            this._historySelection.clear();
-          },
+          clearSelection: () => this._clearSelection(),
         },
       );
 
@@ -607,7 +617,7 @@ export class WTerm {
       }
 
       this.input.focus();
-      this._initialRender();
+      this._doRender();
       this._registerWebMCP();
       if (this.cols !== initialCols || this.rows !== initialRows)
         this.onResize?.(this.cols, this.rows);
@@ -694,36 +704,28 @@ export class WTerm {
         this.element.style.removeProperty(property);
       this._cssThemeKey = null;
       this._syncCssThemeColors();
-      this.renderer?.invalidateColors();
-      this._scheduleRender();
-      this._deliverThemeReport();
-      return;
-    }
-    const values = [
-      colors.foreground,
-      colors.background,
-      colors.cursor,
-      ...colors.palette,
-    ];
-    if (
-      colors.palette.length !== 16 ||
-      values.some(
-        (value) => !Number.isInteger(value) || value < 0 || value > 0xffffff,
+    } else {
+      const values = themeValues(colors);
+      if (
+        colors.palette.length !== 16 ||
+        values.some(
+          (value) => !Number.isInteger(value) || value < 0 || value > 0xffffff,
+        )
       )
-    )
-      throw new RangeError(
-        "Theme colors must be 24-bit RGB values with exactly 16 palette entries",
+        throw new RangeError(
+          "Theme colors must be 24-bit RGB values with exactly 16 palette entries",
+        );
+      if (this._destroyed) return;
+      const copy = { ...colors, palette: [...colors.palette] };
+      this.bridge?.setThemeColors?.(copy);
+      this._themeColors = copy;
+      values.forEach((value, index) =>
+        this.element.style.setProperty(
+          THEME_PROPERTIES[index],
+          `#${value.toString(16).padStart(6, "0")}`,
+        ),
       );
-    if (this._destroyed) return;
-    const copy = { ...colors, palette: [...colors.palette] };
-    this.bridge?.setThemeColors?.(copy);
-    this._themeColors = copy;
-    values.forEach((value, index) =>
-      this.element.style.setProperty(
-        THEME_PROPERTIES[index],
-        `#${value.toString(16).padStart(6, "0")}`,
-      ),
-    );
+    }
     this.renderer?.invalidateColors();
     this._scheduleRender();
     this._deliverThemeReport();
@@ -734,7 +736,8 @@ export class WTerm {
    * change right away, so the reply goes out without waiting for output.
    */
   private _deliverThemeReport(): void {
-    const result = this._drainResponses();
+    const [result, record] = captureFailure();
+    this._drainResponses(record);
     if (result.hasError) throw result.error;
   }
 
@@ -757,35 +760,20 @@ export class WTerm {
       this._syncCssThemeColors({
         quiet: this._queryReportsScheme(themeQuery),
       });
-    let deliveryError: unknown;
-    let hasDeliveryError = false;
+    const [result, record] = captureFailure();
     let drained = false;
-    const recordDeliveryError = (error: unknown) => {
-      if (hasDeliveryError) return;
-      hasDeliveryError = true;
-      deliveryError = error;
-    };
     const drain = () => {
       drained = true;
-      const result = this._deliverCoreEffects();
-      if (result.hasError) recordDeliveryError(result.error);
+      this._deliverCoreEffects(record);
     };
-    if (typeof data === "string") {
-      this.bridge.writeString(data, drain);
-    } else {
-      this.bridge.writeRaw(data, drain);
-    }
+    if (typeof data === "string") this.bridge.writeString(data, drain);
+    else this.bridge.writeRaw(data, drain);
     this._syncAfterChange();
     if (!drained) drain();
     for (const listener of this._outputListeners) listener();
-    for (const query of windowSizeQueries) {
-      try {
-        this.onData?.(this._windowSizeResponse(query));
-      } catch (error) {
-        recordDeliveryError(error);
-      }
-    }
-    if (hasDeliveryError) throw deliveryError;
+    for (const query of windowSizeQueries)
+      runEffect(() => this.onData?.(this._windowSizeResponse(query)), record);
+    if (result.hasError) throw result.error;
   }
 
   /**
@@ -815,12 +803,7 @@ export class WTerm {
       return;
     }
     if (!colors) return;
-    const key = [
-      colors.foreground,
-      colors.background,
-      colors.cursor,
-      ...colors.palette,
-    ].join();
+    const key = themeValues(colors).join();
     if (key === this._cssThemeKey) return;
     this._cssThemeKey = key;
     this.bridge.setThemeColors(colors, options);
@@ -830,16 +813,8 @@ export class WTerm {
    * Hands replies, bells, titles, clipboard writes, shell state and the
    * working directory to the host. Returns the first host callback error.
    */
-  private _deliverCoreEffects(): { hasError: boolean; error?: unknown } {
-    let hasError = false;
-    let firstError: unknown;
-    const record = (error: unknown) => {
-      if (hasError) return;
-      hasError = true;
-      firstError = error;
-    };
-    const result = this._drainResponses();
-    if (result.hasError) record(result.error);
+  private _deliverCoreEffects(record: ErrorSink): void {
+    this._drainResponses(record);
     const bells = this.bridge?.getBellCount?.() ?? 0;
     if (bells > 0) runEffect(() => this.onBell?.(bells), record);
     // Titles, like replies and bells, must reach the host even without paint.
@@ -858,7 +833,6 @@ export class WTerm {
       if (uri !== null) this._workingDirectory = uri || null;
       if (uri !== null && !this._destroyed) this.onWorkingDirectory?.(uri);
     }, record);
-    return { hasError, error: firstError };
   }
 
   /** New state from a core that applies writes asynchronously. */
@@ -869,7 +843,8 @@ export class WTerm {
     this._rectangleDrag.cancel();
     this.renderer?.beforeMutation(this.bridge);
     this._historySelection.invalidate();
-    const result = this._deliverCoreEffects();
+    const [result, record] = captureFailure();
+    this._deliverCoreEffects(record);
     this._syncAfterChange();
     for (const listener of this._outputListeners) listener();
     if (result.hasError) {
@@ -928,11 +903,8 @@ export class WTerm {
     this._outputAnnouncements.invalidate();
     this.cols = this.bridge.getCols();
     this.rows = this.bridge.getRows();
-    const synchronized = this.bridge.synchronizedOutput?.() ?? false;
-    const generation = this.bridge.synchronizedOutputGeneration?.() ?? 0;
-    if (this._updateSynchronizedOutput(synchronized, generation)) {
-      this._rendererNeedsSetup = true;
-    } else {
+    if (this._updateSynchronizedOutput()) this._rendererNeedsSetup = true;
+    else {
       this._setupRenderer();
       this._scheduleRender();
     }
@@ -1178,8 +1150,7 @@ export class WTerm {
   ): boolean {
     if (this._destroyed || !this.bridge || !this.renderer) return false;
     return this.renderer.select(this.bridge, position, unit, () => {
-      this._rectangleDrag.cancel();
-      this._historySelection.clear();
+      this._clearSelection();
       const active = this.element.ownerDocument.activeElement;
       if (
         active instanceof HTMLElement &&
@@ -1190,10 +1161,19 @@ export class WTerm {
     });
   }
 
-  /** Clear custom selection and any native selection wholly owned by this terminal. */
-  clearSelection(): void {
+  private _clearSelection(): void {
     this._rectangleDrag.cancel();
     this._historySelection.clear();
+  }
+
+  private _resetInputState(): void {
+    this._clearSelection();
+    this._scrollToBottom();
+  }
+
+  /** Clear custom selection and any native selection wholly owned by this terminal. */
+  clearSelection(): void {
+    this._clearSelection();
     const selection = this.element.ownerDocument.getSelection();
     if (!selection || selection.isCollapsed) return;
     for (let index = 0; index < selection.rangeCount; index++) {
@@ -1304,11 +1284,7 @@ export class WTerm {
   }
 
   focus(): void {
-    if (this.input) {
-      this.input.focus();
-    } else {
-      this.element.focus();
-    }
+    (this.input ?? this.element).focus();
   }
 
   /** Brings the DOM text current once GPU-painted output goes quiet. */
@@ -1377,32 +1353,24 @@ export class WTerm {
     }
   }
 
-  private _updateSynchronizedOutput(
-    synchronized: boolean,
-    generation: number,
-  ): boolean {
+  private _updateSynchronizedOutput(): boolean {
+    const synchronized = this.bridge?.synchronizedOutput?.() ?? false;
+    const generation = this.bridge?.synchronizedOutputGeneration?.() ?? 0;
+    const changed = generation !== this._synchronizedOutputGeneration;
     if (!synchronized) {
-      if (this._synchronizedOutputState === "held") {
+      if (this._synchronizedOutputState === "held")
         this._cancelSynchronizedOutputFallback();
-      }
       this._synchronizedOutputState = "idle";
       return false;
     }
-    if (
-      this._synchronizedOutputState === "held" &&
-      generation !== this._synchronizedOutputGeneration
-    ) {
+    if (this._synchronizedOutputState === "held" && changed) {
       this._armSynchronizedOutputFallback(generation);
       return true;
-    } else if (
-      this._synchronizedOutputState === "passthrough" &&
-      generation !== this._synchronizedOutputGeneration
-    ) {
+    }
+    if (this._synchronizedOutputState === "passthrough" && changed)
       this._synchronizedOutputState = "idle";
-    }
-    if (this._synchronizedOutputState !== "idle") {
+    if (this._synchronizedOutputState !== "idle")
       return this._synchronizedOutputState === "held";
-    }
     this._synchronizedOutputState = "held";
     this._cancelScheduledRender();
     this._armSynchronizedOutputFallback(generation);
@@ -1447,11 +1415,9 @@ export class WTerm {
   }
 
   private _syncAfterChange(): void {
-    const synchronized = this.bridge?.synchronizedOutput?.() ?? false;
-    const generation = this.bridge?.synchronizedOutputGeneration?.() ?? 0;
-    this._updateSynchronizedOutput(synchronized, generation);
+    const held = this._updateSynchronizedOutput();
     this._invalidateSearch(true);
-    if (this._synchronizedOutputState !== "held") {
+    if (!held) {
       this._setupRendererIfNeeded();
       this._scheduleRender();
     }
@@ -1464,14 +1430,9 @@ export class WTerm {
   }
 
   private _setupRenderer(): void {
-    if (!this._shouldScrollToBottom && this._pendingResizeScrollTop === null) {
+    if (!this._shouldScrollToBottom && this._pendingResizeScrollTop === null)
       this._pendingResizeScrollTop = this.element.scrollTop;
-    }
     this.renderer?.requestSetup();
-  }
-
-  private _initialRender(): void {
-    this._doRender();
   }
 
   private _doRender(): void {
@@ -1577,23 +1538,19 @@ export class WTerm {
   }
 
   private _measureRenderScroll(frame: RenderFrame): void {
-    if (this.renderer?.hasImageFlow) {
+    if (this.renderer?.hasImageFlow)
       frame.maxScrollTop = Math.max(
         0,
         this.element.scrollHeight - frame.clientHeight,
       );
-    }
   }
 
   private _scrollRender(frame: RenderFrame): void {
     this._pendingResizeScrollTop = null;
-    if (frame.followOutput) {
-      this._setScrollTop(frame.maxScrollTop, frame);
-    } else if (frame.restoreScroll) {
-      this._setScrollTop(frame.scrollTop, frame);
-    } else if (!frame.scrollbackCount && !this.renderer?.hasImageFlow) {
+    if (frame.followOutput) this._setScrollTop(frame.maxScrollTop, frame);
+    else if (frame.restoreScroll) this._setScrollTop(frame.scrollTop, frame);
+    else if (!frame.scrollbackCount && !this.renderer?.hasImageFlow)
       this._setScrollTop(0, frame);
-    }
   }
 
   private _finishRender(): void {
@@ -1646,29 +1603,19 @@ export class WTerm {
     this.onTitle?.(title);
   }
 
-  private _drainResponses(): { hasError: boolean; error?: unknown } {
-    if (!this.bridge) return { hasError: false };
-    let response: string | null;
-    let firstError: unknown;
-    let hasError = false;
-    while ((response = this.bridge.getResponse()) !== null) {
-      try {
-        if (this.onData) this.onData(response);
-      } catch (error) {
-        if (!hasError) {
-          hasError = true;
-          firstError = error;
-        }
-      }
+  private _drainResponses(record?: ErrorSink): void {
+    if (!this.bridge) return;
+    let response = this.bridge.getResponse();
+    while (response !== null) {
+      const reply = response;
+      runEffect(() => this.onData?.(reply), record);
+      response = this.bridge.getResponse();
     }
-    return { hasError, error: firstError };
   }
 
   private _windowSizeResponse(query: 14 | 16): string {
     const { width, height } = this._pixelSize();
-    if (query === 14) {
-      return `\x1b[4;${height};${width}t`;
-    }
+    if (query === 14) return `\x1b[4;${height};${width}t`;
     const cellWidth = Math.max(1, Math.round(this._charWidth));
     const cellHeight = Math.max(1, Math.round(this._rowHeight));
     return `\x1b[6;${cellHeight};${cellWidth}t`;
@@ -1789,8 +1736,8 @@ export class WTerm {
     const viewport = this.element.ownerDocument.defaultView?.visualViewport;
     if (this.autoResize && viewport) {
       this._visualViewport = viewport;
-      viewport.addEventListener("resize", this._onVisualViewportChange);
-      viewport.addEventListener("scroll", this._onVisualViewportChange);
+      this._listen(viewport, "resize", this._onVisualViewportChange);
+      this._listen(viewport, "scroll", this._onVisualViewportChange);
     }
   }
 
@@ -1886,51 +1833,16 @@ export class WTerm {
     this._cancelSynchronizedOutputFallback();
     if (this._textSyncTimer !== null) clearTimeout(this._textSyncTimer);
     this._textSyncTimer = null;
-    this.element.removeEventListener("mousedown", this._onTextNeeded, true);
-    this.element.removeEventListener("wheel", this._onTextNeeded, true);
+    for (const [target, type, listener, options] of this._listeners)
+      target.removeEventListener(type, listener, options);
+    this._listeners.length = 0;
     if (this.resizeObserver) this.resizeObserver.disconnect();
     if (this._visualViewportFrame)
       cancelAnimationFrame(this._visualViewportFrame);
-    this._visualViewport?.removeEventListener(
-      "resize",
-      this._onVisualViewportChange,
-    );
-    this._visualViewport?.removeEventListener(
-      "scroll",
-      this._onVisualViewportChange,
-    );
     this._visualViewport = null;
     if (this.input) this.input.destroy();
     this.renderer?.destroy();
     this.renderer = null;
-    this.element.removeEventListener("click", this._onClickFocus);
-    this.element.removeEventListener("click", this._onMouseSelect);
-    this.element.removeEventListener("scroll", this._onScroll);
-    this.element.ownerDocument.removeEventListener("copy", this._onCopy);
-    this.element.ownerDocument.removeEventListener(
-      "visibilitychange",
-      this._onVisibilityChange,
-    );
-    this.element.ownerDocument.removeEventListener(
-      "keydown",
-      this._onModifierChange,
-    );
-    this.element.ownerDocument.removeEventListener(
-      "keyup",
-      this._onModifierChange,
-    );
-    this.element.ownerDocument.defaultView?.removeEventListener(
-      "blur",
-      this._onWindowBlur,
-    );
-    this.element.ownerDocument.defaultView?.removeEventListener(
-      "beforeprint",
-      this._onBeforePrint,
-    );
-    this.element.ownerDocument.defaultView?.removeEventListener(
-      "afterprint",
-      this._onAfterPrint,
-    );
     this.element.classList.remove("link-modifier-active", "term-print-canvas");
     this.element.innerHTML = "";
     if (
