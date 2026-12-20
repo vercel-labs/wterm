@@ -71,6 +71,7 @@ export class GraphicsLayer {
   private maxImageWidth: number | undefined;
   private maxImageHeight: number | undefined;
   private flowRows = new Map<number, number>();
+  private hadGraphics = false;
 
   constructor(container: HTMLElement, options: GraphicsLayerOptions = {}) {
     this.container = container;
@@ -99,12 +100,18 @@ export class GraphicsLayer {
     this.generation = -1;
   }
 
+  private clearGraphics(): void {
+    if (!this.hadGraphics && this.flowRows.size === 0) return;
+    this.clearCanvases();
+    this.clearFlowReservations();
+    this.hadGraphics = false;
+  }
+
   reconcile(core: TerminalCore, viewport: GraphicsViewport): void {
     const getState = core.getGraphicsState;
     const getImage = core.getGraphicsImage;
     if (!getState || !getImage || !this.layer) {
-      this.clearCanvases();
-      this.clearFlowReservations();
+      this.clearGraphics();
       return;
     }
 
@@ -112,8 +119,7 @@ export class GraphicsLayer {
     try {
       state = getState.call(core);
     } catch {
-      this.clearCanvases();
-      this.clearFlowReservations();
+      this.clearGraphics();
       return;
     }
     if (
@@ -122,8 +128,11 @@ export class GraphicsLayer {
       !Array.isArray(state.images) ||
       !Array.isArray(state.placements)
     ) {
-      this.clearCanvases();
-      this.clearFlowReservations();
+      this.clearGraphics();
+      return;
+    }
+    if (state.placements.length === 0 && !this.hadGraphics) {
+      this.generation = state.generation;
       return;
     }
 
@@ -241,6 +250,8 @@ export class GraphicsLayer {
         );
       }
     }
+    this.hadGraphics =
+      this.canvases.size > 0 || this.cache.size > 0 || this.flowRows.size > 0;
   }
 
   destroy(): void {
@@ -251,6 +262,7 @@ export class GraphicsLayer {
     this.flowSpacer = null;
     this.cache.clear();
     this.generation = -1;
+    this.hadGraphics = false;
     this.clearFlowReservations();
   }
 
@@ -386,11 +398,7 @@ export class GraphicsLayer {
   }
 
   private clearFlowReservations(): void {
-    if (this.flowRows.size === 0) {
-      this.flowSpacer?.style.setProperty("height", "0px");
-      this.container.parentElement?.classList.remove("has-image-flow");
-      return;
-    }
+    if (this.flowRows.size === 0) return;
     const rows = this.container.querySelectorAll<HTMLElement>(
       ".term-row:not(.term-scrollback-row)",
     );

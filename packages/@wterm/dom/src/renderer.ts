@@ -39,6 +39,7 @@ const FLAG_REVERSE = 0x20;
 const FLAG_INVISIBLE = 0x40;
 const FLAG_STRIKETHROUGH = 0x80;
 const DEFAULT_SCROLLBACK_OVERSCAN_ROWS = 10;
+const EMPTY_CELL: CellData = { char: 0, fg: 256, bg: 256, flags: 0 };
 
 export interface RenderViewport {
   scrollTop: number;
@@ -173,13 +174,6 @@ function columnStyle(columns: number): string {
   return columns === 1 ? "" : `--term-span-cols:${columns};`;
 }
 
-function appendRun(parent: HTMLElement, text: string, style: string): void {
-  const span = document.createElement("span");
-  if (style) span.style.cssText = style;
-  span.textContent = text;
-  parent.appendChild(span);
-}
-
 function escapeHTML(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -263,76 +257,40 @@ const SNAP_5_8 = "round(calc(var(--term-row-height) * 0.625), 1px)";
 const SNAP_6_8 = "round(calc(var(--term-row-height) * 0.75), 1px)";
 const SNAP_7_8 = "round(calc(var(--term-row-height) * 0.875), 1px)";
 
+const VERTICAL_STOPS = [SNAP_7_8, SNAP_6_8, SNAP_5_8, SNAP_4_8];
+const VERTICAL_STOPS_LOW = [SNAP_3_8, SNAP_2_8, SNAP_1_8];
+const HORIZONTAL_STOPS = [87.5, 75, 62.5, 50, 37.5, 25, 12.5];
+const QUADRANT_MASKS = [4, 8, 1, 13, 9];
+const QUADRANT_MASKS_HIGH = [7, 11, 2, 6, 14];
+
 function getBlockBackground(cp: number, fg: string, bg: string): string {
-  switch (cp) {
-    case 0x2580:
-      return `linear-gradient(${fg} ${SNAP_4_8},${bg} ${SNAP_4_8})`;
-    case 0x2581:
-      return `linear-gradient(${bg} ${SNAP_7_8},${fg} ${SNAP_7_8})`;
-    case 0x2582:
-      return `linear-gradient(${bg} ${SNAP_6_8},${fg} ${SNAP_6_8})`;
-    case 0x2583:
-      return `linear-gradient(${bg} ${SNAP_5_8},${fg} ${SNAP_5_8})`;
-    case 0x2584:
-      return `linear-gradient(${bg} ${SNAP_4_8},${fg} ${SNAP_4_8})`;
-    case 0x2585:
-      return `linear-gradient(${bg} ${SNAP_3_8},${fg} ${SNAP_3_8})`;
-    case 0x2586:
-      return `linear-gradient(${bg} ${SNAP_2_8},${fg} ${SNAP_2_8})`;
-    case 0x2587:
-      return `linear-gradient(${bg} ${SNAP_1_8},${fg} ${SNAP_1_8})`;
-    case 0x2588:
-      return fg;
-    case 0x2589:
-      return `linear-gradient(to right,${fg} 87.5%,${bg} 87.5%)`;
-    case 0x258a:
-      return `linear-gradient(to right,${fg} 75%,${bg} 75%)`;
-    case 0x258b:
-      return `linear-gradient(to right,${fg} 62.5%,${bg} 62.5%)`;
-    case 0x258c:
-      return `linear-gradient(to right,${fg} 50%,${bg} 50%)`;
-    case 0x258d:
-      return `linear-gradient(to right,${fg} 37.5%,${bg} 37.5%)`;
-    case 0x258e:
-      return `linear-gradient(to right,${fg} 25%,${bg} 25%)`;
-    case 0x258f:
-      return `linear-gradient(to right,${fg} 12.5%,${bg} 12.5%)`;
-    case 0x2590:
-      return `linear-gradient(to right,${bg} 50%,${fg} 50%)`;
-    case 0x2591:
-      return `color-mix(in srgb,${fg} 25%,${bg})`;
-    case 0x2592:
-      return `color-mix(in srgb,${fg} 50%,${bg})`;
-    case 0x2593:
-      return `color-mix(in srgb,${fg} 75%,${bg})`;
-    case 0x2594:
-      return `linear-gradient(${fg} ${SNAP_1_8},${bg} ${SNAP_1_8})`;
-    case 0x2595:
-      return `linear-gradient(to right,${bg} 87.5%,${fg} 87.5%)`;
-    default: {
-      const QUADRANTS: Record<number, [boolean, boolean, boolean, boolean]> = {
-        0x2596: [false, false, true, false],
-        0x2597: [false, false, false, true],
-        0x2598: [true, false, false, false],
-        0x2599: [true, false, true, true],
-        0x259a: [true, false, false, true],
-        0x259b: [true, true, true, false],
-        0x259c: [true, true, false, true],
-        0x259d: [false, true, false, false],
-        0x259e: [false, true, true, false],
-        0x259f: [false, true, true, true],
-      };
-      const q = QUADRANTS[cp];
-      if (!q) return fg;
-      const [tl, tr, bl, br] = q;
-      if (tl && tr && bl && br) return fg;
-      // One layer over the whole cell: 50% tiles leave the far edges of the
-      // cell partly uncovered when it is a fractional number of device pixels,
-      // which shows the background through beside a filled quadrant.
-      const layer = (filled: boolean) => (filled ? fg : "transparent");
-      return `conic-gradient(${layer(tr)} 0 25%,${layer(br)} 0 50%,${layer(bl)} 0 75%,${layer(tl)} 0),${bg}`;
-    }
+  if (cp === 0x2580)
+    return `linear-gradient(${fg} ${SNAP_4_8},${bg} ${SNAP_4_8})`;
+  if (cp === 0x2588) return fg;
+  if (cp === 0x2594)
+    return `linear-gradient(${fg} ${SNAP_1_8},${bg} ${SNAP_1_8})`;
+  if (cp >= 0x2581 && cp <= 0x2587) {
+    const stop =
+      cp <= 0x2584
+        ? VERTICAL_STOPS[cp - 0x2581]
+        : VERTICAL_STOPS_LOW[cp - 0x2585];
+    return `linear-gradient(${bg} ${stop},${fg} ${stop})`;
   }
+  if (cp === 0x2590) return `linear-gradient(to right,${bg} 50%,${fg} 50%)`;
+  if (cp === 0x2595) return `linear-gradient(to right,${bg} 87.5%,${fg} 87.5%)`;
+  if (cp >= 0x2589 && cp <= 0x258f) {
+    const stop = HORIZONTAL_STOPS[cp - 0x2589];
+    return `linear-gradient(to right,${fg} ${stop}%,${bg} ${stop}%)`;
+  }
+  if (cp >= 0x2591 && cp <= 0x2593)
+    return `color-mix(in srgb,${fg} ${(cp - 0x2590) * 25}%,${bg})`;
+  const mask =
+    cp <= 0x259a
+      ? QUADRANT_MASKS[cp - 0x2596]
+      : QUADRANT_MASKS_HIGH[cp - 0x259b];
+  if (mask === undefined || mask === 15) return fg;
+  const layer = (bit: number) => (mask & bit ? fg : "transparent");
+  return `conic-gradient(${layer(2)} 0 25%,${layer(8)} 0 50%,${layer(4)} 0 75%,${layer(1)} 0),${bg}`;
 }
 
 // Keep box characters as text for selection and copy while painting their
@@ -468,6 +426,7 @@ export class Renderer {
   private gpuPalette: GpuPalette | null = null;
   private gpuCursor: GpuCursor | null = null;
   private gpuCoreCursor: CursorState | null = null;
+  private gpuAtlasGeneration = -1;
   private hostObserver: MutationObserver | null = null;
   private blinkTimer: ReturnType<typeof setInterval> | null = null;
   private cellCanvas: HTMLCanvasElement;
@@ -482,6 +441,9 @@ export class Renderer {
   private cellSuspended = false;
   private cellRowHeight = 0;
   private cellCharWidth = 0;
+  private cellCanvasTop = -1;
+  private cellDirtyMin = -1;
+  private cellDirtyMax = -1;
 
   get hasImageFlow(): boolean {
     return (
@@ -558,6 +520,7 @@ export class Renderer {
     this.graphics.setup();
     this.prevCursorRow = -1;
     this.prevCursorCol = -1;
+    this.cellCanvasTop = -1;
   }
 
   /**
@@ -609,6 +572,8 @@ export class Renderer {
     this.cellCanvas.width = 0;
     this.cellCanvas.height = 0;
     this.cellCanvas.hidden = true;
+    this.cellDirtyMin = -1;
+    this.cellDirtyMax = -1;
   }
 
   /** Allocates the canvas bitmap on the first row that has canvas cells. */
@@ -659,14 +624,26 @@ export class Renderer {
       }
     }
     this.cellBandUsed[rowIndex] = used;
-    this.cellContext!.putImageData(
-      image,
+    if (this.cellDirtyMin < 0 || rowIndex < this.cellDirtyMin)
+      this.cellDirtyMin = rowIndex;
+    if (rowIndex > this.cellDirtyMax) this.cellDirtyMax = rowIndex;
+  }
+
+  private flushCellBand(): void {
+    const min = this.cellDirtyMin;
+    const max = this.cellDirtyMax;
+    this.cellDirtyMin = -1;
+    this.cellDirtyMax = -1;
+    if (min < 0 || !this.cellImage || !this.cellContext) return;
+    const height = this.cellRowHeight;
+    this.cellContext.putImageData(
+      this.cellImage,
       0,
       0,
       0,
-      rowIndex * height,
-      width,
-      height,
+      min * height,
+      this.cellImage.width,
+      (max - min + 1) * height,
     );
   }
 
@@ -727,6 +704,15 @@ export class Renderer {
     let canvasUsed = false;
     let canvasText = "";
     let canvasCols = 0;
+    let hasStyle = false;
+    let sFg = 0,
+      sBg = 0,
+      sFlags = 0,
+      sIncludeBg = true;
+    let sFgRgb: number | undefined,
+      sBgRgb: number | undefined,
+      sUlRgb: number | undefined;
+    let sUlStyle: CellData["underlineStyle"];
 
     const appendContent = (
       content: RowPart,
@@ -802,8 +788,8 @@ export class Renderer {
     };
 
     for (let col = 0; col < this.cols; col++) {
-      const cell = getCell(col);
       const inBounds = col < lineLen;
+      const cell = inBounds ? getCell(col) : EMPTY_CELL;
       const cp = inBounds ? cell.char : 0;
       const width = inBounds ? (cell.width ?? 1) : 1;
       const cellLinkKey = inBounds ? linkIdentity(cell) : "";
@@ -924,6 +910,7 @@ export class Renderer {
         runText = "";
         runCells = [];
         runStart = col + 1;
+        hasStyle = false;
         continue;
       }
 
@@ -951,6 +938,7 @@ export class Renderer {
           runText = "";
           runCells = [];
           runStart = col + 1;
+          hasStyle = false;
           continue;
         }
 
@@ -973,6 +961,7 @@ export class Renderer {
         runText = "";
         runCells = [];
         runStart = col + 2;
+        hasStyle = false;
         continue;
       }
 
@@ -1010,18 +999,19 @@ export class Renderer {
         runText = "";
         runCells = [];
         runStart = col + 1;
+        hasStyle = false;
       } else {
         const ch =
           cell.chars ?? (inBounds && cp >= 32 ? String.fromCodePoint(cp) : " ");
         recordText(ch, col, 1, cell.spacerHead === true);
-        const style = inBounds
-          ? buildCellStyle(cell, canvasBackground === undefined)
-          : "";
 
         // Font fallback can give a narrow Unicode glyph a different advance
         // from ASCII. Bound each such cell (including complete graphemes) so
         // it cannot move later cells within a text run.
         if (ch.length !== 1 || ch.charCodeAt(0) > 0x7e) {
+          const style = inBounds
+            ? buildCellStyle(cell, canvasBackground === undefined)
+            : "";
           flushRun(col);
           const cursor = col === cursorCol;
           const box = BOX_STYLES[cp];
@@ -1040,7 +1030,36 @@ export class Renderer {
           runLinkKey = "";
           runLinkUri = undefined;
           runStart = col + 1;
+          hasStyle = false;
           continue;
+        }
+
+        const includeBg = canvasBackground === undefined;
+        const sameStyle =
+          inBounds &&
+          hasStyle &&
+          cell.fg === sFg &&
+          cell.bg === sBg &&
+          cell.fgRgb === sFgRgb &&
+          cell.bgRgb === sBgRgb &&
+          cell.flags === sFlags &&
+          cell.underlineStyle === sUlStyle &&
+          cell.underlineRgb === sUlRgb &&
+          includeBg === sIncludeBg;
+        let style = runStyle;
+        if (!sameStyle) {
+          style = inBounds ? buildCellStyle(cell, includeBg) : "";
+          hasStyle = inBounds;
+          if (inBounds) {
+            sFg = cell.fg;
+            sBg = cell.bg;
+            sFgRgb = cell.fgRgb;
+            sBgRgb = cell.bgRgb;
+            sFlags = cell.flags;
+            sUlStyle = cell.underlineStyle;
+            sUlRgb = cell.underlineRgb;
+            sIncludeBg = includeBg;
+          }
         }
 
         if (style !== runStyle || cellLinkKey !== runLinkKey) {
@@ -1451,7 +1470,9 @@ export class Renderer {
     });
     const canvasChanged = this.syncCellCanvas(viewport);
     const freshRows = this.syncLiveRows(core);
-    this.cellCanvas.style.top = `${core.getScrollbackCount() * (viewport?.rowHeight ?? 0)}px`;
+    const canvasTop = core.getScrollbackCount() * (viewport?.rowHeight ?? 0);
+    if (this.cellCanvasTop !== canvasTop)
+      this.cellCanvas.style.top = `${(this.cellCanvasTop = canvasTop)}px`;
 
     const cursor = core.getCursor();
     const cursorVisible = cursor.visible;
@@ -1497,6 +1518,7 @@ export class Renderer {
         content.metadata = metadata ? { ...metadata } : null;
       }
     }
+    this.flushCellBand();
 
     this.prevCursorRow = cursor.row;
     this.prevCursorCol = cursor.col;
@@ -1786,6 +1808,7 @@ export class Renderer {
       this.staleScrollback = true;
     const cursor = core.getCursor();
     this.gpuCoreCursor = cursor;
+    this.gpuAtlasGeneration = this.gpu.atlasGeneration;
     this._applyGpuCursor();
     core.clearDirty();
     this.gpuAllDirty = false;
@@ -1811,10 +1834,19 @@ export class Renderer {
     return true;
   }
 
+  private _gpuStale(): boolean {
+    const stale =
+      !this.gpu ||
+      this.gpu.atlasStale ||
+      this.gpu.atlasGeneration !== this.gpuAtlasGeneration;
+    if (stale) this.gpuAllDirty = true;
+    return stale;
+  }
+
   /** Cursor focus and blink from the host, as the CSS reads them. */
   private _applyGpuCursor(): void {
     const cursor = this.gpuCoreCursor;
-    if (!this.gpu || !cursor) return;
+    if (!this.gpu || !cursor || this._gpuStale()) return;
     const host = this.container.parentElement;
     // Mirrors the CSS: solid and blinking only while the terminal has focus.
     const focused = host?.matches(".focused, :active") ?? false;
@@ -1839,7 +1871,7 @@ export class Renderer {
     const host = this.container.parentElement;
     if (!host || this.hostObserver) return;
     this.hostObserver = new MutationObserver(() => {
-      if (!this.gpu || !this.gpuShown) return;
+      if (!this.gpu || !this.gpuShown || this._gpuStale()) return;
       this._applyGpuCursor();
       this.gpu.draw();
     });
@@ -1863,7 +1895,7 @@ export class Renderer {
       return;
     }
     this.blinkTimer ??= setInterval(() => {
-      if (!this.gpu || !this.gpuShown) return;
+      if (!this.gpu || !this.gpuShown || this._gpuStale()) return;
       this.gpu.setCursor(this._blinkedCursor(true));
       this.gpu.draw();
     }, 500);
