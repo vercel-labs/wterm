@@ -69,7 +69,9 @@ and all terminals on a page share one WebGL2 context. DOM text stays current for
 selection, browser find and screen readers: it catches up when output goes
 quiet and whenever the pointer or wheel touches the terminal. Selection, search
 and scrolled-back history show the DOM text until the next live output. Without
-WebGL2 the option falls back to `"dom"`.
+WebGL2 the option falls back to `"dom"`. Cells on the default background stay
+unpainted, as in DOM rows, so a translucent `--term-bg` and images placed behind
+text show through the canvas.
 
 ## Inactive panes
 

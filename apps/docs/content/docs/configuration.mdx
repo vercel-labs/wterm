@@ -23,6 +23,9 @@ wheel touches the terminal. While text is selected, searched, or scrolled into
 history, the terminal shows the DOM text; the canvas resumes with the next
 live output. Without WebGL2, the option falls back to `"dom"`.
 
+As in DOM rows, cells on the default background stay unpainted, so a
+translucent `--term-bg` and images placed behind text show through the canvas.
+
 ```ts
 const term = new WTerm(element, { renderer: "webgl" });
 ```
