@@ -21,8 +21,8 @@ variables. Explicit SGR colors remain unchanged. Serve the current WASM binary;
 older binaries return an empty snapshot and retain their CSS defaults.
 
 Ghostty preserves single, double, curly, dotted, and dashed underlines through
-`CellData.underlineStyle`, with resolved colors in `underlineRgb`. The DOM
-renderer displays them in the viewport and scrollback, including after reflow.
+`CellData.underlineStyle`, with resolved colors in `underlineRgb`. Both
+renderers display them in the viewport and scrollback, including after reflow.
 SGR `4:1` through `4:5` select the styles; `4` selects single and `21` selects
 double. SGR `58` sets an indexed or RGB underline color, `59` restores the
 foreground color, and `24` or `4:0` removes the underline. SGR `0` resets both.
