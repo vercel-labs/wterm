@@ -38,6 +38,7 @@ uniform vec2 slotSize;
 uniform float atlasSize;
 out vec2 vLocal;
 out vec2 vUv;
+flat out vec2 vOrigin;
 flat out vec4 vBg;
 flat out vec4 vFg;
 flat out uint vMisc;
@@ -53,6 +54,7 @@ void main() {
   vec2 slotOrigin = vec2(float(slot & 65535u), float(slot >> 16)) * slotSize;
   vUv = (slotOrigin + corner * vec2(cellSize.x * w, cellSize.y)) / atlasSize;
   vLocal = corner * vec2(w, 1.0);
+  vOrigin = origin;
   vBg = unpack(bg);
   vFg = unpack(fg);
   vMisc = misc;
@@ -63,14 +65,50 @@ const FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 vLocal;
 in vec2 vUv;
+flat in vec2 vOrigin;
 flat in vec4 vBg;
 flat in vec4 vFg;
 flat in uint vMisc;
 flat in float vSpan;
 uniform sampler2D atlas;
 uniform vec2 cellSize;
+uniform vec2 boxStroke;
+uniform vec4 boxStart;
 uniform vec4 cursorColor;
 out vec4 color;
+// Box drawing, matching the strokes terminal.css paints for DOM rows: see boxMask().
+float box(uint kind, uint arg, vec2 px) {
+  bool heavy = (arg & 16u) != 0u;
+  float s = heavy ? boxStroke.y : boxStroke.x;
+  // Stroke edges land on whole device pixels, where DOM rows snap them.
+  vec2 lo = floor(vOrigin + (heavy ? boxStart.zw : boxStart.xy) + 0.5) - vOrigin;
+  vec2 hi = lo + s;
+  vec2 mid = lo + s * 0.5;
+  float h = s * 0.5;
+  if (kind == 7u) {
+    bool col = px.x >= lo.x && px.x < hi.x;
+    bool row = px.y >= lo.y && px.y < hi.y;
+    bool on = ((arg & 1u) != 0u && col && px.y < hi.y) ||
+      ((arg & 2u) != 0u && col && px.y >= lo.y) ||
+      ((arg & 4u) != 0u && row && px.x < hi.x) ||
+      ((arg & 8u) != 0u && row && px.x >= lo.x);
+    return on ? 1.0 : 0.0;
+  }
+  // Rounded corner: a quarter of a CSS border ellipse centered on the cell
+  // corner the curve bends toward.
+  uint corner = arg & 3u;
+  vec2 center = vec2(corner == 0u || corner == 3u ? cellSize.x : 0.0, corner < 2u ? cellSize.y : 0.0);
+  vec2 d = px - center;
+  // The curve's centerline meets the straight strokes of its neighbors.
+  vec2 radius = abs(center - mid);
+  vec2 outer = radius + h;
+  vec2 inner = max(radius - h, vec2(0.5));
+  float fo = length(d / outer);
+  float fi = length(d / inner);
+  float ao = length(d / (outer * outer)) / max(fo, 1e-4);
+  float ai = length(d / (inner * inner)) / max(fi, 1e-4);
+  return clamp((1.0 - fo) / ao + 0.5, 0.0, 1.0) * clamp((fi - 1.0) / ai + 0.5, 0.0, 1.0);
+}
 float block(uint mask, vec2 p) {
   // Eighths of the cell, bit per region: see blockMask().
   uint kind = mask & 255u;
@@ -90,7 +128,10 @@ void main() {
   uint mask = vMisc & 65535u;
   uint deco = vMisc >> 16;
   vec4 c = vBg;
-  if (mask != 0u) {
+  uint kind = mask & 255u;
+  if (kind >= 7u) {
+    c = mix(vBg, vFg, box(kind, (mask >> 8) & 255u, vLocal * cellSize));
+  } else if (mask != 0u) {
     c = mix(vBg, vFg, block(mask, vec2(vLocal.x, vLocal.y)));
   } else {
     vec4 t = texture(atlas, vUv);
@@ -152,6 +193,36 @@ function blockMask(cp: number): number {
     0x259f: 14,
   };
   return m(5, quads[cp]);
+}
+
+// Arms of the box-drawing characters DOM rows paint as strokes (see
+// LIGHT_BOX_ARMS in renderer.ts): up 1, down 2, left 4, right 8.
+const BOX_ARMS: Record<number, number> = {
+  0x2500: 12, 0x2502: 3, 0x250c: 10, 0x2510: 6, 0x2514: 9, 0x2518: 5,
+  0x251c: 11, 0x2524: 7, 0x252c: 14, 0x2534: 13, 0x253c: 15,
+  0x2574: 4, 0x2575: 1, 0x2576: 8, 0x2577: 2,
+};
+const HEAVY_BOX_ARMS: Record<number, number> = {
+  0x2501: 12, 0x2503: 3, 0x250f: 10, 0x2513: 6, 0x2517: 9, 0x251b: 5,
+  0x2523: 11, 0x252b: 7, 0x2533: 14, 0x253b: 13, 0x254b: 15,
+  0x2578: 4, 0x2579: 1, 0x257a: 8, 0x257b: 2,
+};
+const HEAVY_STROKE = 16;
+
+/**
+ * Returns the procedural mask for a box-drawing character DOM rows draw as
+ * strokes, or 0. Bold light lines take the heavy stroke, as in the DOM.
+ */
+export function boxMask(cp: number, bold: boolean): number {
+  const m = (kind: number, arg: number) => kind | (arg << 8);
+  const heavy = HEAVY_BOX_ARMS[cp];
+  if (heavy !== undefined) return m(7, heavy | HEAVY_STROKE);
+  const light = BOX_ARMS[cp];
+  if (light !== undefined) return m(7, light | (bold ? HEAVY_STROKE : 0));
+  // Rounded corners ╭ ╮ ╯ ╰, numbered by the cell corner their curve centers on.
+  if (cp >= 0x256d && cp <= 0x2570)
+    return m(8, (cp - 0x256d) | (bold ? HEAVY_STROKE : 0));
+  return 0;
 }
 
 function cubeColor(index: number): number {
@@ -366,6 +437,8 @@ class GpuContext {
       "slotSize",
       "atlasSize",
       "atlas",
+      "boxStroke",
+      "boxStart",
       "cursorColor",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
@@ -640,7 +713,13 @@ export class GpuGrid {
           ? ""
           : ((cell as CellData & { chars?: string }).chars ??
             (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
-      const mask = text && text.length <= 2 ? blockMask(cell.char) : 0;
+      const mask =
+        text && text.length <= 2
+          ? blockMask(cell.char) ||
+            (text === String.fromCodePoint(cell.char)
+              ? boxMask(cell.char, (flags & FLAG_BOLD) !== 0)
+              : 0)
+          : 0;
       let deco = 0;
       if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
       if (!hidden && flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
@@ -725,6 +804,20 @@ export class GpuGrid {
       m.rowHeight * this.dpr,
     );
     gl.uniform2f(ctx.uniforms.viewSize, width, height);
+    // terminal.css box strokes: whole CSS pixels, centered in a layer one
+    // pixel larger than the cell, at a whole-pixel offset into it.
+    const light = Math.max(1, Math.round(m.charWidth * 0.18));
+    const heavy = Math.max(2, Math.round(m.charWidth * 0.3));
+    const start = (cell: number, stroke: number) =>
+      (Math.round((cell + 2 - stroke) / 2) - 1) * this.dpr;
+    gl.uniform2f(ctx.uniforms.boxStroke, light * this.dpr, heavy * this.dpr);
+    gl.uniform4f(
+      ctx.uniforms.boxStart,
+      start(m.charWidth, light),
+      start(m.rowHeight, light),
+      start(m.charWidth, heavy),
+      start(m.rowHeight, heavy),
+    );
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
     const cur = this.palette!.cursor;

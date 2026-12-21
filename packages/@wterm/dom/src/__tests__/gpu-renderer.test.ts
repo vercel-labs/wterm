@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WasmBridge, type CellData, type TerminalCore } from "@wterm/core";
-import { GpuGrid, type GpuMetrics, type GpuPalette } from "../gpu-renderer.js";
+import {
+  boxMask,
+  GpuGrid,
+  type GpuMetrics,
+  type GpuPalette,
+} from "../gpu-renderer.js";
 import { WTerm } from "../wterm.js";
 
 const STRIDE = 6;
@@ -50,6 +55,30 @@ describe("GpuGrid", () => {
     const data = gridFor([cell({}), cell({ char: 0, width: 0 })]);
     expect(data[3]).toBe(COLOR_GLYPH_SLOT & 0x7fffffff);
     expect((data[4] >>> 16) & DECO_COLOR_GLYPH).toBe(DECO_COLOR_GLYPH);
+  });
+
+  it("draws the box-drawing strokes DOM rows draw, at the same weights", () => {
+    const lines = (mask: number) => ({ kind: mask & 255, arg: mask >> 8 });
+    expect(lines(boxMask(0x2500, false))).toEqual({ kind: 7, arg: 4 | 8 }); // ─
+    expect(lines(boxMask(0x253c, false))).toEqual({ kind: 7, arg: 15 }); // ┼
+    expect(lines(boxMask(0x2502, true))).toEqual({ kind: 7, arg: 1 | 2 | 16 }); // bold │
+    expect(lines(boxMask(0x2501, false))).toEqual({ kind: 7, arg: 4 | 8 | 16 }); // ━
+    expect(lines(boxMask(0x256d, false))).toEqual({ kind: 8, arg: 0 }); // ╭
+    expect(lines(boxMask(0x2570, false))).toEqual({ kind: 8, arg: 3 }); // ╰
+    // Double and dashed lines stay font glyphs, as in DOM rows.
+    expect(boxMask(0x2550, false)).toBe(0); // ═
+    expect(boxMask(0x2504, false)).toBe(0); // ┄
+    expect(boxMask(0x61, false)).toBe(0);
+  });
+
+  it("paints box characters as strokes but keeps them as glyphs with marks", () => {
+    const data = gridFor([
+      cell({ char: 0x2500, width: 1 }),
+      cell({ char: 0x2500, chars: "\u2500\u0301", width: 1 } as Partial<CellData>),
+    ]);
+    expect(data[0 * STRIDE + 4] & 0xffff).toBe(boxMask(0x2500, false));
+    expect(data[0 * STRIDE + 3]).toBe(0);
+    expect(data[1 * STRIDE + 4] & 0xffff).toBe(0);
   });
 
   it("conceals color glyphs and decorations in invisible cells", () => {
