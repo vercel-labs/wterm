@@ -38,6 +38,7 @@ uniform vec2 slotSize;
 uniform float atlasSize;
 out vec2 vLocal;
 out vec2 vUv;
+flat out vec2 vOrigin;
 flat out vec4 vBg;
 flat out vec4 vFg;
 flat out uint vMisc;
@@ -51,8 +52,9 @@ void main() {
   vec2 pos = origin + corner * vec2(cellSize.x * w, cellSize.y);
   gl_Position = vec4(pos / viewSize * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
   vec2 slotOrigin = vec2(float(slot & 65535u), float(slot >> 16)) * slotSize;
-  vUv = (slotOrigin + corner * vec2(slotSize.x * w, slotSize.y)) / atlasSize;
+  vUv = (slotOrigin + corner * vec2(cellSize.x * w, cellSize.y)) / atlasSize;
   vLocal = corner * vec2(w, 1.0);
+  vOrigin = origin;
   vBg = unpack(bg);
   vFg = unpack(fg);
   vMisc = misc;
@@ -63,14 +65,50 @@ const FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 vLocal;
 in vec2 vUv;
+flat in vec2 vOrigin;
 flat in vec4 vBg;
 flat in vec4 vFg;
 flat in uint vMisc;
 flat in float vSpan;
 uniform sampler2D atlas;
 uniform vec2 cellSize;
+uniform vec2 boxStroke;
+uniform vec4 boxStart;
 uniform vec4 cursorColor;
 out vec4 color;
+// Box drawing, matching the strokes terminal.css paints for DOM rows: see boxMask().
+float box(uint kind, uint arg, vec2 px) {
+  bool heavy = (arg & 16u) != 0u;
+  float s = heavy ? boxStroke.y : boxStroke.x;
+  // Stroke edges land on whole device pixels, where DOM rows snap them.
+  vec2 lo = floor(vOrigin + (heavy ? boxStart.zw : boxStart.xy) + 0.5) - vOrigin;
+  vec2 hi = lo + s;
+  vec2 mid = lo + s * 0.5;
+  float h = s * 0.5;
+  if (kind == 7u) {
+    bool col = px.x >= lo.x && px.x < hi.x;
+    bool row = px.y >= lo.y && px.y < hi.y;
+    bool on = ((arg & 1u) != 0u && col && px.y < hi.y) ||
+      ((arg & 2u) != 0u && col && px.y >= lo.y) ||
+      ((arg & 4u) != 0u && row && px.x < hi.x) ||
+      ((arg & 8u) != 0u && row && px.x >= lo.x);
+    return on ? 1.0 : 0.0;
+  }
+  // Rounded corner: a quarter of a CSS border ellipse centered on the cell
+  // corner the curve bends toward.
+  uint corner = arg & 3u;
+  vec2 center = vec2(corner == 0u || corner == 3u ? cellSize.x : 0.0, corner < 2u ? cellSize.y : 0.0);
+  vec2 d = px - center;
+  // The curve's centerline meets the straight strokes of its neighbors.
+  vec2 radius = abs(center - mid);
+  vec2 outer = radius + h;
+  vec2 inner = max(radius - h, vec2(0.5));
+  float fo = length(d / outer);
+  float fi = length(d / inner);
+  float ao = length(d / (outer * outer)) / max(fo, 1e-4);
+  float ai = length(d / (inner * inner)) / max(fi, 1e-4);
+  return clamp((1.0 - fo) / ao + 0.5, 0.0, 1.0) * clamp((fi - 1.0) / ai + 0.5, 0.0, 1.0);
+}
 float block(uint mask, vec2 p) {
   // Eighths of the cell, bit per region: see blockMask().
   uint kind = mask & 255u;
@@ -90,7 +128,10 @@ void main() {
   uint mask = vMisc & 65535u;
   uint deco = vMisc >> 16;
   vec4 c = vBg;
-  if (mask != 0u) {
+  uint kind = mask & 255u;
+  if (kind >= 7u) {
+    c = mix(vBg, vFg, box(kind, (mask >> 8) & 255u, vLocal * cellSize));
+  } else if (mask != 0u) {
     c = mix(vBg, vFg, block(mask, vec2(vLocal.x, vLocal.y)));
   } else {
     vec4 t = texture(atlas, vUv);
@@ -106,7 +147,7 @@ void main() {
   if ((deco & ${DECO_CURSOR_UNDERLINE}u) != 0u && py >= cellSize.y - cursorThick) c = cursorColor;
   if ((deco & ${DECO_CURSOR_HOLLOW}u) != 0u) {
     vec2 px = vLocal * cellSize;
-    float edge = min(min(px.x, cellSize.x - px.x), min(px.y, cellSize.y - px.y));
+    float edge = min(min(px.x, cellSize.x * vSpan - px.x), min(px.y, cellSize.y - px.y));
     if (edge < max(1.0, floor(cellSize.x / 10.0))) c = cursorColor;
   }
   color = c;
@@ -117,6 +158,7 @@ export interface GpuMetrics {
   rowHeight: number;
   fontFamily: string;
   fontSize: number;
+  fontWeight?: string;
 }
 
 export interface GpuPalette {
@@ -153,6 +195,60 @@ function blockMask(cp: number): number {
   return m(5, quads[cp]);
 }
 
+// Arms of the box-drawing characters DOM rows paint as strokes (see
+// LIGHT_BOX_ARMS in renderer.ts): up 1, down 2, left 4, right 8.
+const BOX_ARMS: Record<number, number> = {
+  0x2500: 12,
+  0x2502: 3,
+  0x250c: 10,
+  0x2510: 6,
+  0x2514: 9,
+  0x2518: 5,
+  0x251c: 11,
+  0x2524: 7,
+  0x252c: 14,
+  0x2534: 13,
+  0x253c: 15,
+  0x2574: 4,
+  0x2575: 1,
+  0x2576: 8,
+  0x2577: 2,
+};
+const HEAVY_BOX_ARMS: Record<number, number> = {
+  0x2501: 12,
+  0x2503: 3,
+  0x250f: 10,
+  0x2513: 6,
+  0x2517: 9,
+  0x251b: 5,
+  0x2523: 11,
+  0x252b: 7,
+  0x2533: 14,
+  0x253b: 13,
+  0x254b: 15,
+  0x2578: 4,
+  0x2579: 1,
+  0x257a: 8,
+  0x257b: 2,
+};
+const HEAVY_STROKE = 16;
+
+/**
+ * Returns the procedural mask for a box-drawing character DOM rows draw as
+ * strokes, or 0. Bold light lines take the heavy stroke, as in the DOM.
+ */
+export function boxMask(cp: number, bold: boolean): number {
+  const m = (kind: number, arg: number) => kind | (arg << 8);
+  const heavy = HEAVY_BOX_ARMS[cp];
+  if (heavy !== undefined) return m(7, heavy | HEAVY_STROKE);
+  const light = BOX_ARMS[cp];
+  if (light !== undefined) return m(7, light | (bold ? HEAVY_STROKE : 0));
+  // Rounded corners ╭ ╮ ╯ ╰, numbered by the cell corner their curve centers on.
+  if (cp >= 0x256d && cp <= 0x2570)
+    return m(8, (cp - 0x256d) | (bold ? HEAVY_STROKE : 0));
+  return 0;
+}
+
 function cubeColor(index: number): number {
   if (index < 232) {
     const n = index - 16;
@@ -177,6 +273,8 @@ export type GpuCursor = {
 /** Glyph atlas for one font at one device pixel ratio, shared by terminals. */
 class GlyphAtlas {
   readonly texture: WebGLTexture;
+  readonly cellW: number;
+  readonly cellH: number;
   readonly slotW: number;
   readonly slotH: number;
   private canvas: OffscreenCanvas;
@@ -190,13 +288,15 @@ class GlyphAtlas {
 
   constructor(
     private gl: WebGL2RenderingContext,
-    private font: { family: string; size: number },
+    private font: { family: string; size: number; weight?: string },
     readonly dpr: number,
     charWidth: number,
     rowHeight: number,
   ) {
-    this.slotW = Math.ceil(charWidth * dpr);
-    this.slotH = Math.ceil(rowHeight * dpr);
+    this.cellW = charWidth * dpr;
+    this.cellH = rowHeight * dpr;
+    this.slotW = Math.ceil(this.cellW);
+    this.slotH = Math.ceil(this.cellH);
     // Wide glyphs take two adjacent slots, so rows hold an even number.
     this.slotsPerRow = Math.floor(ATLAS_SIZE / this.slotW) & ~1;
     this.canvas = new OffscreenCanvas(ATLAS_SIZE, ATLAS_SIZE);
@@ -246,16 +346,23 @@ class GlyphAtlas {
     const ctx = this.ctx;
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x, y, this.slotW * span, this.slotH);
+    ctx.rect(x, y, Math.ceil(this.cellW * span), this.slotH);
     ctx.clip();
-    ctx.font = `${italic ? "italic " : ""}${bold ? "bold " : ""}${this.font.size * this.dpr}px ${this.font.family}`;
+    const weight = bold
+      ? "bold "
+      : this.font.weight &&
+          this.font.weight !== "400" &&
+          this.font.weight !== "normal"
+        ? `${this.font.weight} `
+        : "";
+    ctx.font = `${italic ? "italic " : ""}${weight}${this.font.size * this.dpr}px ${this.font.family}`;
     // Center the font box in the row the way CSS line-height does.
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#fff";
     const fm = ctx.measureText("M");
     const ascent = fm.fontBoundingBoxAscent;
     const descent = fm.fontBoundingBoxDescent;
-    ctx.fillText(text, x, y + (this.slotH - (ascent + descent)) / 2 + ascent);
+    ctx.fillText(text, x, y + (this.cellH - (ascent + descent)) / 2 + ascent);
     ctx.restore();
     const color =
       /\p{Extended_Pictographic}/u.test(text) &&
@@ -354,6 +461,8 @@ class GpuContext {
       "slotSize",
       "atlasSize",
       "atlas",
+      "boxStroke",
+      "boxStart",
       "cursorColor",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
@@ -435,12 +544,16 @@ class GpuContext {
   }
 
   atlas(metrics: GpuMetrics, dpr: number): GlyphAtlas {
-    const key = `${metrics.fontFamily}|${metrics.fontSize}|${metrics.charWidth}|${metrics.rowHeight}|${dpr}`;
+    const key = `${metrics.fontFamily}|${metrics.fontSize}|${metrics.fontWeight ?? ""}|${metrics.charWidth}|${metrics.rowHeight}|${dpr}`;
     let atlas = this.atlases.get(key);
     if (!atlas) {
       atlas = new GlyphAtlas(
         this.gl,
-        { family: metrics.fontFamily, size: metrics.fontSize },
+        {
+          family: metrics.fontFamily,
+          size: metrics.fontSize,
+          weight: metrics.fontWeight,
+        },
         dpr,
         metrics.charWidth,
         metrics.rowHeight,
@@ -569,10 +682,10 @@ export class GpuGrid {
       this.rows = rows;
       this.dpr = dpr;
       this.data = new Uint32Array(cols * rows * STRIDE);
-      const w = cols * metrics.charWidth;
-      const h = rows * metrics.rowHeight;
-      this.canvas.style.width = `${w}px`;
-      this.canvas.style.height = `${h}px`;
+      const width = Math.ceil(cols * metrics.charWidth * dpr);
+      const height = Math.ceil(rows * metrics.rowHeight * dpr);
+      this.canvas.style.width = `${width / dpr}px`;
+      this.canvas.style.height = `${height / dpr}px`;
       const gl = this.ctx.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
       gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
@@ -600,7 +713,11 @@ export class GpuGrid {
     for (let col = 0; col < this.cols; col++, o += STRIDE) {
       const cell: CellData = core.getCell(row, col);
       data[o] = col | (row << 16);
-      if (cell.width === 0) {
+      const continuesWide =
+        cell.width === 0 &&
+        col > 0 &&
+        (core.getCell(row, col - 1).width ?? 1) === 2;
+      if (continuesWide) {
         data[o + 5] = 0;
         continue;
       }
@@ -613,12 +730,20 @@ export class GpuGrid {
       const hidden = (flags & FLAG_INVISIBLE) !== 0;
       // Dim blends toward the background on the CPU so the shader keeps one mix.
       if (flags & FLAG_DIM) fg = blend(fg, bg, 0.5);
-      const wide = cell.width === 2 && col + 1 < this.cols;
-      const text = hidden
-        ? ""
-        : ((cell as CellData & { chars?: string }).chars ??
-          (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
-      const mask = text && text.length <= 2 ? blockMask(cell.char) : 0;
+      const clippedWide = cell.width === 2 && col + 1 >= this.cols;
+      const wide = cell.width === 2 && !clippedWide;
+      const text =
+        hidden || clippedWide || cell.width === 0
+          ? ""
+          : ((cell as CellData & { chars?: string }).chars ??
+            (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
+      const mask =
+        text && text.length <= 2
+          ? blockMask(cell.char) ||
+            (text === String.fromCodePoint(cell.char)
+              ? boxMask(cell.char, (flags & FLAG_BOLD) !== 0)
+              : 0)
+          : 0;
       let deco = 0;
       if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
       if (!hidden && flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
@@ -662,8 +787,8 @@ export class GpuGrid {
   ): boolean {
     const dpr = window.devicePixelRatio || 1;
     return (
-      Math.round(cols * charWidth * dpr) <= TILE_SIZE &&
-      Math.round(rows * rowHeight * dpr) <= TILE_SIZE
+      Math.ceil(cols * charWidth * dpr) <= TILE_SIZE &&
+      Math.ceil(rows * rowHeight * dpr) <= TILE_SIZE
     );
   }
 
@@ -676,12 +801,24 @@ export class GpuGrid {
     if (ctx.contextLost || !this.metrics || !this.atlas) return;
     const gl = ctx.gl;
     const m = this.metrics;
-    const width = Math.round(this.cols * m.charWidth * this.dpr);
-    const height = Math.round(this.rows * m.rowHeight * this.dpr);
+    const width = Math.ceil(this.cols * m.charWidth * this.dpr);
+    const height = Math.ceil(this.rows * m.rowHeight * this.dpr);
     const tile = ctx.tile(width, height);
     if (!tile) return;
     // GL's origin is bottom-left; tiles are addressed from the top for drawImage.
-    gl.viewport(tile.x, TILE_SIZE - tile.y - height, width, height);
+    const tileY = TILE_SIZE - tile.y - height;
+    gl.viewport(tile.x, tileY, width, height);
+    const bg = this.palette!.bg;
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(tile.x, tileY, width, height);
+    gl.clearColor(
+      ((bg >> 16) & 255) / 255,
+      ((bg >> 8) & 255) / 255,
+      (bg & 255) / 255,
+      1,
+    );
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
     gl.useProgram(ctx.program);
     this.atlas.bind(0);
     gl.uniform1i(ctx.uniforms.atlas, 0);
@@ -691,6 +828,20 @@ export class GpuGrid {
       m.rowHeight * this.dpr,
     );
     gl.uniform2f(ctx.uniforms.viewSize, width, height);
+    // terminal.css box strokes: whole CSS pixels, centered in a layer one
+    // pixel larger than the cell, at a whole-pixel offset into it.
+    const light = Math.max(1, Math.round(m.charWidth * 0.18));
+    const heavy = Math.max(2, Math.round(m.charWidth * 0.3));
+    const start = (cell: number, stroke: number) =>
+      (Math.round((cell + 2 - stroke) / 2) - 1) * this.dpr;
+    gl.uniform2f(ctx.uniforms.boxStroke, light * this.dpr, heavy * this.dpr);
+    gl.uniform4f(
+      ctx.uniforms.boxStart,
+      start(m.charWidth, light),
+      start(m.rowHeight, light),
+      start(m.charWidth, heavy),
+      start(m.rowHeight, heavy),
+    );
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
     const cur = this.palette!.cursor;
@@ -704,10 +855,18 @@ export class GpuGrid {
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     const c = this.cursor;
-    const o =
+    let o =
       c?.visible && c.row < this.rows && c.col < this.cols
         ? (c.row * this.cols + c.col) * STRIDE
         : -1;
+    if (
+      o >= STRIDE &&
+      this.data[o + 5] === 0 &&
+      c!.col > 0 &&
+      this.data[o - STRIDE + 5] === 2
+    ) {
+      o -= STRIDE;
+    }
     if (o >= 0) {
       const saved = this.data.slice(o, o + STRIDE);
       if (!c!.focused) {
