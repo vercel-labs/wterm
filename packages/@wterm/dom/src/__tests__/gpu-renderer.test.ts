@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WasmBridge, type CellData, type TerminalCore } from "@wterm/core";
-import { GpuGrid, type GpuMetrics, type GpuPalette } from "../gpu-renderer.js";
+import {
+  GpuGrid,
+  lineMetrics,
+  type GpuMetrics,
+  type GpuPalette,
+} from "../gpu-renderer.js";
 import { WTerm } from "../wterm.js";
 
 const STRIDE = 6;
@@ -50,6 +55,19 @@ describe("GpuGrid", () => {
     const data = gridFor([cell({}), cell({ char: 0, width: 0 })]);
     expect(data[3]).toBe(COLOR_GLYPH_SLOT & 0x7fffffff);
     expect((data[4] >>> 16) & DECO_COLOR_GLYPH).toBe(DECO_COLOR_GLYPH);
+  });
+
+  it("places lines where DOM rows decorate text", () => {
+    // 14px: one CSS pixel thick, one below the baseline; strike a third of the ascent up.
+    expect(lineMetrics(14, 13, 26, 2)).toEqual({
+      underlineTop: 28,
+      thickness: 2,
+      strikeCenter: 26 - 26 / 3,
+    });
+    // 20px rounds the auto thickness to two CSS pixels, still one below.
+    expect(lineMetrics(20, 19, 40, 2)).toMatchObject({ underlineTop: 42, thickness: 4 });
+    // 19px floors 1.9 to one pixel.
+    expect(lineMetrics(19, 18, 20, 1)).toMatchObject({ underlineTop: 21, thickness: 1 });
   });
 
   it("conceals color glyphs and decorations in invisible cells", () => {
@@ -195,6 +213,9 @@ describe("GpuGrid", () => {
       uniform2f: vi.fn((loc: string, a: number, b: number) => {
         uniformCalls[loc] = [a, b];
       }),
+      uniform3f: vi.fn((loc: string, a: number, b: number, c: number) => {
+        uniformCalls[loc] = [a, b, c];
+      }),
       uniform4f: vi.fn(
         (loc: string, a: number, b: number, c: number, d: number) => {
           uniformCalls[loc] = [a, b, c, d];
@@ -293,6 +314,8 @@ describe("GpuGrid", () => {
       expect(fillTexts[1].x).toBe(4 * 9); // slot 4 (advanced by 2)
       expect(fillTexts[2].x).toBe(6 * 9); // slot 6 (advanced by 2)
       expect(fillTexts[0].font).toBe("300 14px monospace");
+      // Baseline as DOM rows place it: floor((17 - (12 + 3)) / 2) + 12.
+      expect(fillTexts.map((f) => f.y)).toEqual([13, 13, 13, 13]);
       expect(rects[0]).toEqual([18, 0, Math.ceil(charWidth * 2), 17]);
       expect(rects[1]).toEqual([36, 0, Math.ceil(charWidth * 2), 17]);
       expect(rects[2]).toEqual([54, 0, Math.ceil(charWidth), 17]);
@@ -309,6 +332,7 @@ describe("GpuGrid", () => {
 
       expect(uniformCalls.cellSize).toEqual([charWidth, rowHeight]);
       expect(uniformCalls.slotSize).toEqual([9, 17]);
+      expect(uniformCalls.lines).toEqual([14, 1, 9]);
       expect(scissorCalls.length).toBe(1);
       expect(clearCalls[0][0]).toBeCloseTo(0x1e / 255, 5);
       expect(lastUploaded).not.toBeNull();

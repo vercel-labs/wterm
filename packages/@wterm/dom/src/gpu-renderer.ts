@@ -38,6 +38,7 @@ uniform vec2 slotSize;
 uniform float atlasSize;
 out vec2 vLocal;
 out vec2 vUv;
+flat out vec2 vOrigin;
 flat out vec4 vBg;
 flat out vec4 vFg;
 flat out uint vMisc;
@@ -53,6 +54,7 @@ void main() {
   vec2 slotOrigin = vec2(float(slot & 65535u), float(slot >> 16)) * slotSize;
   vUv = (slotOrigin + corner * vec2(cellSize.x * w, cellSize.y)) / atlasSize;
   vLocal = corner * vec2(w, 1.0);
+  vOrigin = origin;
   vBg = unpack(bg);
   vFg = unpack(fg);
   vMisc = misc;
@@ -63,14 +65,26 @@ const FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 vLocal;
 in vec2 vUv;
+flat in vec2 vOrigin;
 flat in vec4 vBg;
 flat in vec4 vFg;
 flat in uint vMisc;
 flat in float vSpan;
 uniform sampler2D atlas;
 uniform vec2 cellSize;
+// Underline top, line thickness and strikethrough center, in device pixels
+// from the row top: see lineMetrics().
+uniform vec3 lines;
 uniform vec4 cursorColor;
 out vec4 color;
+// Coverage of the pixel centered on p by the span [a, b).
+float band(float p, float a, float b) {
+  return clamp(min(b, p + 0.5) - max(a, p - 0.5), 0.0, 1.0);
+}
+// A row offset moved to a whole device pixel, where DOM rows paint lines.
+float snapY(float y) {
+  return floor(vOrigin.y + y + 0.5) - vOrigin.y;
+}
 float block(uint mask, vec2 p) {
   // Eighths of the cell, bit per region: see blockMask().
   uint kind = mask & 255u;
@@ -98,9 +112,14 @@ void main() {
     else c = mix(vBg, vFg, t.a);
   }
   float py = vLocal.y * cellSize.y;
-  float thick = max(1.0, floor(cellSize.y / 16.0));
-  if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = vFg;
-  if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = vFg;
+  if ((deco & ${DECO_UNDERLINE}u) != 0u) {
+    float top = min(snapY(lines.x), cellSize.y - lines.y);
+    c = mix(c, vFg, band(py, top, top + lines.y));
+  }
+  if ((deco & ${DECO_STRIKE}u) != 0u) {
+    float top = snapY(lines.z - lines.y * 0.5);
+    c = mix(c, vFg, band(py, top, top + lines.y));
+  }
   float cursorThick = max(2.0, floor(cellSize.x / 8.0));
   if ((deco & ${DECO_CURSOR_BAR}u) != 0u && vLocal.x * cellSize.x < cursorThick) c = cursorColor;
   if ((deco & ${DECO_CURSOR_UNDERLINE}u) != 0u && py >= cellSize.y - cursorThick) c = cursorColor;
@@ -154,6 +173,27 @@ function blockMask(cp: number): number {
   return m(5, quads[cp]);
 }
 
+/**
+ * Where DOM rows paint text decorations, in device pixels from the row top:
+ * Chromium's auto thickness is a tenth of the font size, at least one CSS
+ * pixel and floored to whole pixels; underlines start half of it (at least one
+ * pixel) below the baseline, and line-through is centered a third of the
+ * ascent above it.
+ */
+export function lineMetrics(
+  fontSize: number,
+  ascent: number,
+  baseline: number,
+  dpr: number,
+): { underlineTop: number; thickness: number; strikeCenter: number } {
+  const thickness = Math.floor(Math.max(1, fontSize / 10));
+  return {
+    underlineTop: baseline + Math.max(1, Math.ceil(thickness / 2)) * dpr,
+    thickness: Math.max(1, Math.round(thickness * dpr)),
+    strikeCenter: baseline - (ascent * dpr) / 3,
+  };
+}
+
 function cubeColor(index: number): number {
   if (index < 232) {
     const n = index - 16;
@@ -182,6 +222,10 @@ class GlyphAtlas {
   readonly cellH: number;
   readonly slotW: number;
   readonly slotH: number;
+  /** Rounded CSS ascent of the regular font. */
+  readonly ascent: number;
+  /** Baseline in device pixels from the row top, where DOM rows place it. */
+  readonly baseline: number;
   private canvas: OffscreenCanvas;
   private ctx: OffscreenCanvasRenderingContext2D;
   private slots = new Map<string, number>();
@@ -206,6 +250,14 @@ class GlyphAtlas {
     this.slotsPerRow = Math.floor(ATLAS_SIZE / this.slotW) & ~1;
     this.canvas = new OffscreenCanvas(ATLAS_SIZE, ATLAS_SIZE);
     this.ctx = this.canvas.getContext("2d")!;
+    // CSS line boxes use font metrics rounded to whole CSS pixels and floor
+    // the half-leading, so the baseline sits on a whole CSS pixel.
+    this.ctx.font = `${this.weight(false)}${font.size}px ${font.family}`;
+    const fm = this.ctx.measureText("M");
+    this.ascent = Math.round(fm.fontBoundingBoxAscent);
+    const descent = Math.round(fm.fontBoundingBoxDescent);
+    this.baseline =
+      (Math.floor((rowHeight - this.ascent - descent) / 2) + this.ascent) * dpr;
     this.texture = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texImage2D(
@@ -223,6 +275,12 @@ class GlyphAtlas {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+  private weight(bold: boolean): string {
+    if (bold) return "bold ";
+    const w = this.font.weight;
+    return w && w !== "400" && w !== "normal" ? `${w} ` : "";
   }
 
   private clear(): void {
@@ -253,21 +311,10 @@ class GlyphAtlas {
     ctx.beginPath();
     ctx.rect(x, y, Math.ceil(this.cellW * span), this.slotH);
     ctx.clip();
-    const weight = bold
-      ? "bold "
-      : this.font.weight &&
-          this.font.weight !== "400" &&
-          this.font.weight !== "normal"
-        ? `${this.font.weight} `
-        : "";
-    ctx.font = `${italic ? "italic " : ""}${weight}${this.font.size * this.dpr}px ${this.font.family}`;
-    // Center the font box in the row the way CSS line-height does.
+    ctx.font = `${italic ? "italic " : ""}${this.weight(bold)}${this.font.size * this.dpr}px ${this.font.family}`;
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#fff";
-    const fm = ctx.measureText("M");
-    const ascent = fm.fontBoundingBoxAscent;
-    const descent = fm.fontBoundingBoxDescent;
-    ctx.fillText(text, x, y + (this.cellH - (ascent + descent)) / 2 + ascent);
+    ctx.fillText(text, x, y + this.baseline);
     ctx.restore();
     const color =
       /\p{Extended_Pictographic}/u.test(text) &&
@@ -366,6 +413,7 @@ class GpuContext {
       "slotSize",
       "atlasSize",
       "atlas",
+      "lines",
       "cursorColor",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
@@ -725,6 +773,18 @@ export class GpuGrid {
       m.rowHeight * this.dpr,
     );
     gl.uniform2f(ctx.uniforms.viewSize, width, height);
+    const line = lineMetrics(
+      m.fontSize,
+      this.atlas.ascent,
+      this.atlas.baseline,
+      this.dpr,
+    );
+    gl.uniform3f(
+      ctx.uniforms.lines,
+      line.underlineTop,
+      line.thickness,
+      line.strikeCenter,
+    );
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
     const cur = this.palette!.cursor;
