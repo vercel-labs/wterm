@@ -65,9 +65,15 @@ describe("GpuGrid", () => {
       strikeCenter: 26 - 26 / 3,
     });
     // 20px rounds the auto thickness to two CSS pixels, still one below.
-    expect(lineMetrics(20, 19, 40, 2)).toMatchObject({ underlineTop: 42, thickness: 4 });
+    expect(lineMetrics(20, 19, 40, 2)).toMatchObject({
+      underlineTop: 42,
+      thickness: 4,
+    });
     // 19px floors 1.9 to one pixel.
-    expect(lineMetrics(19, 18, 20, 1)).toMatchObject({ underlineTop: 21, thickness: 1 });
+    expect(lineMetrics(19, 18, 20, 1)).toMatchObject({
+      underlineTop: 21,
+      thickness: 1,
+    });
   });
 
   it("conceals color glyphs and decorations in invisible cells", () => {
