@@ -439,6 +439,8 @@ export class Renderer {
   private _scrollbackRowEls: HTMLDivElement[] = [];
   private _scrollbackKeys: number[] = [];
   private _scrollbackRowHeight = 0;
+  private _scrollbackHeight = 0;
+  private _scrollbackDirty = false;
   private _scrollbackGapSpacers: HTMLDivElement[] = [];
   private _renderedScrollbackCount = -1;
   private _renderedDiscardedCount = -1;
@@ -524,6 +526,9 @@ export class Renderer {
     this._scrollbackRowEls = [];
     this._scrollbackKeys = [];
     this._scrollbackGapSpacers = [];
+    this._scrollbackRowHeight = 0;
+    this._scrollbackHeight = 0;
+    this._scrollbackDirty = false;
     this._renderedScrollbackCount = -1;
     this._renderedDiscardedCount = -1;
     this.cellEnabled = false;
@@ -1197,6 +1202,7 @@ export class Renderer {
     // (for example OSC colors). Only scrolls through unchanged rows can reuse it.
     const contentUnchanged =
       this.painted &&
+      !this._scrollbackDirty &&
       !this.colorsChanged &&
       hasDiscardedCount &&
       scrollbackCount === this._renderedScrollbackCount &&
@@ -1309,6 +1315,8 @@ export class Renderer {
     this._renderedScrollbackCount = scrollbackCount;
     this._renderedDiscardedCount = discardedCount;
     this._scrollbackRowHeight = rowHeight;
+    this._scrollbackHeight = scrollbackCount * rowHeight;
+    this._scrollbackDirty = false;
 
     if (this._scrollbackTopSpacer) {
       this._scrollbackTopSpacer.style.height = `${(ordered[0] ?? scrollbackCount) * rowHeight}px`;
@@ -1316,6 +1324,39 @@ export class Renderer {
     if (this._scrollbackBottomSpacer) {
       this._scrollbackBottomSpacer.style.height = `${ordered.length ? (scrollbackCount - ordered[ordered.length - 1] - 1) * rowHeight : 0}px`;
     }
+  }
+
+  /**
+   * Keeps the DOM scrollback height matched to the core during WebGL frames so
+   * scrollHeight, scrollTop bottom-pinning, and the GPU canvas offset stay in
+   * sync without building scrollback row HTML on every frame.
+   */
+  private _syncGpuScrollbackHeight(
+    scrollbackCount: number,
+    discardedCount: number | undefined,
+    rowHeight: number,
+  ): void {
+    const height = scrollbackCount * rowHeight;
+    const scrollbackChanged =
+      scrollbackCount !== this._renderedScrollbackCount ||
+      (discardedCount !== undefined &&
+        discardedCount !== this._renderedDiscardedCount);
+    if (scrollbackChanged) this.staleScrollback = true;
+    if (height === this._scrollbackHeight) return;
+    for (const rowEl of this._scrollbackRowEls) rowEl.remove();
+    this._scrollbackRowEls = [];
+    this._scrollbackKeys = [];
+    for (const spacer of this._scrollbackGapSpacers) spacer.remove();
+    this._scrollbackGapSpacers = [];
+    if (this._scrollbackTopSpacer)
+      this._scrollbackTopSpacer.style.height = `${height}px`;
+    if (this._scrollbackBottomSpacer)
+      this._scrollbackBottomSpacer.style.height = "0px";
+    this._scrollbackHeight = height;
+    this._scrollbackRowHeight = rowHeight;
+    this._renderedScrollbackCount = -1;
+    this._renderedDiscardedCount = -1;
+    this.staleScrollback = true;
   }
 
   /** Applies application color overrides; true when any changed. */
@@ -1566,6 +1607,7 @@ export class Renderer {
   beforeMutation(core: TerminalCore): void {
     this.selection?.beforeMutation(core, this.selectionRows());
     this.painted = false;
+    this._scrollbackDirty = true;
   }
 
   /** Resolve a mounted row hit using cell geometry, including wide glyphs. */
@@ -1741,6 +1783,7 @@ export class Renderer {
       this._observeHost();
     }
     if (this.gpu.contextLost) {
+      this._hideGpu();
       this.gpu.destroy();
       this.gpu = null;
       this.gpuWanted = false;
@@ -1757,6 +1800,7 @@ export class Renderer {
         rowHeight: viewport.rowHeight,
         fontFamily: style.fontFamily,
         fontSize: parseFloat(style.fontSize),
+        fontWeight: style.fontWeight,
       },
       this.gpuPalette,
     );
@@ -1782,8 +1826,12 @@ export class Renderer {
         return false;
       }
     }
-    if (core.getScrollbackCount() !== this._renderedScrollbackCount)
-      this.staleScrollback = true;
+    const scrollbackCount = core.getScrollbackCount();
+    this._syncGpuScrollbackHeight(
+      scrollbackCount,
+      viewport.scrollbackDiscardedCount,
+      viewport.rowHeight,
+    );
     const cursor = core.getCursor();
     this.gpuCoreCursor = cursor;
     this._applyGpuCursor();
@@ -1798,7 +1846,7 @@ export class Renderer {
       rowHeight: viewport.rowHeight,
       charWidth: viewport.charWidth ?? 0,
       overscanRows: viewport.overscanRows ?? DEFAULT_SCROLLBACK_OVERSCAN_ROWS,
-      scrollbackCount: core.getScrollbackCount(),
+      scrollbackCount,
     });
     this._placeGpuCanvas();
 
