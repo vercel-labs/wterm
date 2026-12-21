@@ -486,6 +486,13 @@
   --term-color-15: #ffffff;
 }
 
+/* GPU frames leave the default background unpainted, like DOM rows, so the
+   stale rows and cell backgrounds under the canvas must not show through. */
+.term-gpu-active > .term-row:not(.term-scrollback-row),
+.term-gpu-active > .term-cell-canvas {
+  opacity: 0;
+}
+
 .term-gpu-canvas {
   position: absolute;
   left: 0;

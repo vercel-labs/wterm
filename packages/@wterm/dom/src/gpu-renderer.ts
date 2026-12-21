@@ -89,18 +89,21 @@ float block(uint mask, vec2 p) {
 void main() {
   uint mask = vMisc & 65535u;
   uint deco = vMisc >> 16;
-  vec4 c = vBg;
+  // Premultiplied output, so a cell on the default background stays clear.
+  vec4 bg = vec4(vBg.rgb * vBg.a, vBg.a);
+  vec4 fg = vec4(vFg.rgb, 1.0);
+  vec4 c = bg;
   if (mask != 0u) {
-    c = mix(vBg, vFg, block(mask, vec2(vLocal.x, vLocal.y)));
+    c = mix(bg, fg, block(mask, vec2(vLocal.x, vLocal.y)));
   } else {
     vec4 t = texture(atlas, vUv);
-    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(mix(vBg.rgb, t.rgb / max(t.a, 0.001), t.a), 1.0);
-    else c = mix(vBg, vFg, t.a);
+    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(t.rgb, t.a) + bg * (1.0 - t.a);
+    else c = mix(bg, fg, t.a);
   }
   float py = vLocal.y * cellSize.y;
   float thick = max(1.0, floor(cellSize.y / 16.0));
-  if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = vFg;
-  if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = vFg;
+  if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = fg;
+  if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = fg;
   float cursorThick = max(2.0, floor(cellSize.x / 8.0));
   if ((deco & ${DECO_CURSOR_BAR}u) != 0u && vLocal.x * cellSize.x < cursorThick) c = cursorColor;
   if ((deco & ${DECO_CURSOR_UNDERLINE}u) != 0u && py >= cellSize.y - cursorThick) c = cursorColor;
@@ -343,10 +346,10 @@ class GpuContext {
     const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
     if (typeof canvas.transferToImageBitmap !== "function") return null;
     const gl = canvas.getContext("webgl2", {
-      alpha: false,
+      alpha: true,
       antialias: false,
       depth: false,
-      premultipliedAlpha: false,
+      premultipliedAlpha: true,
       preserveDrawingBuffer: false,
     });
     return gl ? new GpuContext(canvas, gl) : null;
@@ -417,8 +420,10 @@ class GpuContext {
   /** Copies every queued tile to its terminal canvas. */
   flush(): void {
     this.flushScheduled = false;
-    for (const t of this.batch)
+    for (const t of this.batch) {
+      t.target.clearRect(0, 0, t.w, t.h);
       t.target.drawImage(this.canvas, t.x, t.y, t.w, t.h, 0, 0, t.w, t.h);
+    }
     this.batch.length = 0;
     this.shelfX = 0;
     this.shelfY = 0;
@@ -513,7 +518,7 @@ export class GpuGrid {
     const ctx = GpuContext.get();
     if (!ctx) return null;
     const canvas = document.createElement("canvas");
-    const output = canvas.getContext("2d", { alpha: false });
+    const output = canvas.getContext("2d");
     if (!output) return null;
     try {
       return new GpuGrid(ctx, canvas, output);
@@ -625,6 +630,12 @@ export class GpuGrid {
         continue;
       }
       const flags = cell.flags;
+      // As in DOM rows, the default background is left to the terminal's own
+      // background, so a translucent theme or an image behind the text shows.
+      const clear =
+        !(flags & FLAG_REVERSE) &&
+        cell.bgRgb === undefined &&
+        cell.bg === DEFAULT_COLOR;
       let fg = this.rgb(cell.fg, cell.fgRgb, p.fg);
       let bg = this.rgb(cell.bg, cell.bgRgb, p.bg);
       if (flags & FLAG_REVERSE) [fg, bg] = [bg, fg];
@@ -655,7 +666,7 @@ export class GpuGrid {
         slot = packed & 0x7fffffff;
         if (packed & 0x80000000) deco |= DECO_COLOR_GLYPH;
       }
-      data[o + 1] = ((bg << 8) | 0xff) >>> 0;
+      data[o + 1] = ((bg << 8) | (clear ? 0 : 0xff)) >>> 0;
       data[o + 2] = ((fg << 8) | 0xff) >>> 0;
       data[o + 3] = slot;
       data[o + 4] = (mask | (deco << 16)) >>> 0;
@@ -705,15 +716,9 @@ export class GpuGrid {
     // GL's origin is bottom-left; tiles are addressed from the top for drawImage.
     const tileY = TILE_SIZE - tile.y - height;
     gl.viewport(tile.x, tileY, width, height);
-    const bg = this.palette!.bg;
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(tile.x, tileY, width, height);
-    gl.clearColor(
-      ((bg >> 16) & 255) / 255,
-      ((bg >> 8) & 255) / 255,
-      (bg & 255) / 255,
-      1,
-    );
+    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.disable(gl.SCISSOR_TEST);
     gl.useProgram(ctx.program);
@@ -756,8 +761,9 @@ export class GpuGrid {
         this.data[o + 4] =
           (this.data[o + 4] | (DECO_CURSOR_HOLLOW << 16)) >>> 0;
       } else if (c!.shape === "block") {
-        // Inverted cell: the glyph takes the background over the cursor color.
-        this.data[o + 2] = this.data[o + 1];
+        // Inverted cell: the glyph takes the background color, opaque even
+        // where the cell leaves the default background unpainted.
+        this.data[o + 2] = (this.data[o + 1] | 0xff) >>> 0;
         this.data[o + 1] = ((cur << 8) | 0xff) >>> 0;
       } else {
         const bit =

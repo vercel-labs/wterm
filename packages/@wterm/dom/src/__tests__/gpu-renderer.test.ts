@@ -52,6 +52,65 @@ describe("GpuGrid", () => {
     expect((data[4] >>> 16) & DECO_COLOR_GLYPH).toBe(DECO_COLOR_GLYPH);
   });
 
+  it("leaves only cells on the default background unpainted", () => {
+    const FLAG_REVERSE = 0x20;
+    const data = gridFor([
+      cell({ char: 0x61, width: 1 }),
+      cell({ char: 0x61, width: 1, bg: 4 }),
+      cell({ char: 0x61, width: 1, bgRgb: 0x102030 }),
+      cell({ char: 0x61, width: 1, flags: FLAG_REVERSE }),
+    ]);
+    const alpha = (col: number) => data[col * STRIDE + 1] & 0xff;
+    expect(alpha(0)).toBe(0);
+    expect(alpha(1)).toBe(0xff);
+    expect(alpha(2)).toBe(0xff);
+    // Reverse video paints the foreground color as the background.
+    expect(alpha(3)).toBe(0xff);
+    // Text keeps an opaque color either way.
+    expect(data[0 * STRIDE + 2] & 0xff).toBe(0xff);
+  });
+
+  it("keeps the glyph under a block cursor opaque on an unpainted cell", () => {
+    const grid = Object.create(GpuGrid.prototype) as GpuGrid;
+    let uploaded: Uint32Array | null = null;
+    const gl = new Proxy(
+      {},
+      {
+        get: (_target, key) =>
+          key === "bufferSubData"
+            ? (_t: number, _o: number, buf: Uint32Array) => {
+                uploaded = buf.slice();
+              }
+            : () => {},
+      },
+    );
+    Object.assign(grid, {
+      cols: 1,
+      rows: 1,
+      dpr: 1,
+      data: new Uint32Array(STRIDE),
+      canvas: document.createElement("canvas"),
+      metrics: { charWidth: 8, rowHeight: 17, fontFamily: "monospace", fontSize: 14 },
+      palette: { fg: 0xffffff, bg: 0x101010, cursor: 0xaabbcc, ansi: [] },
+      atlas: { generation: 0, slotW: 8, slotH: 17, slot: () => 2, bind: () => {} },
+      ctx: {
+        gl,
+        contextLost: false,
+        uniforms: {},
+        tile: () => ({ x: 0, y: 0 }),
+        present: () => {},
+      },
+    });
+    grid.updateRow(
+      { getCell: () => cell({ char: 0x61, width: 1 }) } as unknown as TerminalCore,
+      0,
+    );
+    grid.setCursor({ row: 0, col: 0, shape: "block", visible: true, focused: true });
+    grid.draw();
+    expect(uploaded![1]).toBe(((0xaabbcc << 8) | 0xff) >>> 0);
+    expect(uploaded![2]).toBe(((0x101010 << 8) | 0xff) >>> 0);
+  });
+
   it("conceals color glyphs and decorations in invisible cells", () => {
     const data = gridFor([
       cell({ flags: FLAG_INVISIBLE | FLAG_UNDERLINE }),
@@ -310,7 +369,8 @@ describe("GpuGrid", () => {
       expect(uniformCalls.cellSize).toEqual([charWidth, rowHeight]);
       expect(uniformCalls.slotSize).toEqual([9, 17]);
       expect(scissorCalls.length).toBe(1);
-      expect(clearCalls[0][0]).toBeCloseTo(0x1e / 255, 5);
+      // The tile clears to transparent: unpainted cells show the terminal background.
+      expect(clearCalls[0]).toEqual([0, 0, 0, 0]);
       expect(lastUploaded).not.toBeNull();
       // Hollow cursor bit set on the lead cell (col 0, span 2), not dropped on col 1.
       expect((lastUploaded![0 * STRIDE + 4] >>> 16) & DECO_CURSOR_HOLLOW).toBe(
