@@ -74,7 +74,11 @@ describe("GpuGrid", () => {
   it("paints box characters as strokes but keeps them as glyphs with marks", () => {
     const data = gridFor([
       cell({ char: 0x2500, width: 1 }),
-      cell({ char: 0x2500, chars: "\u2500\u0301", width: 1 } as Partial<CellData>),
+      cell({
+        char: 0x2500,
+        chars: "\u2500\u0301",
+        width: 1,
+      } as Partial<CellData>),
     ]);
     expect(data[0 * STRIDE + 4] & 0xffff).toBe(boxMask(0x2500, false));
     expect(data[0 * STRIDE + 3]).toBe(0);
