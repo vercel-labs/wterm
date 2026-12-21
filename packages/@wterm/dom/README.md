@@ -325,7 +325,9 @@ double, curly, dotted, or dashed underlines; `"none"` suppresses the underline.
 foreground. Strikethrough remains solid in the text color when combined with
 an underline. Decorations preserve text selection, cell widths, links, and
 scrollback. Ghostty provides these fields; cores that omit them retain single
-underlines through the existing `0x08` flag.
+underlines through the existing `0x08` flag. WebGL frames draw the same styles
+and colors; a curly underline too deep for the space below the text flattens
+to stay within its row.
 
 When a terminal core supplies `CellData.chars`, the renderer paints that complete grapheme string instead of only the cell's base code point.
 
