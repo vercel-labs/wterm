@@ -1783,6 +1783,7 @@ export class Renderer {
       this._observeHost();
     }
     if (this.gpu.contextLost) {
+      this._hideGpu();
       this.gpu.destroy();
       this.gpu = null;
       this.gpuWanted = false;

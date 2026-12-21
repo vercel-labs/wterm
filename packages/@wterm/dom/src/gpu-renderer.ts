@@ -16,6 +16,7 @@ const DECO_COLOR_GLYPH = 4;
 const DECO_CURSOR_BAR = 8;
 const DECO_CURSOR_UNDERLINE = 16;
 const DECO_CURSOR_HOLLOW = 32;
+const DECO_DIM = 64;
 
 // Words per instance: cell (col | row << 16), bg rgba, fg rgba, glyph slot,
 // block element mask and decorations (mask | deco << 16), span in cells.
@@ -97,7 +98,8 @@ void main() {
     c = mix(bg, fg, block(mask, vec2(vLocal.x, vLocal.y)));
   } else {
     vec4 t = texture(atlas, vUv);
-    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(t.rgb, t.a) + bg * (1.0 - t.a);
+    // Canvas uploads are straight alpha.
+    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(t.rgb * t.a, t.a) + bg * (1.0 - t.a);
     else c = mix(bg, fg, t.a);
   }
   float py = vLocal.y * cellSize.y;
@@ -112,6 +114,8 @@ void main() {
     float edge = min(min(px.x, cellSize.x * vSpan - px.x), min(px.y, cellSize.y - px.y));
     if (edge < max(1.0, floor(cellSize.x / 10.0))) c = cursorColor;
   }
+  // DOM rows dim the whole cell with opacity, over whatever is behind it.
+  if ((deco & ${DECO_DIM}u) != 0u) c *= 0.5;
   color = c;
 }`;
 
@@ -642,8 +646,6 @@ export class GpuGrid {
       // Concealed cells paint only their background, like visibility:hidden
       // text in the DOM path. Color glyphs ignore fg, so drop the glyph itself.
       const hidden = (flags & FLAG_INVISIBLE) !== 0;
-      // Dim blends toward the background on the CPU so the shader keeps one mix.
-      if (flags & FLAG_DIM) fg = blend(fg, bg, 0.5);
       const clippedWide = cell.width === 2 && col + 1 >= this.cols;
       const wide = cell.width === 2 && !clippedWide;
       const text =
@@ -655,6 +657,7 @@ export class GpuGrid {
       let deco = 0;
       if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
       if (!hidden && flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
+      if (flags & FLAG_DIM) deco |= DECO_DIM;
       let slot = 0;
       if (!mask && text) {
         const packed = atlas.slot(
@@ -790,10 +793,4 @@ export class GpuGrid {
     gl.deleteVertexArray(this.vao);
     this.canvas.remove();
   }
-}
-
-function blend(a: number, b: number, t: number): number {
-  const ch = (s: number) =>
-    Math.round(((a >> s) & 255) * (1 - t) + ((b >> s) & 255) * t) << s;
-  return ch(16) | ch(8) | ch(0);
 }

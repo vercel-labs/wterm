@@ -7,6 +7,8 @@ const STRIDE = 6;
 const COLOR_GLYPH_SLOT = 0x80000000 | 7;
 const DECO_COLOR_GLYPH = 4;
 const DECO_CURSOR_HOLLOW = 32;
+const DECO_DIM = 64;
+const FLAG_DIM = 0x02;
 const FLAG_UNDERLINE = 0x08;
 const FLAG_INVISIBLE = 0x40;
 
@@ -70,6 +72,14 @@ describe("GpuGrid", () => {
     expect(data[0 * STRIDE + 2] & 0xff).toBe(0xff);
   });
 
+  it("sets the dim bit instead of preblending against the background", () => {
+    const data = gridFor([
+      cell({ char: 0x61, width: 1, fgRgb: 0xff0000, flags: FLAG_DIM }),
+    ]);
+    expect(data[2]).toBe(((0xff0000 << 8) | 0xff) >>> 0);
+    expect((data[4] >>> 16) & DECO_DIM).toBe(DECO_DIM);
+  });
+
   it("keeps the glyph under a block cursor opaque on an unpainted cell", () => {
     const grid = Object.create(GpuGrid.prototype) as GpuGrid;
     let uploaded: Uint32Array | null = null;
@@ -90,9 +100,20 @@ describe("GpuGrid", () => {
       dpr: 1,
       data: new Uint32Array(STRIDE),
       canvas: document.createElement("canvas"),
-      metrics: { charWidth: 8, rowHeight: 17, fontFamily: "monospace", fontSize: 14 },
+      metrics: {
+        charWidth: 8,
+        rowHeight: 17,
+        fontFamily: "monospace",
+        fontSize: 14,
+      },
       palette: { fg: 0xffffff, bg: 0x101010, cursor: 0xaabbcc, ansi: [] },
-      atlas: { generation: 0, slotW: 8, slotH: 17, slot: () => 2, bind: () => {} },
+      atlas: {
+        generation: 0,
+        slotW: 8,
+        slotH: 17,
+        slot: () => 2,
+        bind: () => {},
+      },
       ctx: {
         gl,
         contextLost: false,
@@ -102,10 +123,18 @@ describe("GpuGrid", () => {
       },
     });
     grid.updateRow(
-      { getCell: () => cell({ char: 0x61, width: 1 }) } as unknown as TerminalCore,
+      {
+        getCell: () => cell({ char: 0x61, width: 1 }),
+      } as unknown as TerminalCore,
       0,
     );
-    grid.setCursor({ row: 0, col: 0, shape: "block", visible: true, focused: true });
+    grid.setCursor({
+      row: 0,
+      col: 0,
+      shape: "block",
+      visible: true,
+      focused: true,
+    });
     grid.draw();
     expect(uploaded![1]).toBe(((0xaabbcc << 8) | 0xff) >>> 0);
     expect(uploaded![2]).toBe(((0x101010 << 8) | 0xff) >>> 0);
