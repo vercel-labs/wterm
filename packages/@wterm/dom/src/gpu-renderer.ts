@@ -9,17 +9,26 @@ const FLAG_REVERSE = 0x20;
 const FLAG_INVISIBLE = 0x40;
 const FLAG_STRIKETHROUGH = 0x80;
 
-// Per-instance decoration bits read by the shader.
-const DECO_UNDERLINE = 1;
-const DECO_STRIKE = 2;
-const DECO_COLOR_GLYPH = 4;
-const DECO_CURSOR_BAR = 8;
-const DECO_CURSOR_UNDERLINE = 16;
-const DECO_CURSOR_HOLLOW = 32;
+// Per-instance decoration bits read by the shader. The low three hold the
+// underline style, numbered as in UNDERLINE_STYLES.
+const DECO_UNDERLINE_STYLE = 7;
+const DECO_STRIKE = 8;
+const DECO_COLOR_GLYPH = 16;
+const DECO_CURSOR_BAR = 32;
+const DECO_CURSOR_UNDERLINE = 64;
+const DECO_CURSOR_HOLLOW = 128;
+const UNDERLINE_STYLES: Record<string, number> = {
+  single: 1,
+  double: 2,
+  curly: 3,
+  dotted: 4,
+  dashed: 5,
+};
 
 // Words per instance: cell (col | row << 16), bg rgba, fg rgba, glyph slot,
-// block element mask and decorations (mask | deco << 16), span in cells.
-const STRIDE = 6;
+// block element mask and decorations (mask | deco << 16), span in cells,
+// underline rgba (alpha 0 follows the text color).
+const STRIDE = 7;
 const ATLAS_SIZE = 2048;
 // Shared render target; one browser frame of terminals packs into it.
 const TILE_SIZE = 4096;
@@ -32,6 +41,7 @@ layout(location = 3) in uint fg;
 layout(location = 4) in uint slot;
 layout(location = 5) in uint misc;
 layout(location = 6) in uint span;
+layout(location = 7) in uint ul;
 uniform vec2 cellSize;
 uniform vec2 viewSize;
 uniform vec2 slotSize;
@@ -41,6 +51,7 @@ out vec2 vUv;
 flat out vec2 vOrigin;
 flat out vec4 vBg;
 flat out vec4 vFg;
+flat out vec4 vUl;
 flat out uint vMisc;
 flat out float vSpan;
 vec4 unpack(uint c) {
@@ -57,6 +68,7 @@ void main() {
   vOrigin = origin;
   vBg = unpack(bg);
   vFg = unpack(fg);
+  vUl = unpack(ul);
   vMisc = misc;
   vSpan = w;
 }`;
@@ -68,6 +80,7 @@ in vec2 vUv;
 flat in vec2 vOrigin;
 flat in vec4 vBg;
 flat in vec4 vFg;
+flat in vec4 vUl;
 flat in uint vMisc;
 flat in float vSpan;
 uniform sampler2D atlas;
@@ -75,6 +88,11 @@ uniform vec2 cellSize;
 // Underline top, line thickness and strikethrough center, in device pixels
 // from the row top: see lineMetrics().
 uniform vec3 lines;
+// Dot and dash unit, raw thickness of styled lines, offset of the second
+// double line, unused.
+uniform vec4 styled;
+// Curly underline: half wavelength and Bezier control point distance.
+uniform vec2 wave;
 uniform vec4 cursorColor;
 out vec4 color;
 // Coverage of the pixel centered on p by the span [a, b).
@@ -84,6 +102,47 @@ float band(float p, float a, float b) {
 // A row offset moved to a whole device pixel, where DOM rows paint lines.
 float snapY(float y) {
   return floor(vOrigin.y + y + 0.5) - vOrigin.y;
+}
+// Chromium's wavy line: per wavelength one cubic from the axis to the axis,
+// both control points half way along, one depth below and one above.
+float curly(vec2 p, float axis, float depth) {
+  float len = 2.0 * wave.x;
+  float u = mod(vOrigin.x + p.x, len) / len;
+  float t = u;
+  for (int i = 0; i < 4; i++) {
+    float f = 1.5 * t * (1.0 - t) + t * t * t;
+    t = clamp(t - (f - u) / (1.5 - 3.0 * t + 3.0 * t * t), 0.0, 1.0);
+  }
+  float y = 3.0 * depth * t * (1.0 - t) * (1.0 - 2.0 * t);
+  float slope = 3.0 * depth * (1.0 - 6.0 * t + 6.0 * t * t) / (len * (1.5 - 3.0 * t + 3.0 * t * t));
+  float d = abs(p.y - axis - y) / sqrt(1.0 + slope * slope);
+  return clamp(styled.y * 0.5 - d + 0.5, 0.0, 1.0);
+}
+float underline(uint style, vec2 p) {
+  float th = lines.y;
+  if (style == 1u) {
+    float top = min(snapY(lines.x), cellSize.y - th);
+    return band(p.y, top, top + th);
+  }
+  if (style == 2u) {
+    float top = min(snapY(lines.x), cellSize.y - th - styled.z);
+    return max(band(p.y, top, top + th), band(p.y, top + styled.z, top + styled.z + th));
+  }
+  if (style == 3u) {
+    // DOM waves may hang into the next row, which paints over this one here.
+    // A wave too deep for the room under the text flattens to fit instead.
+    // Its peaks lie 0.2887 of the control distance off the axis.
+    float room = cellSize.y - lines.x;
+    float depth = min(wave.y, max(room - styled.y, 1.0) / 0.5774);
+    float reach = depth * 0.2887 + styled.y * 0.5;
+    return curly(p, min(lines.x + wave.y * 0.5, cellSize.y - reach), depth);
+  }
+  // Dotted and dashed run on whole device pixels from the terminal's left edge.
+  float mid = min(snapY(lines.x) + th * 0.5, cellSize.y - styled.y * 0.5);
+  float x = floor(vOrigin.x + p.x);
+  float on = style == 4u ? step(mod(x, 2.0 * styled.x), styled.x - 0.5)
+    : step(mod(x, 5.0 * styled.x), 3.0 * styled.x - 0.5);
+  return on * band(p.y, mid - styled.y * 0.5, mid + styled.y * 0.5);
 }
 float block(uint mask, vec2 p) {
   // Eighths of the cell, bit per region: see blockMask().
@@ -112,9 +171,10 @@ void main() {
     else c = mix(vBg, vFg, t.a);
   }
   float py = vLocal.y * cellSize.y;
-  if ((deco & ${DECO_UNDERLINE}u) != 0u) {
-    float top = min(snapY(lines.x), cellSize.y - lines.y);
-    c = mix(c, vFg, band(py, top, top + lines.y));
+  uint ulStyle = deco & ${DECO_UNDERLINE_STYLE}u;
+  if (ulStyle != 0u) {
+    vec4 ulColor = vUl.a > 0.0 ? vec4(vUl.rgb, 1.0) : vFg;
+    c = mix(c, ulColor, underline(ulStyle, vLocal * cellSize));
   }
   if ((deco & ${DECO_STRIKE}u) != 0u) {
     float top = snapY(lines.z - lines.y * 0.5);
@@ -185,13 +245,38 @@ export function lineMetrics(
   ascent: number,
   baseline: number,
   dpr: number,
-): { underlineTop: number; thickness: number; strikeCenter: number } {
-  const thickness = Math.floor(Math.max(1, fontSize / 10));
+): {
+  underlineTop: number;
+  thickness: number;
+  strikeCenter: number;
+  dotUnit: number;
+  styledThickness: number;
+  doubleOffset: number;
+  waveStep: number;
+  waveDepth: number;
+} {
+  const raw = Math.max(1, fontSize / 10);
+  const thickness = Math.floor(raw);
+  const unit = Math.round(raw);
   return {
     underlineTop: baseline + Math.max(1, Math.ceil(thickness / 2)) * dpr,
     thickness: Math.max(1, Math.round(thickness * dpr)),
     strikeCenter: baseline - (ascent * dpr) / 3,
+    // Dotted and dashed lines keep the unrounded thickness; dots and dashes
+    // are one and three whole units long.
+    dotUnit: unit * dpr,
+    styledThickness: raw * dpr,
+    doubleOffset: (unit + 1) * dpr,
+    // Chromium's wavy decoration sizing, in CSS pixels.
+    waveStep: (0.5 + Math.round(2 * raw + 0.5)) * dpr,
+    waveDepth: (0.5 + Math.round(3 * raw + 0.5)) * dpr,
   };
+}
+
+function underlineStyle(cell: CellData): number {
+  const style =
+    cell.underlineStyle ?? (cell.flags & FLAG_UNDERLINE ? "single" : "none");
+  return UNDERLINE_STYLES[style] ?? 0;
 }
 
 function cubeColor(index: number): number {
@@ -414,6 +499,8 @@ class GpuContext {
       "atlasSize",
       "atlas",
       "lines",
+      "styled",
+      "wave",
       "cursorColor",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
@@ -690,8 +777,18 @@ export class GpuGrid {
             (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
       const mask = text && text.length <= 2 ? blockMask(cell.char) : 0;
       let deco = 0;
-      if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
-      if (!hidden && flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
+      let ul = 0;
+      if (!hidden) {
+        deco |= underlineStyle(cell);
+        if (flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
+        if (deco && cell.underlineRgb !== undefined) {
+          const rgb =
+            flags & FLAG_DIM
+              ? blend(cell.underlineRgb, bg, 0.5)
+              : cell.underlineRgb;
+          ul = ((rgb << 8) | 0xff) >>> 0;
+        }
+      }
       let slot = 0;
       if (!mask && text) {
         const packed = atlas.slot(
@@ -708,6 +805,7 @@ export class GpuGrid {
       data[o + 3] = slot;
       data[o + 4] = (mask | (deco << 16)) >>> 0;
       data[o + 5] = wide ? 2 : 1;
+      data[o + 6] = ul;
     }
   }
 
@@ -785,6 +883,14 @@ export class GpuGrid {
       line.thickness,
       line.strikeCenter,
     );
+    gl.uniform4f(
+      ctx.uniforms.styled,
+      line.dotUnit,
+      line.styledThickness,
+      line.doubleOffset,
+      0,
+    );
+    gl.uniform2f(ctx.uniforms.wave, line.waveStep, line.waveDepth);
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
     const cur = this.palette!.cursor;

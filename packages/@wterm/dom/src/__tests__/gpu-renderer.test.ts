@@ -8,10 +8,11 @@ import {
 } from "../gpu-renderer.js";
 import { WTerm } from "../wterm.js";
 
-const STRIDE = 6;
+const STRIDE = 7;
 const COLOR_GLYPH_SLOT = 0x80000000 | 7;
-const DECO_COLOR_GLYPH = 4;
-const DECO_CURSOR_HOLLOW = 32;
+const DECO_STRIKE = 8;
+const DECO_COLOR_GLYPH = 16;
+const DECO_CURSOR_HOLLOW = 128;
 const FLAG_UNDERLINE = 0x08;
 const FLAG_INVISIBLE = 0x40;
 
@@ -59,7 +60,7 @@ describe("GpuGrid", () => {
 
   it("places lines where DOM rows decorate text", () => {
     // 14px: one CSS pixel thick, one below the baseline; strike a third of the ascent up.
-    expect(lineMetrics(14, 13, 26, 2)).toEqual({
+    expect(lineMetrics(14, 13, 26, 2)).toMatchObject({
       underlineTop: 28,
       thickness: 2,
       strikeCenter: 26 - 26 / 3,
@@ -74,6 +75,21 @@ describe("GpuGrid", () => {
       underlineTop: 21,
       thickness: 1,
     });
+    // Styled lines: 14px keeps 1.4px dots on a 2px pitch and a 7px wave; 15px
+    // rounds the dot unit up and doubles 3px apart.
+    expect(lineMetrics(14, 13, 13, 1)).toMatchObject({
+      dotUnit: 1,
+      styledThickness: 1.4,
+      doubleOffset: 2,
+      waveStep: 3.5,
+      waveDepth: 5.5,
+    });
+    expect(lineMetrics(15, 14, 14, 2)).toMatchObject({
+      dotUnit: 4,
+      styledThickness: 3,
+      doubleOffset: 6,
+      waveStep: 9,
+    });
   });
 
   it("conceals color glyphs and decorations in invisible cells", () => {
@@ -83,6 +99,48 @@ describe("GpuGrid", () => {
     ]);
     expect(data[3]).toBe(0);
     expect(data[4]).toBe(0);
+    expect(data[6]).toBe(0);
+  });
+
+  it("carries underline styles and colors the way DOM rows style them", () => {
+    const FLAG_DIM = 0x02;
+    const FLAG_STRIKETHROUGH = 0x80;
+    const text = { char: 0x61, width: 1 };
+    const data = gridFor([
+      cell({ ...text, flags: FLAG_UNDERLINE }),
+      cell({ ...text, flags: FLAG_UNDERLINE, underlineStyle: "double" }),
+      cell({
+        ...text,
+        flags: FLAG_UNDERLINE,
+        underlineStyle: "curly",
+        underlineRgb: 0xff5050,
+      }),
+      cell({ ...text, flags: FLAG_UNDERLINE, underlineStyle: "dotted" }),
+      cell({
+        ...text,
+        flags: FLAG_UNDERLINE | FLAG_STRIKETHROUGH,
+        underlineStyle: "dashed",
+      }),
+      cell({ ...text, flags: FLAG_UNDERLINE, underlineStyle: "none" }),
+      cell({
+        ...text,
+        flags: FLAG_UNDERLINE | FLAG_DIM,
+        underlineRgb: 0xff0000,
+      }),
+      cell({ ...text, underlineRgb: 0xff0000 }),
+    ]);
+    const deco = (col: number) => data[col * STRIDE + 4] >>> 16;
+    const ul = (col: number) => data[col * STRIDE + 6];
+    expect([0, 1, 2, 3, 4, 5].map((c) => deco(c) & 7)).toEqual([
+      1, 2, 3, 4, 5, 0,
+    ]);
+    expect(deco(4) & DECO_STRIKE).toBe(DECO_STRIKE);
+    expect(ul(0)).toBe(0);
+    expect(ul(2)).toBe(((0xff5050 << 8) | 0xff) >>> 0);
+    // Dim blends the underline color toward the background like the text.
+    expect(ul(6)).toBe(((0x800000 << 8) | 0xff) >>> 0);
+    // A color without an underline is not drawn.
+    expect(ul(7)).toBe(0);
   });
 
   it("spans wide cells across two columns and keeps stray width-0 cells as blanks", () => {
