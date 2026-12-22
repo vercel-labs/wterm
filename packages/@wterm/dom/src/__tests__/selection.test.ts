@@ -416,6 +416,17 @@ describe("terminal selection text", () => {
     );
   });
 
+  it("copies wrapped history at its stored width after the screen widens", async () => {
+    term.destroy();
+    term = new WTerm(element, { cols: 4, rows: 2, autoResize: false });
+    await term.init();
+    await write("abc efghi\r\nnext\x1b[?1049h");
+    term.resize(6, 2);
+    await write("\x1b[?1049l");
+    select(0, 0, 2, 1);
+    expect(term.getSelectionText()).toBe("abc efghi");
+  });
+
   it("clips unmounted history to the mounted grid width after a resize", async () => {
     term.destroy();
     const bridge = await WasmBridge.load();
