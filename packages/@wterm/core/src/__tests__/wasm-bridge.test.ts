@@ -161,6 +161,48 @@ describe("WasmBridge", () => {
     expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
   });
 
+  it.each([false, true])(
+    "drops wraps into rows lost on height shrink (alternate: %s)",
+    (alt) => {
+      bridge.init(4, 3);
+      bridge.writeString("abcdefghi\x1b[H");
+      if (alt) bridge.writeString("\x1b[?1049h");
+      bridge.resize(4, 2);
+      bridge.resize(4, 3);
+      if (alt) bridge.writeString("\x1b[?1049l");
+      bridge.writeString("\x1b[3;1HZ");
+      expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+      expect(bridge.getRowMetadata(1)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(2)?.continuesPrevious).toBe(false);
+    },
+  );
+
+  it.each(["4X", "4P", "4@", "2K"])(
+    "disconnects a row cleared by CSI %s",
+    (edit) => {
+      bridge.init(4, 2);
+      bridge.writeString(`abcde\r\x1b[${edit}NEW`);
+      expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(1)?.continuesPrevious).toBe(false);
+    },
+  );
+
+  it("disconnects a full erase expanded over a wide cell, but not a partial erase", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcd界ef\r\x1b[2X");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+    bridge.writeString("界\x1b[2;2H\x1b[K");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+  });
+
+  it("keeps history attached after a partial erase of the first row", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcdefghi\x1b[H\x1b[1J");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    bridge.writeString("\x1b[4X");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+  });
+
   it("reads grapheme clusters from visible and scrollback cells", () => {
     const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
     bridge.writeString(`${family}x e\u0301z`);

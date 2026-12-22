@@ -819,6 +819,7 @@ pub const Terminal = struct {
                 else
                     0;
             }
+            self.breakWrapBefore(rows);
         }
 
         self.cols = cols;
@@ -971,7 +972,7 @@ pub const Terminal = struct {
         // IRM (`CSI 4 h`) opens `width` columns before the new character and
         // shifts the rest of the row right, dropping what passes the last column.
         if (self.insert_mode) {
-            self.grid.insertCells(self.cursor_row, self.cursor_col, width, self.blankCell());
+            _ = self.grid.insertCells(self.cursor_row, self.cursor_col, width, self.blankCell());
         }
 
         // Overwriting a narrow cell with a narrow one cannot split a wide pair.
@@ -1224,7 +1225,7 @@ pub const Terminal = struct {
             const blank = self.blankCell();
             // Insert mode keeps the rest of the row after the grapheme, so the
             // extra column it takes has to be opened, not overwritten.
-            if (self.insert_mode) self.grid.insertCells(row, col + 1, 1, blank);
+            if (self.insert_mode) _ = self.grid.insertCells(row, col + 1, 1, blank);
             self.grid.clearWideCellAt(row, col + 1, blank);
             cell.width = cell_mod.WIDTH_WIDE;
             self.grid.setCell(row, col + 1, Cell{
@@ -1251,7 +1252,7 @@ pub const Terminal = struct {
                 // Insert mode keeps the rest of the row after the grapheme, so
                 // the column the narrow form frees closes up.
                 if (self.insert_mode) {
-                    self.grid.deleteCells(row, col + 1, 1, self.blankCell());
+                    _ = self.grid.deleteCells(row, col + 1, 1, self.blankCell());
                 } else {
                     self.grid.setCell(row, col + 1, self.blankCell());
                 }
@@ -1927,20 +1928,19 @@ pub const Terminal = struct {
         const blank = self.blankCell();
         switch (mode) {
             0 => {
-                if (self.cursor_col == 0) self.breakWrapBefore(self.cursor_row);
-                self.grid.clearRangeAs(self.cursor_row, self.cursor_col, self.cols, blank);
+                self.eraseInLine(0);
                 var r = self.cursor_row + 1;
                 while (r < self.rows) : (r += 1) {
                     self.grid.clearRowAs(r, blank);
                 }
             },
             1 => {
-                self.breakWrapBefore(0);
+                if (self.cursor_row > 0) self.breakWrapBefore(0);
                 var r: u16 = 0;
                 while (r < self.cursor_row) : (r += 1) {
                     self.grid.clearRowAs(r, blank);
                 }
-                self.grid.clearRangeAs(self.cursor_row, 0, self.cursor_col + 1, blank);
+                self.eraseInLine(1);
             },
             2, 3 => {
                 self.breakWrapBefore(0);
@@ -1958,21 +1958,20 @@ pub const Terminal = struct {
 
     fn eraseInLine(self: *Terminal, mode: u16) void {
         const blank = self.blankCell();
-        if (mode == 2 or (mode == 0 and self.cursor_col == 0) or
-            (mode == 1 and self.cursor_col + 1 == self.cols))
-            self.breakWrapBefore(self.cursor_row);
-        switch (mode) {
+        const full = switch (mode) {
             0 => self.grid.clearRangeAs(self.cursor_row, self.cursor_col, self.cols, blank),
             1 => self.grid.clearRangeAs(self.cursor_row, 0, self.cursor_col + 1, blank),
-            2 => self.grid.clearRowAs(self.cursor_row, blank),
-            else => {},
-        }
+            2 => self.grid.clearRangeAs(self.cursor_row, 0, self.cols, blank),
+            else => return,
+        };
+        if (full) self.breakWrapBefore(self.cursor_row);
     }
 
     fn eraseChars(self: *Terminal, n: u16) void {
         const count = @min(if (n == 0) 1 else n, self.cols - self.cursor_col);
         const end = self.cursor_col + count;
-        self.grid.clearRangeAs(self.cursor_row, self.cursor_col, end, self.blankCell());
+        if (self.grid.clearRangeAs(self.cursor_row, self.cursor_col, end, self.blankCell()))
+            self.breakWrapBefore(self.cursor_row);
     }
 
     // -- Insert / delete --
@@ -1992,11 +1991,13 @@ pub const Terminal = struct {
     }
 
     fn deleteChars(self: *Terminal, n: u16) void {
-        self.grid.deleteCells(self.cursor_row, self.cursor_col, if (n == 0) 1 else n, self.blankCell());
+        if (self.grid.deleteCells(self.cursor_row, self.cursor_col, if (n == 0) 1 else n, self.blankCell()))
+            self.breakWrapBefore(self.cursor_row);
     }
 
     fn insertBlanks(self: *Terminal, n: u16) void {
-        self.grid.insertCells(self.cursor_row, self.cursor_col, if (n == 0) 1 else n, self.blankCell());
+        if (self.grid.insertCells(self.cursor_row, self.cursor_col, if (n == 0) 1 else n, self.blankCell()))
+            self.breakWrapBefore(self.cursor_row);
     }
 
     fn scrollUpN(self: *Terminal, n: u16, cause: enum { linefeed, scroll, delete }) void {
