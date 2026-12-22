@@ -167,7 +167,7 @@ export interface GhosttyWasm {
 
 const CELL_BYTES = 16;
 export const CELL_BYTES_V2 = 20;
-const UNDERLINE_STYLES: readonly UnderlineStyle[] = [
+export const UNDERLINE_STYLES: readonly UnderlineStyle[] = [
   "none",
   "single",
   "double",
@@ -328,67 +328,6 @@ export interface WasmCellData {
 }
 
 /**
- * Check whether the raw encoded cell at `byteOffset` is an unstyled blank cell
- * that can safely share `BLANK_CELL` without decoding.
- */
-export function isBlankCellBytes(
-  view: DataView,
-  byteOffset: number,
-  cellBytes = CELL_BYTES,
-): boolean {
-  return (
-    view.getUint32(byteOffset, true) === 0 &&
-    view.getUint8(byteOffset + 10) === 0 &&
-    view.getUint8(byteOffset + 11) === 1 &&
-    view.getUint8(byteOffset + 12) === 0 &&
-    (view.getUint8(byteOffset + 13) & 7) === 0 &&
-    (cellBytes !== CELL_BYTES_V2 || view.getUint8(byteOffset + 16) === 0)
-  );
-}
-
-/**
- * Decode a single cell from the viewport buffer into an existing
- * `WasmCellData` object to avoid per-cell allocations in hot loops.
- */
-export function parseCellInto(
-  view: DataView,
-  byteOffset: number,
-  out: WasmCellData,
-  cellBytes = CELL_BYTES,
-): WasmCellData {
-  const colorFlags = view.getUint8(byteOffset + 12);
-  const contentFlags = view.getUint8(byteOffset + 13);
-  out.codepoint = view.getUint32(byteOffset, true);
-  out.fgR = view.getUint8(byteOffset + 4);
-  out.fgG = view.getUint8(byteOffset + 5);
-  out.fgB = view.getUint8(byteOffset + 6);
-  out.bgR = view.getUint8(byteOffset + 7);
-  out.bgG = view.getUint8(byteOffset + 8);
-  out.bgB = view.getUint8(byteOffset + 9);
-  out.flags = view.getUint8(byteOffset + 10);
-  out.width = view.getUint8(byteOffset + 11);
-  out.colorFlags = colorFlags;
-  out.hasGrapheme = (contentFlags & 1) !== 0;
-  out.hasHyperlink = (contentFlags & 2) !== 0;
-  out.spacerHead = (contentFlags & 4) !== 0;
-  // History scans decode millions of cells. Assign the extended fields
-  // directly instead of allocating and spreading another object per cell.
-  if (cellBytes === CELL_BYTES_V2) {
-    out.underlineStyle = UNDERLINE_STYLES[view.getUint8(byteOffset + 16)];
-    out.underlineRgb =
-      colorFlags & 4
-        ? (view.getUint8(byteOffset + 17) << 16) |
-          (view.getUint8(byteOffset + 18) << 8) |
-          view.getUint8(byteOffset + 19)
-        : undefined;
-  } else {
-    if (out.underlineStyle !== undefined) out.underlineStyle = undefined;
-    if (out.underlineRgb !== undefined) out.underlineRgb = undefined;
-  }
-  return out;
-}
-
-/**
  * Parse a single cell from the viewport buffer at the given byte offset.
  * The buffer layout matches the selected cell export from wasm_api.zig.
  */
@@ -397,26 +336,35 @@ export function parseCell(
   byteOffset: number,
   cellBytes = CELL_BYTES,
 ): WasmCellData {
-  return parseCellInto(
-    view,
-    byteOffset,
-    {
-      codepoint: 0,
-      fgR: 0,
-      fgG: 0,
-      fgB: 0,
-      bgR: 0,
-      bgG: 0,
-      bgB: 0,
-      flags: 0,
-      width: 0,
-      colorFlags: 0,
-      hasGrapheme: false,
-      hasHyperlink: false,
-      spacerHead: false,
-    },
-    cellBytes,
-  );
+  const colorFlags = view.getUint8(byteOffset + 12);
+  const contentFlags = view.getUint8(byteOffset + 13);
+  const cell: WasmCellData = {
+    codepoint: view.getUint32(byteOffset, true),
+    fgR: view.getUint8(byteOffset + 4),
+    fgG: view.getUint8(byteOffset + 5),
+    fgB: view.getUint8(byteOffset + 6),
+    bgR: view.getUint8(byteOffset + 7),
+    bgG: view.getUint8(byteOffset + 8),
+    bgB: view.getUint8(byteOffset + 9),
+    flags: view.getUint8(byteOffset + 10),
+    width: view.getUint8(byteOffset + 11),
+    colorFlags,
+    hasGrapheme: (contentFlags & 1) !== 0,
+    hasHyperlink: (contentFlags & 2) !== 0,
+    spacerHead: (contentFlags & 4) !== 0,
+  };
+  // History scans decode millions of cells. Assign the extended fields
+  // directly instead of allocating and spreading another object per cell.
+  if (cellBytes === CELL_BYTES_V2) {
+    cell.underlineStyle = UNDERLINE_STYLES[view.getUint8(byteOffset + 16)];
+    cell.underlineRgb =
+      colorFlags & 4
+        ? (view.getUint8(byteOffset + 17) << 16) |
+          (view.getUint8(byteOffset + 18) << 8) |
+          view.getUint8(byteOffset + 19)
+        : undefined;
+  }
+  return cell;
 }
 
 /** Byte size of one cell in the viewport buffer. */
