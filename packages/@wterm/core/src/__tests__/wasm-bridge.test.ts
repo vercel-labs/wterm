@@ -108,6 +108,29 @@ describe("WasmBridge", () => {
     expect(bridge.getCell(0, 5).spacerHead).toBeUndefined();
   });
 
+  it.each([
+    ["L", 2],
+    ["M", 1],
+  ] as const)(
+    "keeps only wraps that move together after CSI %s",
+    (edit, start) => {
+      bridge.init(4, 5);
+      bridge.writeString("abcdefghijklmnopq");
+      bridge.writeString(`\x1b[2;4r\x1b[2;1H\x1b[${edit}`);
+      for (let row = 0; row < 5; row++) {
+        expect(bridge.getRowMetadata(row)).toEqual({
+          wrapsToNext: row === start,
+          continuesPrevious: row === start + 1,
+        });
+      }
+
+      bridge.init(4, 2);
+      bridge.writeString(`abcdefghi\x1b[H\x1b[${edit}`);
+      expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+    },
+  );
+
   it("reads grapheme clusters from visible and scrollback cells", () => {
     const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
     bridge.writeString(`${family}x e\u0301z`);

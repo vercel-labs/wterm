@@ -1943,7 +1943,7 @@ pub const Terminal = struct {
 
     // -- Erase operations --
 
-    // The preceding row owns the wrap into a row we are about to erase.
+    // The preceding row owns the wrap into a row we are about to replace.
     fn breakWrapBefore(self: *Terminal, row: u16) void {
         if (row == 0) {
             if (self.using_alt_screen) return;
@@ -2010,13 +2010,19 @@ pub const Terminal = struct {
 
     fn insertLines(self: *Terminal, n: u16) void {
         if (self.cursor_row < self.scroll_top or self.cursor_row >= self.scroll_bottom) return;
+        self.breakWrapBefore(self.cursor_row);
         self.grid.scrollDown(self.cursor_row, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
+        // The last shifted row lost its continuation below the margin.
+        self.breakWrapBefore(self.scroll_bottom);
         self.cursor_col = 0;
         self.wrap_pending = false;
     }
 
     fn deleteLines(self: *Terminal, n: u16) void {
         if (self.cursor_row < self.scroll_top or self.cursor_row >= self.scroll_bottom) return;
+        self.breakWrapBefore(self.cursor_row);
+        // The old bottom row will precede a new blank row.
+        self.breakWrapBefore(self.scroll_bottom);
         self.grid.scrollUp(self.cursor_row, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
         self.cursor_col = 0;
         self.wrap_pending = false;
