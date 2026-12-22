@@ -109,27 +109,57 @@ describe("WasmBridge", () => {
   });
 
   it.each([
-    ["L", 2],
-    ["M", 1],
+    ["IL", "\x1b[L", 2],
+    ["DL", "\x1b[M", 1],
+    ["SU", "\x1b[S", 1],
+    ["SD", "\x1b[T", 2],
+    ["RI", "\x1bM", 2],
+    ["LF", "\x1b[4;1H\n", 1],
   ] as const)(
-    "keeps only wraps that move together after CSI %s",
-    (edit, start) => {
+    "keeps only wraps that move together after %s in a scroll region",
+    (_, edit, start) => {
       bridge.init(4, 5);
       bridge.writeString("abcdefghijklmnopq");
-      bridge.writeString(`\x1b[2;4r\x1b[2;1H\x1b[${edit}`);
+      bridge.writeString(`\x1b[2;4r\x1b[2;1H${edit}`);
       for (let row = 0; row < 5; row++) {
         expect(bridge.getRowMetadata(row)).toEqual({
           wrapsToNext: row === start,
           continuesPrevious: row === start + 1,
         });
       }
+    },
+  );
 
+  it.each(["\x1b[L", "\x1b[M", "\x1b[T", "\x1bM"])(
+    "detaches history when %j replaces the first live row",
+    (edit) => {
       bridge.init(4, 2);
-      bridge.writeString(`abcdefghi\x1b[H\x1b[${edit}`);
+      bridge.writeString(`abcdefghi\x1b[H${edit}`);
       expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(false);
       expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
     },
   );
+
+  it("does not scroll the region or wrap past the screen below the bottom margin", () => {
+    bridge.init(4, 5);
+    bridge.writeString("abcdefghi\x1b[2;3r\x1b[4;1H\n12345");
+    expect(bridge.getCell(1, 0).char).toBe("e".codePointAt(0));
+    expect(bridge.getCursor().row).toBe(4);
+    expect(bridge.getRowMetadata(4)?.wrapsToNext).toBe(false);
+  });
+
+  it("preserves new wraps at the bottom margin and wraps into history", () => {
+    bridge.init(4, 4);
+    bridge.writeString("abcdefghijkl\x1b[2;4r\x1b[4;1H12345");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getRowMetadata(2)?.wrapsToNext).toBe(true);
+    expect(bridge.getRowMetadata(3)?.continuesPrevious).toBe(true);
+
+    bridge.init(4, 3);
+    bridge.writeString("abcdefghi\x1b[S");
+    expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(true);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+  });
 
   it("reads grapheme clusters from visible and scrollback cells", () => {
     const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";

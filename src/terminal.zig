@@ -1079,41 +1079,28 @@ pub const Terminal = struct {
         const cols: u32 = self.cols;
         const bottom: u32 = self.scroll_bottom;
         const start_row: u32 = self.cursor_row;
-        // The laps that fill the region have to be walked. After that the run
-        // settles as soon as it has scrolled out the rows it did not write: the
-        // ones above where it started, or every row when it started below the
-        // region and only scrolls it.
-        const settled: u32 = if (start_row >= bottom)
-            bottom - self.scroll_top + 1
-        else if (start_row > self.scroll_top)
+        // A run settles after scrolling out the rows above where it started.
+        const settled: u32 = if (start_row > self.scroll_top)
             start_row - self.scroll_top + 1
         else
             1;
         var left = count;
-        var row: u32 = self.cursor_row;
         var col: u32 = self.cursor_col;
         var pending = self.wrap_pending;
         var scrolls: u32 = 0;
 
         while (left > 0) {
             if (pending) {
-                // The copy after a full row starts the next one, scrolling the
-                // region when the row it leaves ends it.
-                self.grid.wrapped[row] = WRAPPED;
                 pending = false;
                 col = 0;
-                if (row + 1 < bottom) {
-                    row += 1;
-                } else {
-                    self.scrollRepeatRow();
-                    scrolls += 1;
-                }
+                if (self.cursor_row + 1 == bottom) scrolls += 1;
+                self.doLinefeed(WRAPPED);
                 continue;
             }
             const written = @min(left, cols - col);
-            self.writeRepeatCells(row, col, written, cell, blank);
+            self.writeRepeatCells(self.cursor_row, col, written, cell, blank);
             left -= written;
-            self.cluster_row = @intCast(row);
+            self.cluster_row = self.cursor_row;
             self.cluster_col = @intCast(col + written - 1);
             col += written;
             if (col < cols) break;
@@ -1122,18 +1109,17 @@ pub const Terminal = struct {
             pending = true;
             // Only a wrap at the bottom of the region repeats a lap, and only
             // after the run has scrolled out the rows it did not write.
-            if (left < cols or scrolls < settled or row + 1 < bottom) continue;
-            const marker = self.repeatLapMarker(row, cell) orelse continue;
+            if (left < cols or scrolls < settled or self.cursor_row + 1 != bottom) continue;
+            if (!self.repeatLapSettled(cell)) continue;
             const laps = left / cols;
             left %= cols;
             // The laps only move history. The copy after them scrolls the row
             // the run just filled and starts the next one, as it would have.
-            self.pushRepeatRows(laps, marker);
+            self.pushRepeatRows(laps);
             self.grid.advanceScrollRowIds(self.scroll_top, self.scroll_bottom, laps);
             if (left == 0) break;
             continue;
         }
-        self.cursor_row = @intCast(row);
         self.cursor_col = @intCast(col);
         self.wrap_pending = pending;
     }
@@ -1154,42 +1140,27 @@ pub const Terminal = struct {
         self.grid.dirty[index] = 1;
     }
 
-    /// Scrolls the scroll region up one row the way a linefeed does, pushing the
-    /// row that leaves the top of it.
-    fn scrollRepeatRow(self: *Terminal) void {
-        self.pushRepeatRows(1, self.grid.wrapped[self.scroll_top]);
-        self.grid.scrollUp(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
-    }
-
     /// Records the row `count` scrolls push out of the top of the region. Those
     /// scrolls leave the screen as they found it, so only the history they keep
     /// moves.
-    fn pushRepeatRows(self: *Terminal, count: u32, marker: u8) void {
+    fn pushRepeatRows(self: *Terminal, count: u32) void {
         if (self.scroll_top != 0 or self.using_alt_screen) return;
         if (self.scrollback) |sb| {
-            sb.pushRepeat(self.grid.rowConst(0), self.cols, marker, count);
+            sb.pushRepeat(self.grid.rowConst(0), self.cols, WRAPPED, count);
         }
     }
 
-    /// The marker of the row a lap of copies scrolls out of the region, or null
-    /// when that lap changes the screen. A lap leaves the screen as it found it
-    /// once every row it moves holds the cells it writes: a cursor on the
-    /// region's last row fills that row before it wraps, and a cursor below the
-    /// region only scrolls rows that came in blank.
-    fn repeatLapMarker(self: *const Terminal, cursor_row: u32, cell: Cell) ?u8 {
-        const last: u16 = self.scroll_bottom - 1;
-        const fills = cursor_row == last;
-        const pattern = if (fills) cell else self.blankCell();
-        const marker: u8 = if (fills) WRAPPED else 0;
-        const stop: u16 = if (fills) last else self.scroll_bottom;
+    /// A lap leaves the screen unchanged if every row above the one just
+    /// filled already holds the repeated cell and wraps into the next row.
+    fn repeatLapSettled(self: *const Terminal, cell: Cell) bool {
         var row: u16 = self.scroll_top;
-        while (row < stop) : (row += 1) {
-            if (self.grid.wrapped[row] != marker) return null;
+        while (row + 1 < self.scroll_bottom) : (row += 1) {
+            if (self.grid.wrapped[row] != WRAPPED) return false;
             for (self.grid.rowConst(row)[0..self.cols]) |stored| {
-                if (!sameRepeatCell(stored, pattern)) return null;
+                if (!sameRepeatCell(stored, cell)) return false;
             }
         }
-        return marker;
+        return true;
     }
 
     /// Starts the graphic REP repeats with the code point printed now.
@@ -1340,19 +1311,17 @@ pub const Terminal = struct {
 
     fn doLinefeed(self: *Terminal, wrap: u8) void {
         self.wrap_pending = false;
-        // An explicit line break can replace a wrap from an earlier write.
-        if (self.grid.wrapped[self.cursor_row] != wrap) {
-            self.grid.wrapped[self.cursor_row] = wrap;
+        const scrolls = self.cursor_row + 1 == self.scroll_bottom;
+        // Below the scrolling region, the last screen row has no successor.
+        const advances = self.cursor_row + 1 < self.rows;
+        const marker = if (scrolls or advances) wrap else 0;
+        if (self.grid.wrapped[self.cursor_row] != marker) {
+            self.grid.wrapped[self.cursor_row] = marker;
             self.grid.dirty[self.cursor_row] = 1;
         }
-        if (self.cursor_row + 1 >= self.scroll_bottom) {
-            if (!self.using_alt_screen and self.scroll_top == 0) {
-                if (self.scrollback) |sb| {
-                    sb.push(self.grid.getRow(self.scroll_top), self.cols, self.grid.wrapped[self.scroll_top]);
-                }
-            }
-            self.grid.scrollUp(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
-        } else {
+        if (scrolls) {
+            self.scrollUpN(1, .linefeed);
+        } else if (advances) {
             self.cursor_row += 1;
         }
     }
@@ -1453,7 +1422,7 @@ pub const Terminal = struct {
 
     fn reverseIndex(self: *Terminal) void {
         if (self.cursor_row == self.scroll_top) {
-            self.grid.scrollDown(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
+            self.scrollDownN(self.scroll_top, 1);
         } else if (self.cursor_row > 0) {
             self.cursor_row -= 1;
         }
@@ -1554,8 +1523,8 @@ pub const Terminal = struct {
             'L' => self.insertLines(self.parser.getParam(0, 1)),
             'M' => self.deleteLines(self.parser.getParam(0, 1)),
             'P' => self.deleteChars(self.parser.getParam(0, 1)),
-            'S' => self.scrollUpN(self.parser.getParam(0, 1)),
-            'T' => self.scrollDownN(self.parser.getParam(0, 1)),
+            'S' => self.scrollUpN(self.parser.getParam(0, 1), .scroll),
+            'T' => self.scrollDownN(self.scroll_top, self.parser.getParam(0, 1)),
             'X' => self.eraseChars(self.parser.getParam(0, 1)),
             'a' => self.cursorForward(self.parser.getParam(0, 1)),
             'b' => self.repeatPrecedingChar(self.parser.getParam(0, 1)),
@@ -2010,20 +1979,14 @@ pub const Terminal = struct {
 
     fn insertLines(self: *Terminal, n: u16) void {
         if (self.cursor_row < self.scroll_top or self.cursor_row >= self.scroll_bottom) return;
-        self.breakWrapBefore(self.cursor_row);
-        self.grid.scrollDown(self.cursor_row, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
-        // The last shifted row lost its continuation below the margin.
-        self.breakWrapBefore(self.scroll_bottom);
+        self.scrollDownN(self.cursor_row, n);
         self.cursor_col = 0;
         self.wrap_pending = false;
     }
 
     fn deleteLines(self: *Terminal, n: u16) void {
         if (self.cursor_row < self.scroll_top or self.cursor_row >= self.scroll_bottom) return;
-        self.breakWrapBefore(self.cursor_row);
-        // The old bottom row will precede a new blank row.
-        self.breakWrapBefore(self.scroll_bottom);
-        self.grid.scrollUp(self.cursor_row, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
+        self.scrollUpN(n, .delete);
         self.cursor_col = 0;
         self.wrap_pending = false;
     }
@@ -2036,21 +1999,29 @@ pub const Terminal = struct {
         self.grid.insertCells(self.cursor_row, self.cursor_col, if (n == 0) 1 else n, self.blankCell());
     }
 
-    fn scrollUpN(self: *Terminal, n: u16) void {
-        const count = if (n == 0) 1 else n;
-        if (!self.using_alt_screen and self.scroll_top == 0) {
+    fn scrollUpN(self: *Terminal, n: u16, cause: enum { linefeed, scroll, delete }) void {
+        const top = if (cause == .delete) self.cursor_row else self.scroll_top;
+        const count = @min(if (n == 0) 1 else n, self.scroll_bottom - top);
+        // A linefeed already set the bottom marker, possibly for a new soft wrap.
+        if (cause != .linefeed) self.breakWrapBefore(self.scroll_bottom);
+        if (top == 0 and cause != .delete and !self.using_alt_screen) {
             if (self.scrollback) |sb| {
                 var i: u16 = 0;
-                while (i < count and i < self.scroll_bottom - self.scroll_top) : (i += 1) {
-                    sb.push(self.grid.getRow(self.scroll_top + i), self.cols, self.grid.wrapped[self.scroll_top + i]);
+                while (i < count) : (i += 1) {
+                    sb.push(self.grid.getRow(i), self.cols, self.grid.wrapped[i]);
                 }
             }
+        } else {
+            self.breakWrapBefore(top);
         }
-        self.grid.scrollUp(self.scroll_top, self.scroll_bottom, count, self.blankCell());
+        self.grid.scrollUp(top, self.scroll_bottom, count, self.blankCell());
     }
 
-    fn scrollDownN(self: *Terminal, n: u16) void {
-        self.grid.scrollDown(self.scroll_top, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
+    fn scrollDownN(self: *Terminal, top: u16, n: u16) void {
+        self.breakWrapBefore(top);
+        self.grid.scrollDown(top, self.scroll_bottom, if (n == 0) 1 else n, self.blankCell());
+        // The last shifted row lost its continuation below the margin.
+        self.breakWrapBefore(self.scroll_bottom);
     }
 
     // -- Scroll region --
@@ -3150,8 +3121,7 @@ fn expectRepeatMatches(index: usize, case: RepeatCase) !void {
 
 test "REP matches one print per copy across counts, widths, margins, and modes" {
     const cases = [_]RepeatCase{
-        // Regions and margins: a cursor below the scroll region scrolls the
-        // region without ever filling its own row.
+        // Wraps below the bottom margin must leave the region alone.
         .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 20 },
         .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 65535, .history = true },
         .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 5 },
