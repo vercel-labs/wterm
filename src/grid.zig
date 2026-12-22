@@ -137,6 +137,7 @@ pub const Grid = struct {
                 self.clearRow(r);
             } else {
                 if (cols > old_cols) @memset(self.getRow(r)[old_cols..cols], Cell{});
+                if (cols != old_cols) self.wrapped[r] = 0;
                 self.sanitizeWideRowWidth(r, cols, Cell{});
                 self.dirty[r] = 1;
             }

@@ -57,6 +57,57 @@ describe("WasmBridge", () => {
     expect([row(0, 80), row(1, 80)]).toEqual(["R".repeat(80), "second"]);
   });
 
+  it("tracks automatic wraps across writes, scrollback, and the active screen", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcd");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    bridge.clearDirty();
+    bridge.writeString("e");
+    expect(bridge.isRowContentDirty(0)).toBe(true);
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+    bridge.writeString("fg界xyz");
+    expect(bridge.getScrollbackRowMetadata(1)).toEqual({
+      wrapsToNext: true,
+      continuesPrevious: false,
+    });
+    expect(bridge.getScrollbackRowMetadata(0)).toEqual({
+      wrapsToNext: true,
+      continuesPrevious: true,
+    });
+    expect(bridge.getScrollbackCell(0, 3).spacerHead).toBe(true);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    bridge.writeString("\x1b[?1049h");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+    bridge.writeString("\x1b[?1049l");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    for (const index of [-1, 0.5, 2, NaN, Infinity, 2 ** 32]) {
+      expect(bridge.getRowMetadata(index)).toBeNull();
+      expect(bridge.getScrollbackRowMetadata(index)).toBeNull();
+    }
+  });
+
+  it("drops stale wraps after a hard break, a screen clear, or a resize without reflow", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcde\x1b[H1234\r\nX");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abcdx\r\x1b[2KNEW");
+    expect(bridge.getRowMetadata(1)?.continuesPrevious).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abcdefghi\x1b[2J\x1b[HNEW");
+    expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abc界\x1b[?1049h");
+    bridge.resize(6, 2);
+    bridge.writeString("\x1b[?1049l");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getCell(0, 5).spacerHead).toBeUndefined();
+  });
+
   it("reads grapheme clusters from visible and scrollback cells", () => {
     const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
     bridge.writeString(`${family}x e\u0301z`);

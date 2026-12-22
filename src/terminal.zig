@@ -321,7 +321,7 @@ pub const Terminal = struct {
         }
         self.grid.sanitizeWideRowWidth(row, width, Cell{});
         self.grid.dirty[row] = 1;
-        self.grid.wrapped[row] = line.wrapped;
+        self.grid.wrapped[row] = if (line.len == width) line.wrapped else 0;
     }
 
     /// Rewraps primary-screen history and rows at a new width, moving rows
@@ -771,6 +771,8 @@ pub const Terminal = struct {
 
         const reflowed = cols != old_cols and !self.using_alt_screen and
             self.scrollback != null and self.reflowPrimary(cols, rows);
+        // Without reflow, the new right edge no longer marks a known wrap.
+        if (!reflowed and cols != old_cols) @memset(self.grid.wrapped[0..old_rows], 0);
         // Clear cells beyond the new column width for each preserved row
         if (!reflowed and cols < old_cols) {
             const preserve_rows = if (rows < old_rows) rows else old_rows;
@@ -940,10 +942,8 @@ pub const Terminal = struct {
         }
 
         if (self.wrap_pending and self.auto_wrap) {
-            self.grid.wrapped[self.cursor_row] = WRAPPED;
             self.cursor_col = 0;
-            self.doLinefeed();
-            self.wrap_pending = false;
+            self.doLinefeed(WRAPPED);
         }
 
         var char = mapped;
@@ -960,9 +960,8 @@ pub const Terminal = struct {
                 const blank = self.blankCell();
                 self.grid.clearWideCellAt(self.cursor_row, self.cursor_col, blank);
                 self.grid.setCell(self.cursor_row, self.cursor_col, blank);
-                self.grid.wrapped[self.cursor_row] = WRAPPED_PADDED;
                 self.cursor_col = 0;
-                self.doLinefeed();
+                self.doLinefeed(WRAPPED_PADDED);
             } else {
                 self.segmenter = .{};
                 return;
@@ -1313,7 +1312,7 @@ pub const Terminal = struct {
             0x08, 0x7F => self.backspace(),
             0x09 => self.horizontalTab(),
             0x0A, 0x0B, 0x0C => {
-                self.doLinefeed();
+                self.doLinefeed(0);
                 if (self.linefeed_mode) self.carriageReturn();
             },
             0x0D => self.carriageReturn(),
@@ -1339,7 +1338,13 @@ pub const Terminal = struct {
         self.wrap_pending = false;
     }
 
-    fn doLinefeed(self: *Terminal) void {
+    fn doLinefeed(self: *Terminal, wrap: u8) void {
+        self.wrap_pending = false;
+        // An explicit line break can replace a wrap from an earlier write.
+        if (self.grid.wrapped[self.cursor_row] != wrap) {
+            self.grid.wrapped[self.cursor_row] = wrap;
+            self.grid.dirty[self.cursor_row] = 1;
+        }
         if (self.cursor_row + 1 >= self.scroll_bottom) {
             if (!self.using_alt_screen and self.scroll_top == 0) {
                 if (self.scrollback) |sb| {
@@ -1380,10 +1385,10 @@ pub const Terminal = struct {
         switch (byte) {
             '7' => self.saveCursor(),
             '8' => self.restoreCursor(),
-            'D' => self.doLinefeed(),
+            'D' => self.doLinefeed(0),
             'E' => {
                 self.carriageReturn();
-                self.doLinefeed();
+                self.doLinefeed(0);
             },
             'M' => self.reverseIndex(),
             'c' => self.fullReset(),
@@ -1456,6 +1461,7 @@ pub const Terminal = struct {
 
     fn fullReset(self: *Terminal) void {
         self.reset(self.cols, self.rows);
+        if (self.scrollback) |sb| sb.clearLastWrap();
     }
 
     // -- CSI dispatch --
@@ -1937,10 +1943,22 @@ pub const Terminal = struct {
 
     // -- Erase operations --
 
+    // The preceding row owns the wrap into a row we are about to erase.
+    fn breakWrapBefore(self: *Terminal, row: u16) void {
+        if (row == 0) {
+            if (self.using_alt_screen) return;
+            if (self.scrollback) |sb| sb.clearLastWrap();
+        } else if (self.grid.wrapped[row - 1] != 0) {
+            self.grid.wrapped[row - 1] = 0;
+            self.grid.dirty[row - 1] = 1;
+        }
+    }
+
     fn eraseInDisplay(self: *Terminal, mode: u16) void {
         const blank = self.blankCell();
         switch (mode) {
             0 => {
+                if (self.cursor_col == 0) self.breakWrapBefore(self.cursor_row);
                 self.grid.clearRangeAs(self.cursor_row, self.cursor_col, self.cols, blank);
                 var r = self.cursor_row + 1;
                 while (r < self.rows) : (r += 1) {
@@ -1948,6 +1966,7 @@ pub const Terminal = struct {
                 }
             },
             1 => {
+                self.breakWrapBefore(0);
                 var r: u16 = 0;
                 while (r < self.cursor_row) : (r += 1) {
                     self.grid.clearRowAs(r, blank);
@@ -1955,6 +1974,7 @@ pub const Terminal = struct {
                 self.grid.clearRangeAs(self.cursor_row, 0, self.cursor_col + 1, blank);
             },
             2, 3 => {
+                self.breakWrapBefore(0);
                 var r: u16 = 0;
                 while (r < self.rows) : (r += 1) {
                     self.grid.clearRowAs(r, blank);
@@ -1969,6 +1989,9 @@ pub const Terminal = struct {
 
     fn eraseInLine(self: *Terminal, mode: u16) void {
         const blank = self.blankCell();
+        if (mode == 2 or (mode == 0 and self.cursor_col == 0) or
+            (mode == 1 and self.cursor_col + 1 == self.cols))
+            self.breakWrapBefore(self.cursor_row);
         switch (mode) {
             0 => self.grid.clearRangeAs(self.cursor_row, self.cursor_col, self.cols, blank),
             1 => self.grid.clearRangeAs(self.cursor_row, 0, self.cursor_col + 1, blank),
