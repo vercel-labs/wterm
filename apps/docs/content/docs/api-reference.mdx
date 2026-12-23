@@ -1148,6 +1148,10 @@ When no URL is provided, the ~49 KB WASM binary is decoded from a base64 string 
       <td>Get cell data at a grid position</td>
     </tr>
     <tr>
+      <td><code>readRow(row): TerminalRowView | null</code></td>
+      <td>Optional. Borrowed packed row over the core's own cell storage, so a renderer reads cells without one object per cell. <code>words</code> holds three words per cell (char, <code>fg | bg &lt;&lt; 16</code>, <code>flags | width &lt;&lt; 8 | link &lt;&lt; 16</code>) at <code>offset</code>; <code>cluster()</code> resolves grapheme clusters and <code>rgb()</code> resolves true colors above 256. The view is reused and valid until the next core call. Null means unavailable, so callers fall back to <code>getCell()</code>.</td>
+    </tr>
+    <tr>
       <td><code>getCursor(): CursorState</code></td>
       <td>Get current cursor position and visibility</td>
     </tr>

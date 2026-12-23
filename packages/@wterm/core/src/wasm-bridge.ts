@@ -5,14 +5,18 @@ import type {
   CursorState,
   MouseEncoding,
   TerminalResourceState,
+  TerminalRowView,
   UnhandledSequence,
   TerminalCore,
 } from "./terminal-core.js";
+import { ROW_CELL_WORDS } from "./terminal-core.js";
 import { loadWasmModule } from "./wasm-loading.js";
 
 /** Set in a cell char when the low bits index the core's grapheme cluster table. */
 const CLUSTER_BIT = 0x80000000;
 const DEFAULT_COLOR = 256;
+/** Bytes per cell the packed row view assumes: char, fg, bg, flags, width, link. */
+const PACKED_CELL_BYTES = 12;
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -94,6 +98,19 @@ export class WasmBridge implements TerminalCore {
 
   private clearedRowIds = new Uint32Array(0);
 
+  /** Reused by readRow: renderers consume a row before asking for the next one. */
+  private readonly rowView: {
+    words: Uint32Array;
+    offset: number;
+    cols: number;
+    cluster: (packedChar: number) => string | undefined;
+    rgb: (index: number) => number | undefined;
+  };
+  private rowWords = new Uint32Array(0);
+  private rowWordsBuffer: ArrayBuffer | null = null;
+  private rowWordsPtr = -1;
+  private rowWordsLength = 0;
+
   private get dv(): DataView {
     if (this._dvBuffer !== this.memory.buffer) {
       this._dvBuffer = this.memory.buffer;
@@ -105,6 +122,13 @@ export class WasmBridge implements TerminalCore {
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as WasmExports;
     this.memory = this.exports.memory;
+    this.rowView = {
+      words: this.rowWords,
+      offset: 0,
+      cols: 0,
+      cluster: (packedChar) => this._clusterText(packedChar),
+      rgb: (index) => this._readRgb(index),
+    };
   }
 
   static async load(url?: string): Promise<WasmBridge> {
@@ -175,6 +199,35 @@ export class WasmBridge implements TerminalCore {
     this._resolveRgb(result);
     Object.assign(result, this._readLink(dv.getUint16(offset + 10, true)));
     return result;
+  }
+
+  /**
+   * Borrowed view of one grid row over WASM linear memory. The bridge returns
+   * one reused view, valid until the next core call.
+   */
+  readRow(row: number): TerminalRowView | null {
+    if (this.cellSize !== PACKED_CELL_BYTES) return null;
+    const rows = this.getRows();
+    if (!Number.isInteger(row) || row < 0 || row >= rows) return null;
+    const cols = this.getCols();
+    const stride = this.gridStride;
+    if (stride < cols) return null;
+    const length = rows * stride * ROW_CELL_WORDS;
+    const buffer = this.memory.buffer;
+    if (
+      this.rowWordsBuffer !== buffer ||
+      this.rowWordsPtr !== this.gridPtr ||
+      this.rowWordsLength !== length
+    ) {
+      this.rowWordsBuffer = buffer;
+      this.rowWordsPtr = this.gridPtr;
+      this.rowWordsLength = length;
+      this.rowWords = new Uint32Array(buffer, this.gridPtr, length);
+    }
+    this.rowView.words = this.rowWords;
+    this.rowView.offset = row * stride * ROW_CELL_WORDS;
+    this.rowView.cols = cols;
+    return this.rowView;
   }
 
   /** Theme defaults reported to OSC 10 and OSC 11 queries. */
@@ -428,8 +481,17 @@ export class WasmBridge implements TerminalCore {
   }
 
   private _resolveCluster(cell: CellData): void {
-    if (cell.char < CLUSTER_BIT) return;
-    const index = cell.char - CLUSTER_BIT;
+    const chars = this._clusterText(cell.char);
+    if (chars === undefined) return;
+    cell.char = chars.codePointAt(0) ?? 32;
+    if (chars.length > String.fromCodePoint(cell.char).length)
+      cell.chars = chars;
+  }
+
+  /** Full text for a packed char that indexes the cluster table, else undefined. */
+  private _clusterText(packedChar: number): string | undefined {
+    if (packedChar < CLUSTER_BIT) return undefined;
+    const index = packedChar - CLUSTER_BIT;
     let chars = this.clusterCache.get(index);
     if (chars === undefined) {
       const len = this.exports.getClusterLen?.(index) ?? 0;
@@ -445,9 +507,7 @@ export class WasmBridge implements TerminalCore {
             );
       this.clusterCache.set(index, chars);
     }
-    cell.char = chars.codePointAt(0) ?? 32;
-    if (chars.length > String.fromCodePoint(cell.char).length)
-      cell.chars = chars;
+    return chars;
   }
 
   private _resolveRgb(cell: CellData): void {
