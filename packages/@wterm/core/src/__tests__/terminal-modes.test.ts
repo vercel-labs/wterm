@@ -30,6 +30,17 @@ function cellText(bridge: WasmBridge, row: number, col: number): string {
   return cell.chars ?? String.fromCodePoint(cell.char || 32);
 }
 
+/** Text of every row of `bridge`, trailing blanks trimmed. */
+function textRows(bridge: WasmBridge): string[] {
+  return Array.from({ length: ROWS }, (_, row) =>
+    Array.from({ length: COLS }, (_, col) =>
+      String.fromCodePoint(bridge.getCell(row, col).char || 32),
+    )
+      .join("")
+      .trimEnd(),
+  );
+}
+
 describe("built-in core repeat, insert, origin, and line editing", () => {
   it("repeats the preceding graphic character with REP", async () => {
     expect(await rowsAfter("a\x1b[3bq", 1)).toEqual(["aaaaq"]);
@@ -39,6 +50,33 @@ describe("built-in core repeat, insert, origin, and line editing", () => {
     expect(await rowsAfter("\x1b[3bq", 1)).toEqual(["q"]);
     expect(await rowsAfter("a\x1b[3b\x1b[C\x1b[2b", 1)).toEqual(["aaaa"]);
     expect(await rowsAfter("a\x07\x1b[2b", 1)).toEqual(["a"]);
+  });
+
+  it("fills the screen and lands the cursor where the copies end", async () => {
+    const bridge = await terminal("x\x1b[65535b");
+    expect(textRows(bridge)).toEqual([
+      "x".repeat(COLS),
+      "x".repeat(COLS),
+      "x".repeat(COLS),
+      "x".repeat(COLS),
+      "x".repeat(COLS),
+      "x".repeat(16),
+    ]);
+    expect(bridge.getCursor()).toMatchObject({ row: ROWS - 1, col: 16 });
+  });
+
+  it("keeps an 8 KiB flood of full-length repeats flat", async () => {
+    const bridge = await WasmBridge.load();
+    bridge.init(COLS, ROWS);
+    const input = "x" + "\x1b[65535b".repeat(1023);
+    const start = performance.now();
+    bridge.writeString(input);
+    const elapsed = performance.now() - start;
+    // The copies fill the screen once and then only scroll rows that already
+    // hold them, so the write stays flat instead of printing 67M cells.
+    expect(elapsed).toBeLessThan(250);
+    expect(textRows(bridge)[ROWS - 1]).toBe("x".repeat(6));
+    expect(bridge.getCursor()).toMatchObject({ row: ROWS - 1, col: 6 });
   });
 
   it("repeats the whole grapheme printed last", async () => {
