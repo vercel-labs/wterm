@@ -632,7 +632,7 @@ Outside synchronized output, writes request the next animation frame directly. W
     </tr>
     <tr>
       <td><code>scrollToRow(row: number, offsetPx?: number): void</code></td>
-      <td>Scroll so retained history <code>row</code> (0 is the oldest retained row) is the first visible row, shifted by <code>offsetPx</code> (default <code>0</code>). Mounts target rows in the same render frame, clamps to the valid scroll range, adjusts for rows discarded before paint, and stops following output unless the target resolves to the bottom. Ignored before <code>init()</code>, after <code>destroy()</code>, on the alternate screen, or for non-finite arguments; withdrawn if the user scrolls before the frame renders.</td>
+      <td>Scroll so retained history <code>row</code> (0 is the oldest retained row) is the first visible row, shifted by <code>offsetPx</code> (default <code>0</code>). Mounts target rows in the same render frame, clamps to the valid scroll range, adjusts for rows discarded before paint, and stops following output unless the target resolves within 5 px of the bottom (WTerm's bottom-pinning threshold). Ignored before <code>init()</code>, after <code>destroy()</code>, on the alternate screen, or for non-finite arguments; withdrawn if the user scrolls before the frame renders.</td>
     </tr>
     <tr>
       <td><code>scrollToPrompt(direction: -1 | 1): boolean</code></td>

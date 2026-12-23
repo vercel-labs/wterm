@@ -1011,7 +1011,8 @@ export class WTerm {
   /**
    * Scroll so that `row` (history index, 0 = oldest retained row) is the first
    * visible row, offset by `offsetPx`. The target rows are mounted in the same
-   * render. Stops following output unless the target is the bottom.
+   * render. Stops following output unless the resolved target is within 5 px of
+   * the bottom (WTerm's bottom-pinning threshold).
    */
   scrollToRow(row: number, offsetPx = 0): void {
     if (

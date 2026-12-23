@@ -1842,6 +1842,35 @@ describe("WTerm", () => {
       expect(element.scrollTop).toBe(host.maxScroll());
     });
 
+    it("shares the 5 px bottom-pinning threshold for following subsequent output", async () => {
+      const host = createHistoryHost(500);
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      flushFrame();
+
+      // 5 px above maxScrollTop stays unpinned and preserves the exact offset.
+      const atThreshold = host.maxScroll() - 5;
+      term.scrollToRow(0, atThreshold);
+      flushFrame();
+      expect(element.scrollTop).toBe(atThreshold);
+
+      host.setScrollbackCount(505);
+      term.write("keeps offset at 5px from bottom");
+      flushFrame();
+      expect(element.scrollTop).toBe(atThreshold);
+
+      // 4 px above maxScrollTop is within WTerm's < 5 px bottom threshold and follows output.
+      const insideThreshold = host.maxScroll() - 4;
+      term.scrollToRow(0, insideThreshold);
+      flushFrame();
+      expect(element.scrollTop).toBe(insideThreshold);
+
+      host.setScrollbackCount(510);
+      term.write("follows output within 5px of bottom");
+      flushFrame();
+      expect(element.scrollTop).toBe(host.maxScroll());
+    });
+
     it("survives write() calls between scrollToRow() and render without snapping to bottom", async () => {
       const host = createHistoryHost(500);
       const term = new WTerm(element, { autoResize: false });
