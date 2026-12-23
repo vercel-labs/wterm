@@ -2,16 +2,23 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    // The shipped wasm uses simd128, so builds match it by default; hosts that
+    // cannot compile v128 pass -Dsimd=false.
+    const simd = b.option(bool, "simd", "Enable the wasm32 simd128 feature") orelse true;
+
+    var target_query: std.Target.Query = .{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    };
+    if (simd) target_query.cpu_features_add = std.Target.wasm.featureSet(&.{.simd128});
 
     const wasm = b.addExecutable(.{
         .name = "wterm",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wasm_api.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .wasm32,
-                .os_tag = .freestanding,
-            }),
+            .target = b.resolveTargetQuery(target_query),
             .optimize = optimize,
+            .strip = optimize != .Debug,
         }),
     });
 
