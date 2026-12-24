@@ -233,6 +233,249 @@ describe("InputHandler", () => {
       handler.syncInputPosition();
       expect(ta.style.top).toBe(`${9 * 17}px`);
     });
+
+    it("parks a stale position in clampInputPosition without reading layout and restores it on sync", () => {
+      handler.destroy();
+      let scrollback = 600;
+      bridgeMock = {
+        getCursor: () => ({ row: 9, col: 2, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => scrollback,
+      } as any;
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      const rowRect = vi.fn(
+        () =>
+          ({
+            top: scrollback * 17,
+            left: 0,
+            width: 640,
+            height: 17,
+          }) as DOMRect,
+      );
+      firstRow.getBoundingClientRect = rowRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight: 17 }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      expect(ta.style.top).toBe(`${(600 + 9) * 17}px`);
+
+      rowRect.mockClear();
+      scrollback = 0;
+      handler.clampInputPosition(10 * 17);
+      expect(rowRect).not.toHaveBeenCalled();
+      expect(ta.style.top).toBe("0px");
+      expect(ta.style.left).toBe("0px");
+
+      handler.syncInputPosition(10 * 17);
+      expect(rowRect).toHaveBeenCalledTimes(1);
+      expect(ta.style.top).toBe(`${9 * 17}px`);
+
+      // Subsequent frames read no layout when nothing shrinks.
+      rowRect.mockClear();
+      handler.clampInputPosition(10 * 17);
+      handler.syncInputPosition(10 * 17);
+      expect(rowRect).not.toHaveBeenCalled();
+    });
+
+    it("recovers when focus ran against stale DOM before a pending clear painted", () => {
+      handler.destroy();
+      let domScrollback = 600;
+      let coreScrollback = 0;
+      bridgeMock = {
+        getCursor: () => ({ row: 0, col: 0, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => coreScrollback,
+      } as any;
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      const rowRect = vi.fn(
+        () =>
+          ({
+            top: 24 + domScrollback * 17,
+            left: 0,
+            width: 640,
+            height: 17,
+          }) as DOMRect,
+      );
+      firstRow.getBoundingClientRect = rowRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight: 17 }),
+      );
+      const ta = getTextarea();
+      // Core already cleared to 0, but DOM still has the old 600-row spacer.
+      handler.focus();
+      expect(ta.style.top).toBe(`${24 + 600 * 17}px`);
+
+      // The next render shrinks the DOM to match the core.
+      domScrollback = 0;
+      const contentBottom = 24 + 10 * 17;
+      handler.clampInputPosition(contentBottom);
+      expect(ta.style.top).toBe("0px");
+      handler.syncInputPosition(contentBottom);
+      expect(ta.style.top).toBe("24px");
+
+      // Even with paddingTop > rowHeight, no layout reads happen on steady frames.
+      rowRect.mockClear();
+      handler.clampInputPosition(contentBottom);
+      handler.syncInputPosition(contentBottom);
+      expect(rowRect).not.toHaveBeenCalled();
+      expect(coreScrollback).toBe(0);
+    });
+
+    it("repositions when row height or column count shrinks without changing row count", () => {
+      handler.destroy();
+      let cols = 120;
+      let rowHeight = 24;
+      let cursor = { row: 9, col: 100, visible: true };
+      bridgeMock = {
+        getCursor: () => cursor,
+        getCols: () => cols,
+        getRows: () => 10,
+        getScrollbackCount: () => 500,
+      } as any;
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      firstRow.getBoundingClientRect = () =>
+        ({
+          top: 500 * rowHeight,
+          left: 0,
+          width: cols * 8,
+          height: rowHeight,
+        }) as DOMRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      expect(ta.style.top).toBe(`${509 * 24}px`);
+      expect(ta.style.left).toBe(`${100 * 8}px`);
+
+      rowHeight = 14;
+      handler.syncInputPosition();
+      expect(ta.style.top).toBe(`${509 * 14}px`);
+
+      cols = 40;
+      cursor = { row: 9, col: 10, visible: true };
+      handler.syncInputPosition();
+      expect(ta.style.left).toBe(`${10 * 8}px`);
+    });
+
+    it("clamps when paddingTop shrinks on the last row without changing rowHeight", () => {
+      handler.destroy();
+      let paddingTop = 24;
+      const rowHeight = 17;
+      bridgeMock = {
+        getCursor: () => ({ row: 9, col: 0, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => 0,
+      } as any;
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      const rowRect = vi.fn(
+        () =>
+          ({
+            top: paddingTop,
+            left: 0,
+            width: 640,
+            height: rowHeight,
+          }) as DOMRect,
+      );
+      firstRow.getBoundingClientRect = rowRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      expect(ta.style.top).toBe(`${24 + 9 * rowHeight}px`);
+
+      // Steady frame on the last row reads no layout.
+      rowRect.mockClear();
+      handler.clampInputPosition(24 + 10 * rowHeight);
+      handler.syncInputPosition(24 + 10 * rowHeight);
+      expect(rowRect).not.toHaveBeenCalled();
+
+      // Shrink paddingTop while rowHeight stays unchanged: placedTop (177) is
+      // still < contentBottom (182), but placedTop + placedRowHeight (194) > 182.
+      paddingTop = 12;
+      const shrunkBottom = paddingTop + 10 * rowHeight;
+      handler.clampInputPosition(shrunkBottom);
+      expect(rowRect).not.toHaveBeenCalled();
+      expect(ta.style.top).toBe("0px");
+
+      handler.syncInputPosition(shrunkBottom);
+      expect(rowRect).toHaveBeenCalledTimes(1);
+      expect(ta.style.top).toBe(`${12 + 9 * rowHeight}px`);
+
+      // Steady frames after repositioning read no layout.
+      rowRect.mockClear();
+      handler.clampInputPosition(shrunkBottom);
+      handler.syncInputPosition(shrunkBottom);
+      expect(rowRect).not.toHaveBeenCalled();
+    });
+
+    it("skips clampInputPosition while IME composition is active", () => {
+      handler.destroy();
+      let scrollback = 600;
+      bridgeMock = {
+        getCursor: () => ({ row: 9, col: 2, visible: true }),
+        getCols: () => 80,
+        getRows: () => 10,
+        getScrollbackCount: () => scrollback,
+      } as any;
+      const firstRow = document.createElement("div");
+      firstRow.className = "term-row";
+      firstRow.getBoundingClientRect = () =>
+        ({
+          top: scrollback * 17,
+          left: 0,
+          width: 640,
+          height: 17,
+        }) as DOMRect;
+      container.appendChild(firstRow);
+      handler = new InputHandler(
+        container,
+        (data) => received.push(data),
+        () => bridgeMock,
+        () => ({ charWidth: 8, rowHeight: 17 }),
+      );
+      const ta = getTextarea();
+      handler.focus();
+      ta.dispatchEvent(new Event("compositionstart"));
+      const beforeTop = `${(600 + 9) * 17}px`;
+      expect(ta.style.top).toBe(beforeTop);
+
+      // Even if scrollback shrinks and finishRender returns early (e.g. held
+      // synchronized output), clampInputPosition must not park the active IME
+      // textarea at (0, 0).
+      scrollback = 0;
+      handler.clampInputPosition(10 * 17);
+      expect(ta.style.top).toBe(beforeTop);
+
+      // Normal sync still repositions the active composition textarea.
+      handler.syncInputPosition(10 * 17);
+      expect(ta.style.top).toBe(`${9 * 17}px`);
+    });
   });
 
   describe("focus", () => {
