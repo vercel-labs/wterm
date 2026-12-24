@@ -252,3 +252,70 @@ describe("full-history selection", () => {
     expect(remove).not.toHaveBeenCalled();
   });
 });
+
+describe("public selection state", () => {
+  function point(row: number, offset: number): [Node, number] {
+    const element = document.querySelectorAll(".term-row")[row];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (offset <= node.textContent!.length) return [node, offset];
+      offset -= node.textContent!.length;
+    }
+    throw new Error("Invalid selection offset");
+  }
+
+  it("reports a Select All that is still scanning and one that has completed", async () => {
+    await write("abc");
+    expect(term.hasSelection()).toBe(false);
+    const selected = term.selectAll();
+    // The scan has not run yet, so no text exists but a selection does.
+    expect(term.getSelectionText()).toBeNull();
+    expect(term.hasSelection()).toBe(true);
+    await vi.runAllTimersAsync();
+    expect(await selected).toBe(true);
+    expect(term.hasSelection()).toBe(true);
+    term.clearSelection();
+    expect(term.hasSelection()).toBe(false);
+  });
+
+  it("reports a browser selection inside the terminal and ignores one outside", async () => {
+    await write("abc\r\ndef");
+    expect(term.hasSelection()).toBe(false);
+    document.getSelection()!.setBaseAndExtent(...point(0, 0), ...point(0, 2));
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(term.hasSelection()).toBe(true);
+    document.getSelection()!.removeAllRanges();
+    expect(term.hasSelection()).toBe(false);
+    const outside = document.createElement("p");
+    outside.textContent = "outside";
+    document.body.appendChild(outside);
+    document
+      .getSelection()!
+      .setBaseAndExtent(outside.firstChild!, 0, outside.firstChild!, 7);
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(term.hasSelection()).toBe(false);
+    outside.remove();
+  });
+
+  it("reports a programmatic native selection before its event fires", async () => {
+    await write("abc\r\ndef");
+    expect(term.hasSelection()).toBe(false);
+    // A script can select text before the browser runs `selectionchange`.
+    document.getSelection()!.setBaseAndExtent(...point(0, 0), ...point(0, 2));
+    expect(term.hasSelection()).toBe(true);
+    expect(term.getSelectionText()).toBe("ab");
+    document.getSelection()!.removeAllRanges();
+    expect(term.hasSelection()).toBe(false);
+  });
+
+  it("drops the reported selection when output invalidates a scan", async () => {
+    await write("old");
+    const selected = term.selectAll();
+    expect(term.hasSelection()).toBe(true);
+    term.write("new");
+    expect(term.hasSelection()).toBe(false);
+    await vi.runAllTimersAsync();
+    expect(await selected).toBe(false);
+  });
+});

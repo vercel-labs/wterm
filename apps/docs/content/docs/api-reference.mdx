@@ -644,6 +644,10 @@ Outside synchronized output, writes request the next animation frame directly. W
       <td>Read a state snapshot, or cancel search and remove highlights</td>
     </tr>
     <tr>
+      <td><code>hasSelection(): boolean</code></td>
+      <td>Whether the terminal holds a copyable selection, including a Select All that is still scanning</td>
+    </tr>
+    <tr>
       <td><code>getSelectionText(): string | null</code></td>
       <td>Read selected text with terminal line and cell semantics, or null when unavailable</td>
     </tr>
@@ -684,6 +688,8 @@ WTerm handles the browser's normal Copy action for a native terminal selection. 
 const text = wt.getSelectionText();
 if (text !== null) console.log(text);
 ```
+
+`hasSelection()` reports the state Copy uses. It is `true` for a native selection wholly inside the terminal and for a Select All or rectangular selection, including one whose scan is still running. It stays `true` after `selectAll()` resolves and returns to `false` when output, input, or `clearSelection()` drops the selection. A host that decides keys before WTerm does can check it to learn whether Escape will clear a selection rather than reach the application.
 
 Partial grapheme and surrogate-pair selections expand to whole terminal cells. Wide continuations and flagged right-edge spacer heads add no text. Block and box-drawing glyphs remain text; hyperlinks copy their displayed characters without markup or link destinations. Trailing ASCII spaces are trimmed only when selection reaches the right edge of a hard-ended row. Interior spaces, spaces across soft wraps, and explicitly selected spaces at a partial row end are preserved.
 
@@ -736,7 +742,7 @@ wt.clearSelection();
 
 Select All captures text in cancellable batches after the current frame paints. The promise resolves `true` when ready, or `false` if unavailable, cancelled, or too large. It preserves the same line/cell semantics as native Copy, including blank screen rows. Discarded history and the inactive screen are excluded. Virtual highlights keep the DOM window bounded; they do not create a browser DOM selection. Customize their color with `--term-selection-bg`.
 
-The snapshot is limited to 16,777,216 UTF-16 units; no truncated prefix is exposed or copied. While capture runs, `getSelectionText()` returns `null` and Copy is withheld. Wait until “Selecting terminal text…” disappears before copying. A visible status reports cancellation during capture or failure. Scrolling preserves the selection. Any WTerm `write` or `resize`, new input, pointer selection, focus outside the terminal, replacement selection, or destruction clears it. Route core mutations through WTerm. `clearSelection()` also clears a native selection wholly inside this terminal, leaving selections elsewhere untouched. Framework users access both methods through the underlying WTerm instance.
+The snapshot is limited to 16,777,216 UTF-16 units; no truncated prefix is exposed or copied. While capture runs, `getSelectionText()` returns `null` and Copy is withheld, while `hasSelection()` is already `true`. Wait until “Selecting terminal text…” disappears before copying. A visible status reports cancellation during capture or failure. Scrolling preserves the selection. Any WTerm `write` or `resize`, new input, pointer selection, focus outside the terminal, replacement selection, or destruction clears it. Route core mutations through WTerm. `clearSelection()` also clears a native selection wholly inside this terminal, leaving selections elsewhere untouched. Framework users access both methods through the underlying WTerm instance.
 
 ## Terminal Search
 

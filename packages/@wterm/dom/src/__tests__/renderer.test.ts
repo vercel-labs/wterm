@@ -222,6 +222,45 @@ describe("Renderer", () => {
       expect(row.querySelector(".term-canvas-run")?.textContent).toBe("▀");
     });
 
+    it("keeps a per-cell background off a wider glyph on a fractional row", () => {
+      const { context } = mockCanvas();
+      // A 17px row can measure a hair short under page zoom, and a document
+      // zoom can make the height properly fractional.
+      for (const { rowHeight, band } of [
+        { rowHeight: 16.995, band: 17 },
+        { rowHeight: 18.61, band: 19 },
+      ]) {
+        const host = document.createElement("div");
+        container.appendChild(host);
+        // A Nerd Font folder: one cell wide, but its ink overhangs the next cell.
+        const cells = [
+          { ...makeCell("\uf07b"), fgRgb: 0xf8f8f2, bgRgb: 0x444444 },
+          { ...makeCell(" "), fgRgb: 0xf8f8f2, bgRgb: 0x222222 },
+        ];
+        const bridge = createMockBridge(2, 1, [cells]);
+        bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+        const renderer = new Renderer(host);
+        renderer.setup(2, 1);
+        renderer.render(bridge, { ...viewport, rowHeight });
+
+        // No cell paints its own background over the icon's overhang.
+        for (const span of Array.from(
+          host.querySelectorAll<HTMLElement>(".term-row span"),
+        ))
+          expect(span.getAttribute("style") ?? "").not.toContain("background");
+
+        const canvas =
+          host.querySelector<HTMLCanvasElement>(".term-cell-canvas")!;
+        expect(canvas.hidden).toBe(false);
+        expect(canvas.width).toBe(edge(2));
+        expect(canvas.height).toBe(band);
+        const image = context.createImageData.mock.results.at(-1)!.value;
+        expect(pixel(image, center(0), 1)).toEqual([0x44, 0x44, 0x44, 255]);
+        expect(pixel(image, center(1), 1)).toEqual([0x22, 0x22, 0x22, 255]);
+        renderer.destroy();
+      }
+    });
+
     it("moves clean canvas bands with their DOM text in either direction", () => {
       const { context } = mockCanvas();
       context.putImageData.mockImplementation((image: ImageData) =>
@@ -266,6 +305,44 @@ describe("Renderer", () => {
       expect(pixel(restored, 0, 0)).toEqual([17, 34, 51, 255]);
       expect(pixel(restored, 0, 4)).toEqual([68, 85, 102, 255]);
       expect(pixel(restored, 0, 8)).toEqual([119, 136, 153, 255]);
+      renderer.destroy();
+    });
+
+    it("moves canvas bands of different pixel heights with their rows", () => {
+      const { context } = mockCanvas();
+      context.putImageData.mockImplementation((image: ImageData) =>
+        image.data.slice(),
+      );
+      const cells = [0x112233, 0x445566, 0x778899].map((fgRgb) => [
+        { ...opaque, fgRgb },
+      ]);
+      let ids = [1, 2, 3];
+      const bridge = {
+        ...createMockBridge(1, 3, cells),
+        getRowId: (row: number) => ids[row],
+      };
+      bridge.getCursor = () => ({ row: 0, col: 0, visible: false });
+      const renderer = new Renderer(container);
+      // 18.61px rows round to band edges at 0, 19, 37 and 56: the bands differ
+      // by a pixel, so a fixed band size would shift and clip every row.
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      const image = context.createImageData.mock.results[0].value;
+      expect(image.height).toBe(56);
+      context.putImageData.mockClear();
+      cells.push(cells.shift()!);
+      ids = [2, 3, 1];
+      renderer.render(bridge, { ...viewport, rowHeight: 18.61 });
+      expect(context.putImageData).toHaveBeenNthCalledWith(1, image, 0, 0);
+      const moved = {
+        ...image,
+        data: context.putImageData.mock.results[0].value,
+      };
+      expect(pixel(moved, 0, 0)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 18)).toEqual([68, 85, 102, 255]);
+      expect(pixel(moved, 0, 19)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 36)).toEqual([119, 136, 153, 255]);
+      expect(pixel(moved, 0, 37)).toEqual([17, 34, 51, 255]);
+      expect(pixel(moved, 0, 55)).toEqual([17, 34, 51, 255]);
       renderer.destroy();
     });
 
@@ -506,7 +583,8 @@ describe("Renderer", () => {
         { ...viewport, charWidth: undefined },
         { ...viewport, charWidth: 0 },
         { ...viewport, rowHeight: 0 },
-        { ...viewport, rowHeight: 4.5 },
+        { ...viewport, rowHeight: Number.NaN },
+        { ...viewport, rowHeight: -4 },
       ]) {
         const host = document.createElement("div");
         container.appendChild(host);
@@ -1723,10 +1801,12 @@ describe("Renderer", () => {
       }
       expect(cells).not.toHaveBeenCalled();
 
+      // The 11-row step outruns the overscan, so the rebuild also mounts a
+      // lead of min(step, visible rows) past the viewport.
       renderer.render(bridge as any, { ...viewport, scrollTop: 5060 });
-      expect(cells).toHaveBeenCalledTimes(12);
+      expect(cells).toHaveBeenCalledTimes(16);
       expect(container.querySelectorAll(".term-scrollback-row")).toHaveLength(
-        22,
+        24,
       );
       expect(container.firstElementChild?.getAttribute("style")).toContain(
         "4960px",
@@ -1736,6 +1816,87 @@ describe("Renderer", () => {
       cells.mockClear();
       renderer.render(bridge as any, { ...viewport, scrollTop: 5070 });
       expect(cells).toHaveBeenCalledTimes(44);
+    });
+
+    it("keeps the mounted lead when history repaints without scrolling", () => {
+      const bridge = createMockBridge(2, 1);
+      bridge.getScrollbackCount = () => 1000;
+      bridge.getScrollbackLineLen = () => 2;
+      let label = "A";
+      const cells = vi.fn(() => makeCell(label));
+      bridge.getScrollbackCell = cells;
+      const renderer = new Renderer(container);
+      const viewport = {
+        scrollTop: 9500,
+        clientHeight: 300,
+        rowHeight: 10,
+        overscanRows: 10,
+        scrollbackDiscardedCount: 0,
+      };
+      const mounted = () =>
+        Array.from(container.querySelectorAll(".term-scrollback-row"));
+
+      renderer.render(bridge as any, viewport);
+      expect(mounted()).toHaveLength(50);
+      // A 40-row step mounts 30 rows of lead above the viewport.
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      expect(mounted()).toHaveLength(80);
+      const first = container.querySelector(".term-scrollback-row");
+
+      // An OSC palette change repaints retained history at the same position.
+      // The rows, and the lead mounted for the last step, stay as they are.
+      label = "B";
+      cells.mockClear();
+      renderer.invalidateColors();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      expect(cells).toHaveBeenCalled();
+      expect(container.querySelector(".term-scrollback-row")).toBe(first);
+      expect(mounted()).toHaveLength(80);
+      expect(first?.textContent).toBe("BB");
+      expect(mounted()[0].textContent).toBe("BB");
+    });
+
+    it("mounts history ahead of the travel after a scroll step larger than the overscan", () => {
+      const bridge = createMockBridge(2, 1);
+      bridge.getScrollbackCount = () => 1000;
+      bridge.getScrollbackLineLen = () => 2;
+      const cells = vi.fn((offset: number) => makeCell(String(offset % 10)));
+      bridge.getScrollbackCell = cells;
+      const renderer = new Renderer(container);
+      const viewport = {
+        scrollTop: 9500,
+        clientHeight: 300,
+        rowHeight: 10,
+        overscanRows: 10,
+        scrollbackDiscardedCount: 0,
+      };
+      const mounted = () =>
+        container.querySelectorAll(".term-scrollback-row").length;
+      const topSpacer = () =>
+        container.firstElementChild?.getAttribute("style") ?? "";
+
+      // 30 visible rows with ten rows of overscan on each side.
+      renderer.render(bridge as any, viewport);
+      expect(mounted()).toBe(50);
+      expect(topSpacer()).toContain("9400px");
+
+      // A thumb drag or a fast wheel step moves the viewport 40 rows at once.
+      // The compositor paints that position before the window is remounted, so
+      // it would show the spacer as a blank band above the history.
+      cells.mockClear();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 9100 });
+      // Rows 870..949: the viewport at 910..939, its overscan, and a 30-row
+      // lead for the next step of the gesture.
+      expect(mounted()).toBe(80);
+      expect(topSpacer()).toContain("8700px");
+
+      // The next 30-row step lands inside the mounted window, so it needs no
+      // remount and never paints a frame over the spacer.
+      const html = container.innerHTML;
+      cells.mockClear();
+      renderer.render(bridge as any, { ...viewport, scrollTop: 8800 });
+      expect(container.innerHTML).toBe(html);
+      expect(cells).not.toHaveBeenCalled();
     });
 
     it("updates history spacer heights when row metrics change", () => {
@@ -1817,8 +1978,10 @@ describe("Renderer", () => {
       renderer.render(bridge as any, { ...viewport, scrollTop: 100 });
 
       expect(container.contains(firstRow)).toBe(true);
-      expect(container.querySelectorAll(".term-scrollback-row").length).toBe(3);
-      expect(cells).toHaveBeenCalledTimes(2);
+      // The selected row stays mounted and the nine rows between it and the
+      // viewport stay a spacer; the two-row viewport carries its own lead.
+      expect(container.querySelectorAll(".term-scrollback-row").length).toBe(5);
+      expect(cells).toHaveBeenCalledTimes(4);
       expect(renderer.getSelectionText()).toBe("A");
       selection.removeAllRanges();
     });

@@ -188,6 +188,13 @@ export class InputHandler {
   // Wheel travel that has not reached a whole step yet, in CSS pixels.
   private wheelTravelX = 0;
   private wheelTravelY = 0;
+  // The tracking session the wheel remainder belongs to. A program that turns
+  // tracking off ends the gesture even when no pointer event follows.
+  private mouseSession: {
+    tracking: number;
+    encoding: string | null;
+    alternate: boolean;
+  } | null = null;
   private focused = false;
   private accessibility: InputAccessibility;
   private suppressedKeyUps = new Set<string>();
@@ -1031,6 +1038,13 @@ export class InputHandler {
       this.resetWheelTravel();
       return;
     }
+    // A session observed at event time ends the previous gesture too, for
+    // hosts that do not sync after core output.
+    this.observeMouseSession(
+      tracking,
+      encoding,
+      bridge.usingAltScreen?.() ?? false,
+    );
     // A sub-step remainder belongs to the SGR gesture that produced it. Every
     // other encoding reports whole steps, so a gesture that returns to SGR
     // must start from zero instead of finishing the abandoned step.
@@ -1334,6 +1348,40 @@ export class InputHandler {
   private resetWheelTravel(): void {
     this.wheelTravelX = 0;
     this.wheelTravelY = 0;
+  }
+
+  /**
+   * Ends the current mouse gesture when the tracking session changed since the
+   * last event. Hosts call this after core output, where a program can turn
+   * tracking off and on again without a pointer event arriving in between, so
+   * the wheel remainder of the first session cannot finish a step of the next.
+   */
+  syncMouseSession(): void {
+    const bridge = this.getBridge();
+    if (!bridge) return;
+    this.observeMouseSession(
+      bridge.mouseTracking?.() ?? 0,
+      bridge.mouseEncoding?.() ?? (bridge.mouseSgr?.() ? "sgr" : null),
+      bridge.usingAltScreen?.() ?? false,
+    );
+  }
+
+  private observeMouseSession(
+    tracking: number,
+    encoding: string | null,
+    alternate: boolean,
+  ): void {
+    const previous = this.mouseSession;
+    if (
+      previous !== null &&
+      previous.tracking === tracking &&
+      previous.encoding === encoding &&
+      previous.alternate === alternate
+    )
+      return;
+    this.mouseSession = { tracking, encoding, alternate };
+    this.lastMouseMotion = null;
+    this.resetWheelTravel();
   }
 
   private stopMouseCapture(): void {
