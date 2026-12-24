@@ -61,6 +61,19 @@ export fn setThemeColors(foreground: u32, background: u32, quiet: u32) void {
     terminal.setThemeColors(foreground, background, quiet == 0);
 }
 
+/// A color an application pinned with OSC 10, 11 or 12 as 0xRRGGBB, or -1
+/// while the host theme shows. `index` is 0 foreground, 1 background, 2 cursor.
+export fn getColorOverride(index: u32) i32 {
+    const number: u8 = switch (index) {
+        0 => 10,
+        1 => 11,
+        2 => 12,
+        else => return -1,
+    };
+    const rgb = terminal.colorOverride(number) orelse return -1;
+    return @intCast(rgb & 0xffffff);
+}
+
 // -- Grid data --
 
 export fn getGridPtr() [*]const u8 {
