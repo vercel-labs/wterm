@@ -568,8 +568,45 @@ pub const Terminal = struct {
         const row = self.grid.getRow(self.cursor_row);
         var col: u16 = self.cursor_col;
         var i: usize = 0;
+        // Printable ASCII opens its own cluster, so its segmentation, its REP
+        // graphic, and the segmenter state it leaves are all settled once the
+        // run stops or a code point has to see them.
+        var opens_cluster = self.asciiOpensCluster();
+        var uncommitted: ?u8 = null;
         while (i < data.len) {
             const b = data[i];
+            // The fast path overwrites cells in place, so it needs a narrow cell
+            // before the last column. Scanning only the cells the row has left
+            // keeps a long write linear instead of rescanning its tail at every
+            // stop.
+            if (opens_cluster and b >= 0x20 and b < 0x7F and col + 1 < cols and
+                row[col].width == cell_mod.WIDTH_NARROW)
+            {
+                const avail = cols - 1 - col;
+                const run = parser_mod.printableAsciiRun(data[i..@min(data.len, i + avail)]);
+                var taken: usize = 0;
+                while (taken < run and row[col].width == cell_mod.WIDTH_NARROW) : (taken += 1) {
+                    row[col] = .{
+                        .char = data[i + taken],
+                        .fg = self.current_fg,
+                        .bg = self.current_bg,
+                        .flags = self.current_flags,
+                        .width = cell_mod.WIDTH_NARROW,
+                        .link = self.current_link,
+                    };
+                    col += 1;
+                }
+                if (taken == 0) break;
+                uncommitted = data[i + taken - 1];
+                i += taken;
+                if (taken < run) break;
+                continue;
+            }
+            if (uncommitted) |graphic| {
+                self.commitAsciiRun(col, graphic);
+                uncommitted = null;
+                opens_cluster = self.asciiOpensCluster();
+            }
             var cp: u21 = undefined;
             var len: usize = 1;
             if (b >= 0x20 and b < 0x7F) {
@@ -597,6 +634,7 @@ pub const Terminal = struct {
                 col = self.cursor_col;
                 i += len;
                 if (self.wrap_pending) break;
+                opens_cluster = self.asciiOpensCluster();
                 continue;
             }
             self.cluster_row = self.cursor_row;
@@ -613,12 +651,30 @@ pub const Terminal = struct {
             if (width == 2) row[col + 1] = self.continuationCell();
             col += width;
             i += len;
+            opens_cluster = self.asciiOpensCluster();
         }
+        if (uncommitted) |graphic| self.commitAsciiRun(col, graphic);
         if (i > 0) {
             self.cursor_col = col;
             self.grid.dirty[self.cursor_row] = 1;
         }
         return i;
+    }
+
+    /// True when a printable ASCII code point starts a cluster instead of
+    /// extending one: GB9b keeps a prepend code point's cluster open.
+    fn asciiOpensCluster(self: *const Terminal) bool {
+        return if (self.segmenter.prev) |prev| prev.gcb != .prepend else true;
+    }
+
+    /// Applies the segmenter state, open cluster, and REP graphic that a run of
+    /// printable ASCII would have left one code point at a time. `col` is the
+    /// column after the last cell the run wrote.
+    fn commitAsciiRun(self: *Terminal, col: u16, graphic: u21) void {
+        self.segmenter = .{ .prev = grapheme_mod.props(graphic) };
+        self.cluster_row = self.cursor_row;
+        self.cluster_col = col - 1;
+        self.recordGraphic(graphic);
     }
 
     pub fn responsePtr(self: *const Terminal) [*]const u8 {
@@ -1090,6 +1146,12 @@ pub const Terminal = struct {
 
     /// Starts the graphic REP repeats with the code point printed now.
     fn recordGraphic(self: *Terminal, codepoint: u21) void {
+        if (self.last_print) |*graphic| {
+            // Reuse the existing buffer instead of copying a fresh one per cell.
+            graphic.len = 0;
+            graphic.set(codepoint);
+            return;
+        }
         var graphic = PrintedGraphic{};
         graphic.set(codepoint);
         self.last_print = graphic;
@@ -4005,6 +4067,101 @@ test "VS16 at the last column keeps the cell narrow" {
     t.write("abc\u{2764}\u{FE0F}");
     try std.testing.expectEqual(cell_mod.WIDTH_NARROW, t.grid.getCell(0, 3).width);
     try std.testing.expectEqualStrings("\u{2764}\u{FE0F}", testClusterText(&t, 0, 3));
+}
+
+test "an ASCII run skips segmentation but still extends a prepend cluster" {
+    var t = Terminal.init(10, 2);
+    t.write("\u{0600}AB");
+    try std.testing.expectEqualStrings("\u{0600}A", testClusterText(&t, 0, 0));
+    try std.testing.expectEqual(@as(u32, 'B'), t.grid.getCell(0, 1).char);
+    try std.testing.expectEqual(@as(u16, 2), t.cursor_col);
+}
+
+test "a combining mark after an ASCII run extends the last cell" {
+    var t = Terminal.init(10, 2);
+    t.write("abc\u{301}d");
+    try std.testing.expectEqualStrings("c\u{301}", testClusterText(&t, 0, 2));
+    try std.testing.expectEqual(@as(u32, 'd'), t.grid.getCell(0, 3).char);
+    try std.testing.expectEqual(@as(u16, 4), t.cursor_col);
+}
+
+test "REP repeats the last graphic of an ASCII run across writes" {
+    var t = Terminal.init(10, 2);
+    t.write("abc");
+    t.write("\x1b[2b");
+    try std.testing.expectEqual(@as(u32, 'c'), t.grid.getCell(0, 3).char);
+    try std.testing.expectEqual(@as(u32, 'c'), t.grid.getCell(0, 4).char);
+    try std.testing.expectEqual(@as(u16, 5), t.cursor_col);
+}
+
+test "an ASCII run stops at a wide cell and before the last column" {
+    var t = Terminal.init(6, 2);
+    t.write("ab\u{65E5}cd");
+    try std.testing.expectEqual(@as(u32, 'a'), t.grid.getCell(0, 0).char);
+    try std.testing.expectEqual(@as(u32, 0x65E5), t.grid.getCell(0, 2).char);
+    try std.testing.expectEqual(cell_mod.WIDTH_CONTINUATION, t.grid.getCell(0, 3).width);
+    try std.testing.expectEqual(@as(u32, 'c'), t.grid.getCell(0, 4).char);
+    try std.testing.expectEqual(@as(u32, 'd'), t.grid.getCell(0, 5).char);
+    try std.testing.expectEqual(@as(u16, 5), t.cursor_col);
+}
+
+test "a long ASCII write matches byte-at-a-time parsing on narrow grids" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const data = try alloc.alloc(u8, 8192);
+    defer alloc.free(data);
+    for (data, 0..) |*b, idx| b.* = @intCast(0x20 + idx % 0x5F);
+
+    const cases = [_]struct { cols: u16, rows: u16, setup: []const u8 }{
+        // A one-column grid cannot take a run, and the row scan must not grow
+        // with the rest of the write.
+        .{ .cols = 1, .rows = 2, .setup = "\x1b[?7l" },
+        .{ .cols = 2, .rows = 2, .setup = "" },
+        .{ .cols = 4, .rows = 3, .setup = "" },
+        .{ .cols = 80, .rows = 3, .setup = "" },
+        .{ .cols = 80, .rows = 3, .setup = "\x1b[?7l" },
+        .{ .cols = 80, .rows = 3, .setup = "\x1b[4h" },
+    };
+    for (cases) |c| {
+        var fast = Terminal.init(c.cols, c.rows);
+        var slow = Terminal.init(c.cols, c.rows);
+        fast.write(c.setup);
+        slow.write(c.setup);
+        fast.grid.clearDirty();
+        slow.grid.clearDirty();
+        fast.write(data);
+        testFeedBytewise(&slow, data);
+        try testing.expectEqual(slow.cursor_row, fast.cursor_row);
+        try testing.expectEqual(slow.cursor_col, fast.cursor_col);
+        try testing.expectEqual(slow.wrap_pending, fast.wrap_pending);
+        var r: u16 = 0;
+        while (r < c.rows) : (r += 1) {
+            try testing.expectEqual(slow.grid.dirty[r], fast.grid.dirty[r]);
+            var col: u16 = 0;
+            while (col < c.cols) : (col += 1) {
+                try testing.expectEqualDeep(slow.grid.getCell(r, col), fast.grid.getCell(r, col));
+            }
+        }
+    }
+}
+
+test "REP repeats an ASCII run graphic after a byte-wise combining mark" {
+    const testing = std.testing;
+    var t = Terminal.init(20, 2);
+    t.write("abc");
+    t.write("\xCC");
+    t.write("\x81");
+    t.write("\x1b[2b");
+    try testing.expectEqualStrings("c\u{301}", testClusterText(&t, 0, 2));
+    try testing.expectEqualStrings("c\u{301}", testClusterText(&t, 0, 3));
+    try testing.expectEqualStrings("c\u{301}", testClusterText(&t, 0, 4));
+    try testing.expectEqual(cell_mod.WIDTH_NARROW, t.grid.getCell(0, 4).width);
+    try testing.expectEqual(@as(u16, 5), t.cursor_col);
+    var slow = Terminal.init(20, 2);
+    testFeedBytewise(&slow, "abc\xCC\x81\x1b[2b");
+    try testing.expectEqual(slow.cursor_col, t.cursor_col);
+    var col: u16 = 0;
+    while (col < 6) : (col += 1) try testing.expectEqualDeep(slow.grid.getCell(0, col), t.grid.getCell(0, col));
 }
 
 test "long runs of combining marks keep a bounded cluster" {
