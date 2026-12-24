@@ -48,7 +48,7 @@ export class WorkerCore implements TerminalCore {
   private cols = 0;
   private rows = 0;
   private grid = new Uint32Array(0);
-  private gridClusters = new Map<number, string>();
+  private rowClusters: Array<Map<number, string> | null> = [];
   private dirty = new Uint8Array(0);
   private cursor: CursorState = { row: 0, col: 0, visible: true };
   private modes: CoreModes = {
@@ -62,12 +62,16 @@ export class WorkerCore implements TerminalCore {
     synchronizedOutput: false,
     synchronizedOutputGeneration: 0,
     kittyKeyboardFlags: 0,
+    modifyOtherKeys: 0,
   };
   private title: string | null = null;
   private bells = 0;
   private responses: string[] = [];
+  private responseHead = 0;
   private resources: TerminalResourceState = {};
-  private scrollback: Line[] = [];
+  private sbLines: Line[] = [];
+  private sbHead = 0;
+  private sbCount = 0;
   private scrollbackDiscarded = 0;
   private links = new Map<number, Link>();
   private listener: (() => void) | null = null;
@@ -125,8 +129,36 @@ export class WorkerCore implements TerminalCore {
     this.cols = cols;
     this.rows = rows;
     this.grid = new Uint32Array(cols * rows * CELL_WORDS);
-    this.gridClusters.clear();
+    this.rowClusters = new Array(rows).fill(null);
     this.dirty = new Uint8Array(rows).fill(1);
+  }
+
+  private pushScrollbackLine(line: Line): void {
+    if (this.sbCount === this.sbLines.length) {
+      const next: Line[] = new Array(Math.max(16, this.sbLines.length * 2));
+      for (let i = 0; i < this.sbCount; i++)
+        next[i] = this.sbLines[(this.sbHead + i) % this.sbLines.length];
+      this.sbLines = next;
+      this.sbHead = 0;
+    }
+    this.sbLines[(this.sbHead + this.sbCount) % this.sbLines.length] = line;
+    this.sbCount++;
+  }
+
+  private trimScrollback(count: number): void {
+    if (this.sbCount <= count) return;
+    let drop = this.sbCount - count;
+    while (drop-- > 0) {
+      this.sbLines[this.sbHead] = undefined as unknown as Line;
+      this.sbHead = (this.sbHead + 1) % this.sbLines.length;
+    }
+    this.sbCount = count;
+  }
+
+  private scrollbackLine(offset: number): Line | undefined {
+    const index = this.sbCount - 1 - offset;
+    if (index < 0 || index >= this.sbCount) return undefined;
+    return this.sbLines[(this.sbHead + index) % this.sbLines.length];
   }
 
   private apply(update: CoreUpdate): void {
@@ -138,39 +170,53 @@ export class WorkerCore implements TerminalCore {
         linkKey: id ? `e\0${id}\0${uri}` : `b\0${index}`,
       });
     const rowWords = update.cols * CELL_WORDS;
+    const clusterTable = update.clusters;
     for (let i = 0; i < update.dirtyRows.length; i++) {
       const row = update.dirtyRows[i];
       const src = update.cells.subarray(i * rowWords, (i + 1) * rowWords);
       this.grid.set(src, row * rowWords);
-      for (let col = 0; col < update.cols; col++) {
-        const key = row * update.cols + col;
-        const char = src[col * CELL_WORDS];
-        if (char & CLUSTER_BIT)
-          this.gridClusters.set(key, update.clusters[char & ~CLUSTER_BIT]);
-        else this.gridClusters.delete(key);
+      let clusters: Map<number, string> | null = null;
+      if (clusterTable.length) {
+        for (let col = 0; col < update.cols; col++) {
+          const char = src[col * CELL_WORDS];
+          if (char & CLUSTER_BIT)
+            (clusters ??= new Map()).set(
+              col,
+              clusterTable[char & ~CLUSTER_BIT],
+            );
+        }
       }
+      this.rowClusters[row] = clusters;
       this.dirty[row] = 1;
     }
 
     const sb = update.scrollback;
-    if (sb.reset) this.scrollback = [];
+    if (sb.reset) {
+      this.sbLines = [];
+      this.sbHead = 0;
+      this.sbCount = 0;
+    }
     let o = 0;
+    const streamLines = sb.lineLengths.length <= 32;
     for (const len of sb.lineLengths) {
-      const cells = sb.cells.slice(o, o + len * CELL_WORDS);
+      const cells = streamLines
+        ? sb.cells.subarray(o, o + len * CELL_WORDS)
+        : sb.cells.slice(o, o + len * CELL_WORDS);
       let clusters: Map<number, string> | null = null;
-      for (let col = 0; col < len; col++) {
-        const char = cells[col * CELL_WORDS];
-        if (char & CLUSTER_BIT)
-          (clusters ??= new Map()).set(
-            col,
-            update.clusters[char & ~CLUSTER_BIT],
-          );
+      if (clusterTable.length) {
+        for (let col = 0; col < len; col++) {
+          const char = cells[col * CELL_WORDS];
+          if (char & CLUSTER_BIT)
+            (clusters ??= new Map()).set(
+              col,
+              clusterTable[char & ~CLUSTER_BIT],
+            );
+        }
       }
-      this.scrollback.push({ cells, clusters });
+      this.pushScrollbackLine({ cells, clusters });
       o += len * CELL_WORDS;
     }
-    if (this.scrollback.length > sb.count)
-      this.scrollback.splice(0, this.scrollback.length - sb.count);
+    this.trimScrollback(sb.count);
     this.scrollbackDiscarded = sb.discarded;
 
     this.cursor = update.cursor;
@@ -200,8 +246,11 @@ export class WorkerCore implements TerminalCore {
     if (cluster !== undefined) cell.chars = cluster;
     if (cells[o + 3] !== NO_RGB) cell.fgRgb = cells[o + 3];
     if (cells[o + 4] !== NO_RGB) cell.bgRgb = cells[o + 4];
-    const link = this.links.get(w2 >>> 16);
-    if (link) Object.assign(cell, link);
+    const linkIndex = w2 >>> 16;
+    if (linkIndex !== 0) {
+      const link = this.links.get(linkIndex);
+      if (link) Object.assign(cell, link);
+    }
     return cell;
   }
 
@@ -209,9 +258,12 @@ export class WorkerCore implements TerminalCore {
 
   init(cols: number, rows: number): void {
     this.links.clear();
-    this.scrollback = [];
+    this.sbLines = [];
+    this.sbHead = 0;
+    this.sbCount = 0;
     this.title = null;
     this.responses = [];
+    this.responseHead = 0;
     this.bells = 0;
     this.resizeMirror(clamp(cols, MAX_COLS), clamp(rows, MAX_ROWS));
     this.post({ t: "init", cols, rows });
@@ -254,7 +306,11 @@ export class WorkerCore implements TerminalCore {
   getCell(row: number, col: number): CellData {
     if (row >= this.rows || col >= this.cols) return BLANK;
     const key = row * this.cols + col;
-    return this.unpack(this.grid, key * CELL_WORDS, this.gridClusters.get(key));
+    return this.unpack(
+      this.grid,
+      key * CELL_WORDS,
+      this.rowClusters[row]?.get(col),
+    );
   }
 
   isDirtyRow(row: number): boolean {
@@ -317,6 +373,10 @@ export class WorkerCore implements TerminalCore {
     return this.modes.kittyKeyboardFlags;
   }
 
+  modifyOtherKeys(): 0 | 2 {
+    return this.modes.modifyOtherKeys ?? 0;
+  }
+
   getTitle(): string | null {
     const title = this.title;
     this.title = null;
@@ -330,7 +390,13 @@ export class WorkerCore implements TerminalCore {
   }
 
   getResponse(): string | null {
-    return this.responses.shift() ?? null;
+    if (this.responseHead >= this.responses.length) return null;
+    const response = this.responses[this.responseHead++];
+    if (this.responseHead >= this.responses.length) {
+      this.responses = [];
+      this.responseHead = 0;
+    }
+    return response;
   }
 
   getResourceState(): TerminalResourceState {
@@ -338,7 +404,7 @@ export class WorkerCore implements TerminalCore {
   }
 
   getScrollbackCount(): number {
-    return this.scrollback.length;
+    return this.sbCount;
   }
 
   getScrollbackDiscardedCount(): number {
@@ -346,13 +412,13 @@ export class WorkerCore implements TerminalCore {
   }
 
   getScrollbackCell(offset: number, col: number): CellData {
-    const line = this.scrollback[this.scrollback.length - 1 - offset];
+    const line = this.scrollbackLine(offset);
     if (!line || col * CELL_WORDS >= line.cells.length) return BLANK;
     return this.unpack(line.cells, col * CELL_WORDS, line.clusters?.get(col));
   }
 
   getScrollbackLineLen(offset: number): number {
-    const line = this.scrollback[this.scrollback.length - 1 - offset];
+    const line = this.scrollbackLine(offset);
     return line ? line.cells.length / CELL_WORDS : 0;
   }
 

@@ -11,7 +11,7 @@ import {
 } from "./worker-protocol.js";
 
 let bridge: WasmBridge | null = null;
-let sentLinks = new Map<number, string>();
+let sentLinks = new Map<number, { uri: string; id?: string }>();
 let scrollbackTotal = 0;
 let scrollbackClears = -1;
 /** Replies drained between parsing chunks, so the core queue never overflows. */
@@ -24,19 +24,15 @@ const post = (message: FromWorker, transfer: Transferable[] = []) =>
   (self as unknown as Worker).postMessage(message, transfer);
 
 function noteLink(
-  b: WasmBridge,
   index: number,
   links: CoreUpdate["links"],
-  uri?: string,
-  id?: string,
+  uri: string | undefined,
+  id: string | undefined,
 ) {
-  if (
-    index === 0 ||
-    uri === undefined ||
-    sentLinks.get(index) === `${id}\0${uri}`
-  )
-    return;
-  sentLinks.set(index, `${id}\0${uri}`);
+  if (index === 0 || uri === undefined) return;
+  const sent = sentLinks.get(index);
+  if (sent && sent.uri === uri && sent.id === id) return;
+  sentLinks.set(index, { uri, id });
   links.push([index, uri, id]);
 }
 
@@ -50,15 +46,18 @@ function buildUpdate(b: WasmBridge): {
   for (let r = 0; r < rows; r++) if (allDirty || b.isDirtyRow(r)) dirty.push(r);
   allDirty = false;
   const clusters: string[] = [];
+  const clusterIndexMap = new Map<string, number>();
   const links: CoreUpdate["links"] = [];
   const cells = new Uint32Array(dirty.length * cols * CELL_WORDS);
   let o = 0;
   for (const r of dirty) {
     for (let c = 0; c < cols; c++, o += CELL_WORDS) {
       const cell = b.getCell(r, c);
-      const linkIndex = b.getCellLinkIndex(r, c);
-      noteLink(b, linkIndex, links, cell.linkUri, cell.linkId);
-      packCell({ ...cell, linkIndex }, cells, o, clusters);
+      const linkIndex =
+        cell.linkUri === undefined ? 0 : b.getCellLinkIndex(r, c);
+      if (linkIndex !== 0)
+        noteLink(linkIndex, links, cell.linkUri, cell.linkId);
+      packCell(cell, linkIndex, cells, o, clusters, clusterIndexMap);
     }
   }
   b.clearDirty();
@@ -86,9 +85,11 @@ function buildUpdate(b: WasmBridge): {
     const offset = added - 1 - i;
     for (let c = 0; c < lineLengths[i]; c++, o += CELL_WORDS) {
       const cell = b.getScrollbackCell(offset, c);
-      const linkIndex = b.getScrollbackLinkIndex(offset, c);
-      noteLink(b, linkIndex, links, cell.linkUri, cell.linkId);
-      packCell({ ...cell, linkIndex }, sbCells, o, clusters);
+      const linkIndex =
+        cell.linkUri === undefined ? 0 : b.getScrollbackLinkIndex(offset, c);
+      if (linkIndex !== 0)
+        noteLink(linkIndex, links, cell.linkUri, cell.linkId);
+      packCell(cell, linkIndex, sbCells, o, clusters, clusterIndexMap);
     }
   }
 
@@ -113,6 +114,7 @@ function buildUpdate(b: WasmBridge): {
       synchronizedOutput: b.synchronizedOutput(),
       synchronizedOutputGeneration: b.synchronizedOutputGeneration(),
       kittyKeyboardFlags: b.kittyKeyboardFlags(),
+      modifyOtherKeys: b.modifyOtherKeys(),
     },
     title: b.getTitle(),
     bells: b.getBellCount(),
