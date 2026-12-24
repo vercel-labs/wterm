@@ -68,9 +68,20 @@ const cursor = bridge.getCursor();
 
 Wide single-codepoint characters such as CJK, fullwidth forms, and emoji expose `width: 2` on the leading cell and `width: 0` on the continuation cell. Custom renderers should skip continuation cells.
 
-The built-in core also implements the optional `getRowId(row)` and
-`isRowContentDirty(row)` methods, which let the DOM renderer reuse rows that
-only scrolled. Custom cores can omit them.
+The built-in core also implements the optional `getRowId(row)`,
+`isRowContentDirty(row)`, and `readRow(row)` methods. The WebGL renderer reads a
+row once through `readRow()` as packed words instead of one object per cell, and
+pairs `getRowId()` with `isRowContentDirty()` to keep scrolled rows in the slot
+that already holds them. A row id must be unique among live rows; rows without
+an id are read again on every frame. When `readRow()` returns `null`, or the row
+points at a grapheme cluster the core cannot resolve, the WebGL renderer reads
+that row or cell through `getCell()`. Custom cores can omit all three methods.
+
+The DOM text renderer always reads cells through `getCell()`. `readRow()` only
+serves the WebGL renderer, which also falls back to DOM text when the grid does
+not fit its shared render target (4096 pixels on either axis, or 256 rows),
+while text is selected or searched, while the viewport shows history, and for
+terminals that display images.
 
 Character insertion (`ICH`) and deletion (`DCH`) shift exactly the requested number of columns from the cursor, up to the right edge. If an edit splits a wide character, its remaining cells become spaces with the current background color. With automatic wrapping disabled (`CSI ? 7 l`), a wide character that cannot fit at the right edge leaves the row unchanged. In a one-column terminal, wide characters are consumed as spaces with normal cursor and wrapping behavior.
 

@@ -57,6 +57,12 @@ Writes return before they are parsed. Cells, replies, titles and bells arrive wi
 `TerminalCore.getRowId?(row)` and `isRowContentDirty?(row)` let the DOM
 renderer reuse rows that only scrolled. Custom cores can omit them.
 
+`TerminalCore.readRow?(row)` returns a borrowed view of one row: a `Uint32Array`
+with three words per cell (char, `fg | bg << 16`, `flags | width << 8 | link << 16`)
+at `offset`, plus `cluster()` for grapheme clusters and `rgb()` for true colors
+above 256. The view is reused and stays valid only until the next core call.
+Custom cores can omit it; renderers fall back to `getCell()`.
+
 ### Terminal row metadata
 
 `TerminalCore` optionally exposes `getRowMetadata(row)` for zero-based live
@@ -128,6 +134,7 @@ const cursor = bridge.getCursor();  // { row, col, visible, shape, blinking }
 | `writeRaw(data, afterChunk?)` | Write raw bytes, optionally running a callback after each internal chunk |
 | `resize(cols, rows)` | Resize the terminal grid |
 | `getCell(row, col)` | Get cell data, including optional resolved OSC 8 metadata (`linkUri`, explicit `linkId`, and opaque `linkKey`) |
+| `readRow(row)` | Borrowed packed row for renderers: three words per cell at `offset`, plus `cluster()` and `rgb()`. Reused and valid until the next core call; `null` when unavailable |
 | `getCursor()` | Get cursor state (`{ row, col, visible, shape?, blinking? }`) |
 | `getCols()` / `getRows()` | Get applied grid dimensions after initialization or resize. The built-in core clamps requests to 1–1024 columns and 1–512 rows. |
 | `isDirtyRow(row)` | Check if a row needs re-rendering |

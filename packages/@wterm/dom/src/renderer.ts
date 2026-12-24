@@ -1418,7 +1418,10 @@ export class Renderer {
       ? Array.from({ length: this.rows }, (_, row) => core.getRowId!(row))
       : [];
     const previous = this.rowIds;
-    this.rowIds = ids.includes(null) ? [] : ids;
+    // A row id shared by two live rows cannot point at either one, so the frame
+    // keeps every row node in place instead of matching them by id.
+    const unique = new Set(ids).size === ids.length;
+    this.rowIds = ids.includes(null) || !unique ? [] : ids;
     if (!this.rowIds.length) return null;
     if (previous.length !== ids.length)
       return new Set(ids.map((_, row) => row));
@@ -1858,17 +1861,15 @@ export class Renderer {
     );
     const all =
       this.gpuAllDirty || reconfigured || resized || this.colorsChanged;
-    for (let r = 0; r < this.rows; r++) {
-      if (all || core.isDirtyRow(r)) {
-        this.gpu.updateRow(core, r);
-        this.staleRows.add(r);
-      }
-    }
+    const rewritten = this.gpu.syncRows(core, all);
+    if (all || rewritten > 0)
+      for (let r = 0; r < this.rows; r++) this.staleRows.add(r);
     // Filling the atlas clears it, leaving rows built earlier this frame
     // pointing at freed slots: rebuild every row against the fresh atlas.
     if (this.gpu.atlasStale) {
       this.gpu.acknowledgeAtlas();
-      for (let r = 0; r < this.rows; r++) this.gpu.updateRow(core, r);
+      this.gpu.rebuildRows(core);
+      for (let r = 0; r < this.rows; r++) this.staleRows.add(r);
       // More distinct glyphs on screen than the atlas holds: paint this
       // frame as DOM text and rebuild the GPU rows on the next one.
       if (this.gpu.atlasStale) {
