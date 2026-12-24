@@ -874,6 +874,9 @@ export class WTerm {
     } catch (error) {
       record(error);
     }
+    // A program can end a mouse-tracking session in this output, and the wheel
+    // remainder of the old session must not reach the next one.
+    this.input?.syncMouseSession();
     return { hasError, error: firstError };
   }
 
