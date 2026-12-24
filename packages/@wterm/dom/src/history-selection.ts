@@ -1,5 +1,6 @@
 import type { TerminalCore } from "@wterm/core";
 
+import { runSliced } from "./buffer.js";
 import { scanText } from "./text-capture.js";
 import type { RectangleSelection } from "./rectangle-selection.js";
 import { markSelectionChanged, selectionMayExist } from "./selection-state.js";
@@ -10,7 +11,7 @@ const owners = new WeakMap<Document, HistorySelection>();
 export class HistorySelection {
   private text: string | null = null;
   private scan: Generator<void, string> | null = null;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private task: ReturnType<typeof runSliced> | null = null;
   private resolve: ((selected: boolean) => void) | null = null;
   private status: HTMLDivElement;
   private rectangle: RectangleSelection | null = null;
@@ -112,38 +113,37 @@ export class HistorySelection {
   resume(core: TerminalCore): void {
     if (!this.pending || this.scan) return;
     const scan = (this.scan = scanText(core));
-    const tick = () => {
-      this.timer = null;
-      const deadline = performance.now() + 4;
-      try {
-        for (let batch = 0; batch < 32; batch++) {
+    let text = "";
+    this.task = runSliced(
+      () => {
+        try {
           const next = scan.next();
-          if (next.done) {
-            this.scan = null;
-            this.text = next.value;
-            this.element.classList.add("term-select-all");
-            this.status.textContent = "";
-            const resolve = this.resolve;
-            this.resolve = null;
-            resolve?.(true);
-            return;
-          }
-          if (performance.now() >= deadline) break;
+          if (next.done) text = next.value;
+          return !!next.done;
+        } catch {
+          this.clear();
+          this.status.textContent =
+            "Unable to select all text. Select a smaller range to copy.";
+          return true;
         }
-        this.timer = setTimeout(tick, 0);
-      } catch {
-        this.clear();
-        this.status.textContent =
-          "Unable to select all text. Select a smaller range to copy.";
-      }
-    };
-    this.timer = setTimeout(tick, 0);
+      },
+      () => {
+        this.task = null;
+        this.scan = null;
+        this.text = text;
+        this.element.classList.add("term-select-all");
+        this.status.textContent = "";
+        const resolve = this.resolve;
+        this.resolve = null;
+        resolve?.(true);
+      },
+    );
   }
 
   clear(message = ""): void {
     if (!this.active && !this.status.textContent && !message) return;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
+    this.task?.cancel();
+    this.task = null;
     this.scan?.return("");
     this.scan = null;
     this.text = null;

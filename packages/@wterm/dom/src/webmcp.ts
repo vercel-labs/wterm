@@ -1,4 +1,5 @@
 import type { ShellIntegrationState, TerminalCore } from "@wterm/core";
+import { cellText, hasCellText } from "./buffer.js";
 import type { SyntheticKey } from "./input.js";
 import { scanText } from "./text-capture.js";
 
@@ -506,9 +507,8 @@ function contentRows(core: TerminalCore): number {
   for (let row = core.getRows() - 1; row > cursor; row--) {
     for (let col = 0; col < core.getCols(); col++) {
       const cell = core.getCell(row, col);
-      if (cell.width === 0 || cell.spacerHead) continue;
-      if ((cell.chars ?? String.fromCodePoint(cell.char || 32)).trim())
-        return row + 1;
+      if (!hasCellText(cell)) continue;
+      if (cellText(cell).trim()) return row + 1;
     }
   }
   return cursor + 1;
