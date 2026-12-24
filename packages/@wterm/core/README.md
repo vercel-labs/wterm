@@ -22,7 +22,7 @@ npm install @wterm/core
 
 ## Pluggable Cores
 
-`@wterm/core` defines a `TerminalCore` interface that any terminal emulation backend can implement. The built-in `WasmBridge` implements it using wterm's lightweight Zig WASM binary (~49 KB). For additional protocols and proper grapheme handling, use [`@wterm/ghostty`](https://www.npmjs.com/package/@wterm/ghostty), which implements the same interface using libghostty.
+`@wterm/core` defines a `TerminalCore` interface that any terminal emulation backend can implement. The built-in `WasmBridge` implements it using wterm's lightweight Zig WASM binary (~88 KB). For additional protocols and proper grapheme handling, use [`@wterm/ghostty`](https://www.npmjs.com/package/@wterm/ghostty), which implements the same interface using libghostty.
 
 ```ts
 import { WTerm } from "@wterm/dom";
@@ -100,6 +100,18 @@ terminal contents, dimensions, and modes remain independent. Bundlers with code
 splitting emit the embedded binary in a separate JavaScript chunk; Ghostty and
 custom-URL loads do not request it. Deploy that chunk with your other application
 assets. No separate WASM file setup is required.
+
+The embedded binary is built with the WebAssembly SIMD128 feature, which shipped
+in Chrome 91, Firefox 89, Safari 16.4, and Node.js 16. A runtime without SIMD128
+cannot compile it. For those runtimes, build the core without SIMD from a
+checkout of the repository and pass the file to `WasmBridge.load(url)`:
+
+```bash
+zig build -Doptimize=ReleaseFast -Dsimd=false
+```
+
+The scalar build leaves out every `v128` instruction and gives up some parsing
+throughput.
 
 Custom URLs share downloads and compiled modules for up to four recently used
 resolved URLs per page or worker. Failed downloads and compilations can be
