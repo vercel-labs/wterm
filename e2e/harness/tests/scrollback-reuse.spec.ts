@@ -62,6 +62,7 @@ for (const core of ["builtin", "ghostty"]) {
         mutations: mutations.length,
         visible,
         refreshed,
+        visibleRows: Math.ceil(terminal.clientHeight / height),
         labels,
       };
     });
@@ -70,7 +71,11 @@ for (const core of ["builtin", "ghostty"]) {
     expect(result.visible).toEqual(["row 101", "row 105", "row 100", "row 95"]);
     expect(result.refreshed).toBe(true);
     expect(result.labels).toContain("row 20");
-    expect(result.labels.length).toBeLessThan(50);
+    // The jump to row 20 lands after a large step, so one viewport of history
+    // may be mounted ahead of it on top of the ten-row overscan on each side.
+    expect(result.labels.length).toBeLessThanOrEqual(
+      result.visibleRows * 2 + 20,
+    );
   });
 
   test(`${core}: scrolling and incoming output reuse unchanged history DOM`, async ({
