@@ -506,6 +506,12 @@ export function readGraphicsPlacements(
 }
 
 /**
+ * Called after each chunk is written. Returning `false` stops the write
+ * before the next chunk, for when the terminal it targets is gone.
+ */
+export type AfterChunk = () => boolean | void;
+
+/**
  * Write a UTF-8 string into WASM memory and call the terminal's write
  * function. Handles allocation/deallocation of the transfer buffer.
  */
@@ -513,7 +519,7 @@ export function writeString(
   wasm: GhosttyWasm,
   termPtr: number,
   str: string,
-  afterChunk?: () => void,
+  afterChunk?: AfterChunk,
 ): void {
   const encoded = new TextEncoder().encode(str);
   writeBytes(wasm, termPtr, encoded, afterChunk);
@@ -527,7 +533,7 @@ export function writeBytes(
   wasm: GhosttyWasm,
   termPtr: number,
   data: Uint8Array,
-  afterChunk?: () => void,
+  afterChunk?: AfterChunk,
 ): void {
   let offset = 0;
   while (offset < data.length) {
@@ -543,6 +549,6 @@ export function writeBytes(
       freeBuffer(wasm, bufPtr, length);
     }
     offset += length;
-    afterChunk?.();
+    if (afterChunk?.() === false) return;
   }
 }
