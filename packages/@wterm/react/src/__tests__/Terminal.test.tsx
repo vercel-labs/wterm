@@ -24,6 +24,7 @@ vi.mock("@wterm/dom", () => {
     this.onBell = options?.onBell ?? null;
     this.onClipboardWrite = options?.onClipboardWrite ?? null;
     this.onShellIntegration = options?.onShellIntegration ?? null;
+    this.onSearchChange = options?.onSearchChange ?? null;
     this.onResize = options?.onResize ?? null;
     this.autoResize = options?.autoResize !== false;
     this.write = vi.fn();
@@ -391,6 +392,62 @@ describe("Terminal component", () => {
 
     ref.current!.resize(120, 40);
     expect(lastWTermInstance.resize).toHaveBeenCalledWith(120, 40);
+  });
+
+  it("defers resizing and listener wiring until after render", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const { rerender } = render(<Terminal cols={80} rows={24} />);
+    await act(async () => {});
+    const instance = lastWTermInstance;
+    instance.resize.mockClear();
+    const onData = vi.fn();
+    let resizeCallsDuringRender = -1;
+    let onDataDuringRender: unknown = "unset";
+    function Probe() {
+      resizeCallsDuringRender = instance.resize.mock.calls.length;
+      onDataDuringRender = instance.onData;
+      return null;
+    }
+
+    rerender(
+      <>
+        <Terminal cols={120} rows={40} onData={onData} />
+        <Probe />
+      </>,
+    );
+
+    expect(resizeCallsDuringRender).toBe(0);
+    expect(onDataDuringRender).toBeNull();
+    expect(instance.resize).toHaveBeenCalledWith(120, 40);
+    expect(instance.onData).toBeTypeOf("function");
+    instance.onData("hello");
+    expect(onData).toHaveBeenCalledWith("hello");
+  });
+
+  it("forwards search state changes to the latest callback", async () => {
+    const Terminal = (await import("../Terminal.js")).default;
+    const first = vi.fn();
+    const next = vi.fn();
+    const state = {
+      query: "needle",
+      caseSensitive: false,
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+      limited: false,
+    };
+    const { rerender } = render(<Terminal onSearchChange={first} />);
+    await act(async () => {});
+    const instance = lastWTermInstance;
+    expect(instance.onSearchChange).toBeTypeOf("function");
+    instance.onSearchChange(state);
+    expect(first).toHaveBeenCalledExactlyOnceWith(state);
+
+    rerender(<Terminal onSearchChange={next} />);
+    instance.onSearchChange(state);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(next).toHaveBeenCalledExactlyOnceWith(state);
+    expect(lastWTermInstance).toBe(instance);
   });
 
   it("does not repeat a capped size request on unrelated renders", async () => {

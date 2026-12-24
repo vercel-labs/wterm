@@ -50,7 +50,7 @@ function onData(data: string) {
 `onBinary` receives raw X10 mouse bytes. Forward its `Uint8Array` unchanged
 when the terminal input transport accepts binary data.
 
-The other callback props are `onTitle`, `onBell`, `onClipboardWrite`, `onShellIntegration`, `onWorkingDirectory`, `onResize`, `onReady`, and `onError`.
+The other callback props are `onTitle`, `onBell`, `onClipboardWrite`, `onShellIntegration`, `onWorkingDirectory`, `onSearchChange`, `onResize`, `onReady`, and `onError`. `onSearchChange` also accepts `onsearchchange`.
 `onReady` receives the underlying `WTerm` instance.
 
 ## Props
@@ -116,7 +116,7 @@ application.
 
 ## Terminal Search
 
-The underlying WTerm instance exposes full-history `search`, `findNext`, `findPrevious`, `getSearchState`, and `clearSearch`. Set its `onSearchChange` callback to keep Find controls current. Use `onReady` or `bind:instance`. See [Terminal Search](/api-reference#terminal-search) for Unicode behavior, progress, and limits.
+The underlying WTerm instance exposes full-history `search`, `findNext`, `findPrevious`, `getSearchState`, and `clearSearch`. Pass `onSearchChange` (or `onsearchchange`), or set the instance callback, to keep Find controls current. Use `onReady` or `bind:instance` to call the search methods. See [Terminal Search](/api-reference#terminal-search) for Unicode behavior, progress, and limits.
 
 ## Selection and Copy
 

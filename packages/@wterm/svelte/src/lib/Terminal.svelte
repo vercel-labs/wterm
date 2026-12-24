@@ -2,6 +2,7 @@
   import type {
     WTerm as WTermType,
     WTermOptions,
+    SearchState,
     ShellIntegrationState,
   } from "@wterm/dom";
 
@@ -15,6 +16,7 @@
     onBell?: (count: number) => void;
     onClipboardWrite?: (text: string) => void;
     onShellIntegration?: (state: ShellIntegrationState) => void;
+    onSearchChange?: (state: SearchState) => void;
     onResize?: (cols: number, rows: number) => void;
     onReady?: (wt: WTermType) => void;
     onError?: (error: unknown) => void;
@@ -24,6 +26,7 @@
     onbell?: (count: number) => void;
     onclipboardwrite?: (text: string) => void;
     onshellintegration?: (state: ShellIntegrationState) => void;
+    onsearchchange?: (state: SearchState) => void;
     onresize?: (cols: number, rows: number) => void;
     onready?: (wt: WTermType) => void;
     onerror?: (error: unknown) => void;
@@ -74,6 +77,9 @@
   export let onShellIntegration:
     | ((state: ShellIntegrationState) => void)
     | undefined = undefined;
+  export let onSearchChange:
+    | ((state: SearchState) => void)
+    | undefined = undefined;
   export let onResize: ((cols: number, rows: number) => void) | undefined =
     undefined;
   export let onReady: ((wt: WTerm) => void) | undefined = undefined;
@@ -86,6 +92,9 @@
   export let onclipboardwrite: ((text: string) => void) | undefined = undefined;
   export let onshellintegration:
     | ((state: ShellIntegrationState) => void)
+    | undefined = undefined;
+  export let onsearchchange:
+    | ((state: SearchState) => void)
     | undefined = undefined;
   export let onresize: ((cols: number, rows: number) => void) | undefined =
     undefined;
@@ -138,6 +147,11 @@
   function handleShellIntegration(state: ShellIntegrationState): void {
     onShellIntegration?.(state);
     onshellintegration?.(state);
+  }
+
+  function handleSearchChange(state: SearchState): void {
+    onSearchChange?.(state);
+    onsearchchange?.(state);
   }
 
   function handleBell(count: number): void {
@@ -194,6 +208,7 @@
       onBell: handleBell,
       onClipboardWrite: handleClipboardWrite,
       onShellIntegration: handleShellIntegration,
+      onSearchChange: handleSearchChange,
       onResize: handleResize,
     });
 
