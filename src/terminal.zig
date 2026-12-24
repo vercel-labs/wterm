@@ -966,20 +966,182 @@ pub const Terminal = struct {
     fn repeatPrecedingChar(self: *Terminal, n: u16) void {
         const graphic = self.last_print orelse return;
         const count: u32 = if (n == 0) 1 else n;
+        if (self.repeatPlainChar(&graphic, count)) return;
         var copy: u32 = 0;
-        while (copy < count) : (copy += 1) {
-            // Each copy is its own grapheme, so it does not merge with what REP
-            // repeats, but its code points still join into one cluster.
-            self.segmenter = .{};
-            var offset: usize = 0;
-            while (offset < graphic.len) {
-                const seq_len = std.unicode.utf8ByteSequenceLength(graphic.bytes[offset]) catch break;
-                if (offset + seq_len > graphic.len) break;
-                const cp = std.unicode.utf8Decode(graphic.bytes[offset .. offset + seq_len]) catch break;
-                offset += seq_len;
-                self.printMapped(cp);
+        while (copy < count) : (copy += 1) self.replayRepeatCopy(&graphic);
+    }
+
+    /// Prints one copy of a graphic by replaying its code points, the way REP
+    /// works one grapheme at a time. The copy is its own grapheme, so it does
+    /// not merge with the graphic REP repeats, but its code points join into
+    /// one cluster.
+    fn replayRepeatCopy(self: *Terminal, graphic: *const PrintedGraphic) void {
+        self.segmenter = .{};
+        var offset: usize = 0;
+        while (offset < graphic.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(graphic.bytes[offset]) catch break;
+            if (offset + seq_len > graphic.len) break;
+            const cp = std.unicode.utf8Decode(graphic.bytes[offset .. offset + seq_len]) catch break;
+            offset += seq_len;
+            self.printMapped(cp);
+        }
+    }
+
+    /// Fills a run of copies of the graphic printed last when that graphic is a
+    /// single narrow code point. Returns false for every other graphic, which
+    /// the caller replays one copy at a time: a wider one can take two cells,
+    /// one that joins with itself merges the copies into a single cluster, and
+    /// insert or no-wrap modes move other cells with every copy.
+    fn repeatPlainChar(self: *Terminal, graphic: *const PrintedGraphic, count: u32) bool {
+        if (!self.auto_wrap or self.insert_mode) return false;
+        const codepoint = aloneCodePoint(graphic) orelse return false;
+        if (codepoint >= unicode_width.first_wide) return false;
+        if (grapheme_mod.props(codepoint).gcb != .other) return false;
+        const cell = Cell{
+            .char = @intCast(codepoint),
+            .fg = self.current_fg,
+            .bg = self.current_bg,
+            .flags = self.current_flags,
+            .width = cell_mod.WIDTH_NARROW,
+            .link = self.current_link,
+        };
+        self.fillRepeat(cell, count);
+        // REP leaves the segmenter where its last copy left it, so a code point
+        // after the run joins or breaks as it would have.
+        _ = self.segmenter.breaksBefore(codepoint);
+        self.recordGraphic(codepoint);
+        return true;
+    }
+
+    /// The single code point a graphic holds, or null when it holds several or
+    /// does not decode.
+    fn aloneCodePoint(graphic: *const PrintedGraphic) ?u21 {
+        if (graphic.len == 0) return null;
+        const len = std.unicode.utf8ByteSequenceLength(graphic.bytes[0]) catch return null;
+        if (len != graphic.len) return null;
+        return std.unicode.utf8Decode(graphic.bytes[0..len]) catch null;
+    }
+
+    /// Prints `count` copies of `cell` from the cursor a row at a time, leaving
+    /// the cursor and the cluster where the last copy put them. A run that
+    /// fills the screen repeats one lap, so the laps that only rewrite cells the
+    /// screen already holds are recorded in history instead of drawn.
+    fn fillRepeat(self: *Terminal, cell: Cell, count: u32) void {
+        const blank = self.blankCell();
+        const cols: u32 = self.cols;
+        const bottom: u32 = self.scroll_bottom;
+        const start_row: u32 = self.cursor_row;
+        // The laps that fill the region have to be walked. After that the run
+        // settles as soon as it has scrolled out the rows it did not write: the
+        // ones above where it started, or every row when it started below the
+        // region and only scrolls it.
+        const settled: u32 = if (start_row >= bottom)
+            bottom - self.scroll_top + 1
+        else if (start_row > self.scroll_top)
+            start_row - self.scroll_top + 1
+        else
+            1;
+        var left = count;
+        var row: u32 = self.cursor_row;
+        var col: u32 = self.cursor_col;
+        var pending = self.wrap_pending;
+        var scrolls: u32 = 0;
+
+        while (left > 0) {
+            if (pending) {
+                // The copy after a full row starts the next one, scrolling the
+                // region when the row it leaves ends it.
+                self.grid.wrapped[row] = WRAPPED;
+                pending = false;
+                col = 0;
+                if (row + 1 < bottom) {
+                    row += 1;
+                } else {
+                    self.scrollRepeatRow();
+                    scrolls += 1;
+                }
+                continue;
+            }
+            const written = @min(left, cols - col);
+            self.writeRepeatCells(row, col, written, cell, blank);
+            left -= written;
+            self.cluster_row = @intCast(row);
+            self.cluster_col = @intCast(col + written - 1);
+            col += written;
+            if (col < cols) break;
+            // The last column keeps the cursor until the next copy wraps.
+            col = cols - 1;
+            pending = true;
+            // Only a wrap at the bottom of the region repeats a lap, and only
+            // after the run has scrolled out the rows it did not write.
+            if (left < cols or scrolls < settled or row + 1 < bottom) continue;
+            const marker = self.repeatLapMarker(row, cell) orelse continue;
+            const laps = left / cols;
+            left %= cols;
+            // The laps only move history. The copy after them scrolls the row
+            // the run just filled and starts the next one, as it would have.
+            self.pushRepeatRows(laps, marker);
+            self.grid.advanceScrollRowIds(self.scroll_top, self.scroll_bottom, laps);
+            if (left == 0) break;
+            continue;
+        }
+        self.cursor_row = @intCast(row);
+        self.cursor_col = @intCast(col);
+        self.wrap_pending = pending;
+    }
+
+    /// Writes `copies` narrow cells from `start` on `row`, blanking the wide
+    /// pairs a print per copy would split at either end of the run.
+    fn writeRepeatCells(self: *Terminal, row: u32, start: u32, copies: u32, cell: Cell, blank: Cell) void {
+        const index: u16 = @intCast(row);
+        const line = self.grid.getRow(index);
+        const begin: u16 = @intCast(start);
+        const end: u16 = @intCast(start + copies);
+        if (line[begin].width != cell_mod.WIDTH_NARROW) self.grid.clearWideCellAt(index, begin, blank);
+        @memset(line[begin..end], cell);
+        // A wide pair whose head the run overwrote cannot keep its tail.
+        if (end < self.cols and line[end].width == cell_mod.WIDTH_CONTINUATION) line[end] = blank;
+        // A write to the last column replaces any wide-glyph padding there.
+        if (end == self.cols and self.grid.wrapped[index] == WRAPPED_PADDED) self.grid.wrapped[index] = WRAPPED;
+        self.grid.dirty[index] = 1;
+    }
+
+    /// Scrolls the scroll region up one row the way a linefeed does, pushing the
+    /// row that leaves the top of it.
+    fn scrollRepeatRow(self: *Terminal) void {
+        self.pushRepeatRows(1, self.grid.wrapped[self.scroll_top]);
+        self.grid.scrollUp(self.scroll_top, self.scroll_bottom, 1, self.blankCell());
+    }
+
+    /// Records the row `count` scrolls push out of the top of the region. Those
+    /// scrolls leave the screen as they found it, so only the history they keep
+    /// moves.
+    fn pushRepeatRows(self: *Terminal, count: u32, marker: u8) void {
+        if (self.scroll_top != 0 or self.using_alt_screen) return;
+        if (self.scrollback) |sb| {
+            sb.pushRepeat(self.grid.rowConst(0), self.cols, marker, count);
+        }
+    }
+
+    /// The marker of the row a lap of copies scrolls out of the region, or null
+    /// when that lap changes the screen. A lap leaves the screen as it found it
+    /// once every row it moves holds the cells it writes: a cursor on the
+    /// region's last row fills that row before it wraps, and a cursor below the
+    /// region only scrolls rows that came in blank.
+    fn repeatLapMarker(self: *const Terminal, cursor_row: u32, cell: Cell) ?u8 {
+        const last: u16 = self.scroll_bottom - 1;
+        const fills = cursor_row == last;
+        const pattern = if (fills) cell else self.blankCell();
+        const marker: u8 = if (fills) WRAPPED else 0;
+        const stop: u16 = if (fills) last else self.scroll_bottom;
+        var row: u16 = self.scroll_top;
+        while (row < stop) : (row += 1) {
+            if (self.grid.wrapped[row] != marker) return null;
+            for (self.grid.rowConst(row)[0..self.cols]) |stored| {
+                if (!sameRepeatCell(stored, pattern)) return null;
             }
         }
+        return marker;
     }
 
     /// Starts the graphic REP repeats with the code point printed now.
@@ -2069,6 +2231,11 @@ fn rowIsBlank(cells: []const Cell) bool {
     return true;
 }
 
+/// True when two cells hold the same code point, colors, flags, width, and link.
+fn sameRepeatCell(a: Cell, b: Cell) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+}
+
 fn trimmedLen(cells: []const Cell) u16 {
     var len = cells.len;
     while (len > 0 and std.meta.eql(cells[len - 1], Cell{})) len -= 1;
@@ -2678,6 +2845,287 @@ test "REP repeats the graphic printed through a shifting character set" {
     var locking = Terminal.init(8, 2);
     locking.write("\x1b(0q\x1b[2b");
     try expectRowCells(&locking, 0, "───     ");
+}
+
+/// One REP case: the grid, the bytes printed before REP, and the repeats REP
+/// asks for.
+const RepeatCase = struct {
+    cols: u16,
+    rows: u16,
+    setup: []const u8 = "",
+    graphic: []const u8,
+    count: u32 = 3,
+    /// Written instead of `CSI count b` when the bytes matter: no parameter, an
+    /// explicit zero, or a value past the parser's limit.
+    request: ?[]const u8 = null,
+    /// Allocate the alternate screen the setup switches to.
+    alt: bool = false,
+    /// Give the terminal history, so the rows the run scrolls out are compared.
+    history: bool = false,
+};
+
+/// Prints `count` copies of the graphic `t` printed last one printMapped call at
+/// a time, the way REP works without batching. This terminal is the oracle: it
+/// reads nothing from the terminal under test.
+fn replayRepeatCopyWise(t: *Terminal, count: u32) void {
+    const graphic = t.last_print orelse return;
+    var copy: u32 = 0;
+    while (copy < count) : (copy += 1) {
+        t.segmenter = .{};
+        var offset: usize = 0;
+        while (offset < graphic.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(graphic.bytes[offset]) catch break;
+            if (offset + seq_len > graphic.len) break;
+            const cp = std.unicode.utf8Decode(graphic.bytes[offset .. offset + seq_len]) catch break;
+            offset += seq_len;
+            t.printMapped(cp);
+        }
+    }
+}
+
+/// Compares everything a host can read back from two terminals.
+fn expectRepeatStateMatches(bulk: *Terminal, reference: *Terminal) !void {
+    const testing = std.testing;
+    try testing.expectEqual(reference.cursor_row, bulk.cursor_row);
+    try testing.expectEqual(reference.cursor_col, bulk.cursor_col);
+    try testing.expectEqual(reference.wrap_pending, bulk.wrap_pending);
+    try testing.expectEqual(reference.cluster_row, bulk.cluster_row);
+    try testing.expectEqual(reference.cluster_col, bulk.cluster_col);
+    try testing.expectEqualDeep(reference.segmenter, bulk.segmenter);
+    const want_graphic = reference.last_print orelse PrintedGraphic{ .len = 0 };
+    const got_graphic = bulk.last_print orelse PrintedGraphic{ .len = 0 };
+    try testing.expectEqualStrings(want_graphic.bytes[0..want_graphic.len], got_graphic.bytes[0..got_graphic.len]);
+    var r: u16 = 0;
+    while (r < reference.rows) : (r += 1) {
+        try testing.expectEqual(reference.grid.wrapped[r], bulk.grid.wrapped[r]);
+        var c: u16 = 0;
+        while (c < reference.cols) : (c += 1) {
+            const want = reference.grid.getCell(r, c);
+            const got = bulk.grid.getCell(r, c);
+            try testing.expect(sameRepeatCell(want, got));
+            try testing.expectEqual(want.width, got.width);
+        }
+    }
+}
+
+/// Compares the screen, and the history when the terminals keep one, at one
+/// point of a case.
+fn expectRepeatStep(
+    bulk: *Terminal,
+    reference: *Terminal,
+    bulk_history: *const Scrollback,
+    reference_history: *const Scrollback,
+    history: bool,
+) !void {
+    const testing = std.testing;
+    try expectRepeatStateMatches(bulk, reference);
+    if (!history) return;
+    try testing.expectEqual(reference_history.count, bulk_history.count);
+    try testing.expectEqual(reference_history.discarded, bulk_history.discarded);
+    var offset: u32 = 0;
+    while (offset < reference_history.count) : (offset += 1) {
+        const want = reference_history.getLine(offset).?;
+        const got = bulk_history.getLine(offset).?;
+        try testing.expectEqual(want.len, got.len);
+        try testing.expectEqual(want.wrapped, got.wrapped);
+        for (want.cells[0..want.len], got.cells[0..got.len]) |want_cell, got_cell| {
+            try testing.expect(sameRepeatCell(want_cell, got_cell));
+        }
+    }
+}
+
+/// Prints `case` through REP on one terminal and one copy at a time on another,
+/// then compares them, the code point printed after the run, and the cell
+/// printed after that.
+fn expectRepeatMatches(index: usize, case: RepeatCase) !void {
+    const testing = std.testing;
+    try testing.expect(case.count > 0);
+
+    var bulk = Terminal.init(case.cols, case.rows);
+    var bulk_alt = Grid.init(case.cols, case.rows);
+    // A short ring wraps on every case, which keeps the accounting it compares
+    // exact without allocating a history of default length per terminal.
+    var bulk_history: Scrollback = .{ .limit = 24 };
+    if (case.alt) bulk.alt_grid = &bulk_alt;
+    if (case.history) bulk.scrollback = &bulk_history;
+    bulk.write(case.setup);
+    bulk.write(case.graphic);
+    try testing.expectEqual(case.alt, bulk.using_alt_screen);
+
+    var reference = Terminal.init(case.cols, case.rows);
+    var reference_alt = Grid.init(case.cols, case.rows);
+    var reference_history: Scrollback = .{ .limit = 24 };
+    if (case.alt) reference.alt_grid = &reference_alt;
+    if (case.history) reference.scrollback = &reference_history;
+    reference.write(case.setup);
+    reference.write(case.graphic);
+    var bulk_pre_ids: [grid_mod.MAX_ROWS]u32 = undefined;
+    var ref_pre_ids: [grid_mod.MAX_ROWS]u32 = undefined;
+    @memcpy(bulk_pre_ids[0..case.rows], bulk.grid.row_ids[0..case.rows]);
+    @memcpy(ref_pre_ids[0..case.rows], reference.grid.row_ids[0..case.rows]);
+
+    replayRepeatCopyWise(&reference, case.count);
+
+    if (case.request) |request| {
+        bulk.write(request);
+    } else {
+        var request: [24]u8 = undefined;
+        bulk.write(std.fmt.bufPrint(&request, "\x1b[{d}b", .{case.count}) catch unreachable);
+    }
+
+    for (0..case.rows) |r| {
+        const bulk_src = std.mem.indexOfScalar(u32, bulk_pre_ids[0..case.rows], bulk.grid.row_ids[r]);
+        const ref_src = std.mem.indexOfScalar(u32, ref_pre_ids[0..case.rows], reference.grid.row_ids[r]);
+        try testing.expectEqual(ref_src, bulk_src);
+    }
+
+    var step: u8 = 0;
+    while (step < 3) : (step += 1) {
+        expectRepeatStep(&bulk, &reference, &bulk_history, &reference_history, case.history) catch |err| {
+            std.debug.print("case {d}: {d}x{d} setup \"{s}\" graphic \"{s}\" count {d}, step {d}\n", .{
+                index, case.cols, case.rows, case.setup, case.graphic, case.count, step,
+            });
+            return err;
+        };
+        switch (step) {
+            0 => {
+                bulk.write("\u{302}");
+                reference.write("\u{302}");
+            },
+            1 => {
+                bulk.write("b");
+                reference.write("b");
+            },
+            else => {},
+        }
+    }
+}
+
+test "REP matches one print per copy across counts, widths, margins, and modes" {
+    const cases = [_]RepeatCase{
+        // Regions and margins: a cursor below the scroll region scrolls the
+        // region without ever filling its own row.
+        .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 20 },
+        .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 65535, .history = true },
+        .{ .cols = 4, .rows = 4, .setup = "\x1b[1;2r\x1b[4;1H", .graphic = "x", .count = 5 },
+        .{ .cols = 12, .rows = 4, .setup = "\x1b[2;4r\x1b[2;7H", .graphic = "x", .count = 77 },
+        .{ .cols = 12, .rows = 4, .setup = "\x1b[2;4r\x1b[1;1H", .graphic = "x", .count = 53 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[2;3r\x1b[3;1H", .graphic = "a", .count = 200 },
+
+        // A widened edge glyph keeps a narrow copy on the last column.
+        .{ .cols = 5, .rows = 3, .graphic = "\u{2764}\u{FE0F}", .count = 17 },
+        .{ .cols = 5, .rows = 2, .graphic = "\u{2764}\u{FE0F}", .count = 14 },
+        .{ .cols = 5, .rows = 2, .graphic = "\u{2764}\u{FE0F}\u{FE0E}", .count = 2 },
+        .{ .cols = 9, .rows = 3, .graphic = "\u{2764}\u{FE0F}", .count = 40 },
+        .{ .cols = 10, .rows = 3, .graphic = "\u{26A1}\u{FE0E}", .count = 40 },
+        .{ .cols = 10, .rows = 3, .graphic = "\u{26A1}\u{FE0E}", .count = 65535 },
+
+        // Without autowrap a copy that cannot fit is rejected, and the run
+        // repeats what the last accepted copy printed.
+        .{ .cols = 3, .rows = 2, .setup = "\x1b[?7l", .graphic = "\u{65E5}", .request = "\x1b[b", .count = 1 },
+        .{ .cols = 3, .rows = 2, .setup = "\x1b[?7l", .graphic = "\u{65E5}", .count = 9 },
+        .{ .cols = 10, .rows = 3, .setup = "\x1b[?7l", .graphic = "\u{65E5}", .count = 60 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[?7l", .graphic = "a", .count = 60 },
+
+        // Insert mode shifts the rest of the row with every copy.
+        .{ .cols = 4, .rows = 2, .setup = "\x1b[4h", .graphic = "xxxx", .count = 4 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[4h\x1b[1;5H", .graphic = "a", .count = 60 },
+        .{ .cols = 12, .rows = 3, .setup = "\x1b[4h", .graphic = "e\u{301}", .count = 40 },
+
+        // Plain graphics through every count REP can carry.
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 1 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 19 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 20 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 21 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 60 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 200 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 65535 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .request = "\x1b[65536b", .count = 65535 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .request = "\x1b[b", .count = 1 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .request = "\x1b[0b", .count = 1 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[2;6H", .graphic = "a", .count = 41 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[3;18H", .graphic = "a", .count = 45 },
+        .{ .cols = 20, .rows = 3, .setup = "\x1b[1;20H", .graphic = "a", .count = 61 },
+        .{ .cols = 20, .rows = 3, .graphic = "a", .count = 65535, .history = true },
+        .{ .cols = 1, .rows = 3, .graphic = "a", .count = 60 },
+        .{ .cols = 1, .rows = 1, .graphic = "a", .count = 65535 },
+        .{ .cols = 1, .rows = 2, .setup = "\x1b[?7l", .graphic = "a", .count = 9 },
+
+        // A graphic that is not a single narrow code point.
+        .{ .cols = 4, .rows = 2, .graphic = "\u{301}", .count = 5 },
+        .{ .cols = 12, .rows = 3, .graphic = "e\u{301}", .count = 40 },
+        .{ .cols = 12, .rows = 3, .setup = "\x1b[1;4H", .graphic = "e\u{301}", .count = 41 },
+        .{ .cols = 13, .rows = 3, .graphic = "e\u{301}", .count = 65535 },
+        .{ .cols = 9, .rows = 3, .graphic = "\u{65E5}", .count = 40 },
+        .{ .cols = 10, .rows = 3, .setup = "\x1b[1;4H", .graphic = "\u{65E5}", .count = 41 },
+        .{ .cols = 9, .rows = 3, .graphic = "\u{1F1EF}\u{1F1F5}", .count = 40 },
+        .{ .cols = 10, .rows = 3, .graphic = "\u{1F469}\u{200D}\u{1F4BB}", .count = 40 },
+
+        // Bytes that must not leave a graphic behind, and a link that must.
+        .{ .cols = 20, .rows = 3, .graphic = "a\xff\xfe", .count = 7 },
+        .{ .cols = 20, .rows = 3, .graphic = "a\x07", .count = 7 },
+        .{ .cols = 20, .rows = 3, .graphic = "\x1b]8;;https://example.com\x1b\\a", .count = 60 },
+
+        // Wide pairs the run cuts through at either end, and writing over wide padding.
+        .{ .cols = 8, .rows = 2, .setup = "\x1b[1;5H\u{65E5}\x1b[1;1H", .graphic = "a", .count = 4 },
+        .{ .cols = 8, .rows = 2, .setup = "\x1b[1;7H\u{65E5}\x1b[1;1H", .graphic = "a", .count = 9 },
+        .{ .cols = 8, .rows = 2, .setup = "\x1b[1;8H\u{2764}\u{FE0F}\x1b[1;6H", .graphic = "a", .count = 5 },
+        .{ .cols = 5, .rows = 3, .setup = "\u{65E5}\u{65E5}\u{65E5}\x1b[1;3H", .graphic = "x", .count = 2 },
+        // Skipped scroll laps must advance live row identities identically.
+        .{ .cols = 4, .rows = 2, .setup = "xxxxxxx", .graphic = "x", .count = 12 },
+
+        // Origin mode moves the row address, not the copies.
+        .{ .cols = 12, .rows = 5, .setup = "\x1b[2;4r\x1b[?6h\x1b[3;5H", .graphic = "a", .count = 40 },
+
+        // The alternate screen, which keeps no history.
+        .{ .cols = 12, .rows = 4, .setup = "\x1b[?1049h\x1b[2;4r\x1b[2;7H", .graphic = "x", .count = 77, .alt = true },
+        .{ .cols = 12, .rows = 4, .setup = "\x1b[?1049h", .graphic = "a", .count = 200, .alt = true },
+        .{ .cols = 40, .rows = 5, .setup = "\x1b[?1049h", .graphic = "a", .count = 65535, .alt = true },
+    };
+    for (cases, 0..) |case, index| try expectRepeatMatches(index, case);
+}
+
+test "REP matches one print per copy on random screens, modes, and counts" {
+    const tokens = [_][]const u8{
+        "a",         "Z",         " ",                          "\u{65E5}",         "\u{2764}\u{FE0F}", "\u{1F1EF}\u{1F1F5}",
+        "e\u{301}",  "\u{301}",   "\u{1F469}\u{200D}\u{1F4BB}", "\u{26A1}\u{FE0E}", "\n",               "\r",
+        "\x08",      "\t",        "\x1b[C",                     "\x1b[D",           "\x1b[A",           "\x1b[B",
+        "\x1b[1;1H", "\x1b[2;2H", "\x1b[3;7H",                  "\x1b[1;3r",        "\x1b[2;4r",        "\x1b[r",
+        "\x1b[?6h",  "\x1b[?6l",  "\x1b[4h",                    "\x1b[4l",          "\x1b[?7h",         "\x1b[?7l",
+        "\x1b[2J",   "\x1b[1K",   "\x1bM",
+    };
+    const graphics = [_][]const u8{
+        "a",       " ",                  "Z",                          "\u{65E5}",         "\u{2764}\u{FE0F}", "\u{2764}\u{FE0F}\u{FE0E}", "e\u{301}",
+        "\u{301}", "\u{1F1EF}\u{1F1F5}", "\u{1F469}\u{200D}\u{1F4BB}", "\u{26A1}\u{FE0E}",
+    };
+    var prng = std.Random.DefaultPrng.init(0x524550);
+    const random = prng.random();
+    var index: usize = 0;
+    while (index < 200) : (index += 1) {
+        const alt = index % 25 == 24;
+        var setup: [128]u8 = undefined;
+        var len: usize = 0;
+        if (alt) {
+            @memcpy(setup[0..8], "\x1b[?1049h");
+            len = 8;
+        }
+        var step = random.intRangeAtMost(u8, 0, 10);
+        while (step > 0) : (step -= 1) {
+            const token = tokens[random.uintLessThan(usize, tokens.len)];
+            if (len + token.len > setup.len) break;
+            @memcpy(setup[len..][0..token.len], token);
+            len += token.len;
+        }
+        try expectRepeatMatches(index, .{
+            .cols = random.intRangeAtMost(u16, 1, 24),
+            .rows = random.intRangeAtMost(u16, 1, 6),
+            .setup = setup[0..len],
+            .graphic = graphics[random.uintLessThan(usize, graphics.len)],
+            .count = if (index % 40 == 39) 4096 else random.intRangeAtMost(u32, 1, 400),
+            .history = index % 3 == 0,
+            .alt = alt,
+        });
+    }
 }
 
 test "origin mode keeps relative moves inside the margins and reports rows from the top" {
