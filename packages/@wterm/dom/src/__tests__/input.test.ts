@@ -334,6 +334,42 @@ describe("InputHandler", () => {
       expect(ta.style.opacity).toBe("0");
       expect(ta.value).toBe("");
     });
+
+    it("preserves composition across a window blur when the textarea remains activeElement", () => {
+      const ta = getTextarea();
+      ta.focus();
+      ta.dispatchEvent(new CompositionEvent("compositionstart"));
+      ta.value = "にほんご";
+      ta.dispatchEvent(
+        new InputEvent("input", {
+          data: "にほんご",
+          inputType: "insertCompositionText",
+        }),
+      );
+
+      const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        ta.dispatchEvent(new FocusEvent("blur", { relatedTarget: null }));
+      } finally {
+        hasFocusSpy.mockRestore();
+      }
+
+      expect(ta.style.opacity).toBe("1");
+      expect(ta.value).toBe("にほんご");
+
+      ta.dispatchEvent(new FocusEvent("focus"));
+      ta.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", cancelable: true }),
+      );
+      expect(received).toEqual([]);
+
+      ta.dispatchEvent(
+        new CompositionEvent("compositionend", { data: "日本語" }),
+      );
+      expect(ta.style.opacity).toBe("0");
+      expect(ta.value).toBe("");
+      expect(received).toEqual(["日本語"]);
+    });
   });
 
   describe("key mapping - fixed keys", () => {
