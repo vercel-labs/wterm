@@ -417,6 +417,24 @@
   background: rgba(86, 156, 214, 0.3);
 }
 
+@media (forced-colors: none) {
+  .wterm .term-native-selection ::selection {
+    background: transparent;
+    color: inherit;
+  }
+
+  .term-native-selection::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: var(--term-selection-bg, rgba(86, 156, 214, 0.3));
+    clip-path: var(--term-selection-shape);
+    pointer-events: none;
+    user-select: none;
+    z-index: 3;
+  }
+}
+
 /* Solarized Dark */
 .wterm.theme-solarized-dark {
   --term-fg: #839496;
