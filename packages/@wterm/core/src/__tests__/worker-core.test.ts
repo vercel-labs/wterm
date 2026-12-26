@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { WorkerCore } from "../worker-core.js";
+import { CELL_WORDS } from "../worker-protocol.js";
 
 /** Stands in for a Worker: records posts and lets the test dispatch events. */
 class FakeWorker extends EventTarget {
@@ -51,5 +52,56 @@ describe("WorkerCore", () => {
       t: "theme",
       options: { quiet: true },
     });
+  });
+
+  it("hands out a copy of the pinned colors so a caller cannot change the core", async () => {
+    const worker = new FakeWorker();
+    const loading = WorkerCore.load({ worker: worker as unknown as Worker });
+    worker.dispatchEvent(new MessageEvent("message", { data: { t: "ready" } }));
+    const core = await loading;
+    worker.dispatchEvent(
+      new MessageEvent("message", {
+        data: {
+          t: "update",
+          cols: 1,
+          rows: 1,
+          cells: new Uint32Array(CELL_WORDS),
+          dirtyRows: new Uint16Array([0]),
+          cursor: { row: 0, col: 0, visible: true },
+          modes: {
+            cursorKeysApp: false,
+            bracketedPaste: false,
+            usingAltScreen: false,
+            mouseTracking: 0,
+            mouseSgr: false,
+            mouseEncoding: null,
+            focusEvents: false,
+            synchronizedOutput: false,
+            synchronizedOutputGeneration: 0,
+            kittyKeyboardFlags: 0,
+          },
+          title: null,
+          colors: { background: 0x262626 },
+          bells: 0,
+          responses: [],
+          resources: {},
+          scrollback: {
+            count: 0,
+            discarded: 0,
+            reset: false,
+            cells: new Uint32Array(0),
+            lineLengths: new Uint16Array(0),
+          },
+          links: [],
+          clusters: [],
+        },
+      }),
+    );
+    const colors = core.getColorOverrides();
+    expect(colors).toEqual({ background: 0x262626 });
+    colors.background = 0xffffff;
+    colors.cursor = 0x111111;
+    expect(core.getColorOverrides()).toEqual({ background: 0x262626 });
+    expect(colors).not.toBe(core.getColorOverrides());
   });
 });

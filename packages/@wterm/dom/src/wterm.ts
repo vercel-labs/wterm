@@ -874,6 +874,9 @@ export class WTerm {
     } catch (error) {
       record(error);
     }
+    // A program can end a mouse-tracking session in this output, and the wheel
+    // remainder of the old session must not reach the next one.
+    this.input?.syncMouseSession();
     return { hasError, error: firstError };
   }
 
@@ -1144,6 +1147,19 @@ export class WTerm {
     const captured = this._textCapture.read(options.signal);
     this._scheduleRender();
     return captured;
+  }
+
+  /**
+   * Whether this terminal holds a selection, including a Select All that is
+   * still scanning or a browser selection wholly inside it. Copy would use the
+   * same state, so a host can route Escape by it before Select All resolves.
+   */
+  hasSelection(): boolean {
+    if (this._destroyed) return false;
+    return (
+      this._historySelection.active ||
+      (this.renderer?.hasNativeSelection() ?? false)
+    );
   }
 
   /** Read the terminal selection with terminal line and cell semantics. */

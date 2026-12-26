@@ -2,6 +2,7 @@ import type {
   CellData,
   CursorState,
   MouseEncoding,
+  TerminalColorOverrides,
   TerminalCore,
   TerminalResourceState,
   TerminalThemeColors,
@@ -63,6 +64,7 @@ export class WorkerCore implements TerminalCore {
     synchronizedOutputGeneration: 0,
     kittyKeyboardFlags: 0,
   };
+  private colors: TerminalColorOverrides = {};
   private title: string | null = null;
   private bells = 0;
   private responses: string[] = [];
@@ -175,6 +177,7 @@ export class WorkerCore implements TerminalCore {
 
     this.cursor = update.cursor;
     this.modes = update.modes;
+    this.colors = update.colors;
     if (update.title !== null) this.title = update.title;
     this.bells += update.bells;
     this.responses.push(...update.responses);
@@ -315,6 +318,12 @@ export class WorkerCore implements TerminalCore {
 
   kittyKeyboardFlags(): number {
     return this.modes.kittyKeyboardFlags;
+  }
+
+  /** Colors the application pinned with OSC 10, 11 or 12, as of the last update. */
+  getColorOverrides(): TerminalColorOverrides {
+    // A copy: the caller may keep or change it without touching the mirror.
+    return { ...this.colors };
   }
 
   getTitle(): string | null {

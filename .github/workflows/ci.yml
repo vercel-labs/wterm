@@ -41,11 +41,14 @@ jobs:
 
       - name: WASM drift check
         run: |
-          zig build -Doptimize=ReleaseSmall
+          zig build -Doptimize=ReleaseFast
           if ! diff -q zig-out/bin/wterm.wasm packages/@wterm/core/wasm/wterm.wasm > /dev/null 2>&1; then
-            echo "::error::Committed wterm.wasm does not match Zig sources. Rebuild with 'zig build -Doptimize=ReleaseSmall' and commit the updated packages/@wterm/core/wasm/wterm.wasm."
+            echo "::error::Committed wterm.wasm does not match Zig sources. Rebuild with 'zig build -Doptimize=ReleaseFast' and commit the updated packages/@wterm/core/wasm/wterm.wasm."
             exit 1
           fi
+
+      - name: Scalar WASM build
+        run: zig build -Doptimize=ReleaseFast -Dsimd=false
 
       - name: Clean Zig artifacts
         run: rm -rf zig-x86_64-linux-0.16.0 zig.tar.xz zig-out .zig-cache

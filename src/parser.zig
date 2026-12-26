@@ -1,3 +1,5 @@
+const builtin = @import("builtin");
+
 pub const MAX_PARAMS: u8 = 16;
 pub const MAX_INTERMEDIATES: u8 = 2;
 pub const MAX_OSC: u16 = 512;
@@ -400,6 +402,69 @@ pub fn utf8SequenceLength(lead: u8) u8 {
 pub fn utf8Continuations(bytes: []const u8) bool {
     for (bytes) |b| if (b < 0x80 or b > 0xBF) return false;
     return true;
+}
+
+const scan_lanes = 16;
+const ScanVector = @Vector(scan_lanes, u8);
+const lane_mask_all: u16 = (1 << scan_lanes) - 1;
+
+/// Bytes of the leading run of printable ASCII (0x20..0x7E) in `data`. SGR and
+/// other escape introducers exclude 0x1B, so the run stops before them.
+pub fn printableAsciiRun(data: []const u8) usize {
+    var offset: usize = 0;
+    while (offset + scan_lanes <= data.len) : (offset += scan_lanes) {
+        const chunk: ScanVector = data[offset..][0..scan_lanes].*;
+        const at_least_space: u16 = @bitCast(chunk >= @as(ScanVector, @splat(0x20)));
+        const below_delete: u16 = @bitCast(chunk < @as(ScanVector, @splat(0x7F)));
+        const printable = at_least_space & below_delete;
+        if (printable != lane_mask_all) {
+            // Lane 0 sits in the low bit on little endian and the high bit on
+            // big endian, so the first stopping lane is the lowest or highest
+            // set bit of the mask.
+            const stops = ~printable & lane_mask_all;
+            const lane = if (builtin.cpu.arch.endian() == .little) @ctz(stops) else @clz(stops);
+            return offset + lane;
+        }
+    }
+    while (offset < data.len and data[offset] >= 0x20 and data[offset] < 0x7F) : (offset += 1) {}
+    return offset;
+}
+
+test "printable ASCII run stops at the first byte outside the range" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(usize, 0), printableAsciiRun(""));
+    try testing.expectEqual(@as(usize, 5), printableAsciiRun("hello"));
+    try testing.expectEqual(@as(usize, 3), printableAsciiRun("abc\x1b[0m"));
+    try testing.expectEqual(@as(usize, 0), printableAsciiRun("\x07"));
+    try testing.expectEqual(@as(usize, 0), printableAsciiRun("\x7F"));
+    try testing.expectEqual(@as(usize, 0), printableAsciiRun("\u{65E5}"));
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 'x');
+    for (0..buf.len) |stop| {
+        buf[stop] = '\n';
+        try testing.expectEqual(stop, printableAsciiRun(&buf));
+        buf[stop] = 'x';
+    }
+}
+
+test "printable ASCII run covers the vector lanes and the scalar tail" {
+    const testing = @import("std").testing;
+    var buf: [40]u8 = undefined;
+    @memset(&buf, 'x');
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 40 }) |len| {
+        try testing.expectEqual(len, printableAsciiRun(buf[0..len]));
+        if (len == 0) continue;
+        buf[len - 1] = ' ';
+        try testing.expectEqual(len, printableAsciiRun(buf[0..len]));
+        buf[len - 1] = '~';
+        try testing.expectEqual(len, printableAsciiRun(buf[0..len]));
+        buf[len - 1] = 'x';
+    }
+    for (0..40) |stop| {
+        buf[stop] = '\x7F';
+        try testing.expectEqual(stop, printableAsciiRun(&buf));
+        buf[stop] = 'x';
+    }
 }
 
 pub fn decodeUtf8(bytes: []const u8) u21 {

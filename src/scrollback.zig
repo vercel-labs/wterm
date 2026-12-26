@@ -1,3 +1,4 @@
+const std = @import("std");
 const cell_mod = @import("cell.zig");
 const grid_mod = @import("grid.zig");
 const Cell = cell_mod.Cell;
@@ -22,6 +23,13 @@ pub const ScrollbackLine = struct {
     }
 };
 
+/// True when a retained line holds exactly the cells and the marker a push of
+/// `row` would store.
+fn lineMatches(line: *const ScrollbackLine, row: []const Cell, len: u16, wrapped: u8) bool {
+    if (line.len != len or line.wrapped != wrapped) return false;
+    return std.mem.eql(u8, std.mem.sliceAsBytes(line.cells[0..len]), std.mem.sliceAsBytes(row[0..len]));
+}
+
 pub const Scrollback = struct {
     /// Ring slots. Until the ring holds `limit` slots it has not wrapped: lines
     /// fill `lines[0..count]` and `write_pos == count`.
@@ -32,6 +40,9 @@ pub const Scrollback = struct {
     discarded: u32 = 0,
     /// Times the history was cleared; lets a mirror tell a clear from growth.
     clears: u32 = 0,
+    /// Newest pushes, in a row, that hold the same cells as the newest one. It
+    /// reaches `count` only when every retained line holds those cells.
+    run: u32 = 0,
 
     /// Free retained rows when a terminal session is reset.
     pub fn reset(self: *Scrollback) void {
@@ -40,6 +51,7 @@ pub const Scrollback = struct {
         self.write_pos = 0;
         self.discarded = 0;
         self.clears +%= 1;
+        self.run = 0;
     }
 
     /// Change how many lines are kept, keeping the newest ones. Returns false,
@@ -72,6 +84,7 @@ pub const Scrollback = struct {
         if (self.lines.len != 0) grid_mod.allocator.free(self.lines);
         self.lines = lines;
         self.count = kept;
+        self.run = @min(self.run, kept);
         self.write_pos = if (kept == limit and limit != 0) 0 else kept;
         return true;
     }
@@ -87,6 +100,8 @@ pub const Scrollback = struct {
             self.discarded +%= 1;
             return;
         }
+        const same = self.count != 0 and lineMatches(&self.lines[self.slot(0)], row, len, wrapped);
+        self.run = if (same) self.run +| 1 else 1;
         if (self.write_pos == self.lines.len) {
             // Not wrapped yet and out of slots: grow toward the limit.
             const capacity = @min(self.limit, @max(INITIAL_SLOTS, self.count *| 2));
@@ -112,6 +127,31 @@ pub const Scrollback = struct {
         }
     }
 
+    /// Push the same `line` `count` times, as that many pushes would. A full
+    /// ring whose retained lines all hold it keeps its cells, so only the
+    /// counters that follow the history move.
+    pub fn pushRepeat(self: *Scrollback, line: []const Cell, len: u16, wrapped: u8, count: u32) void {
+        if (count == 0) return;
+        if (self.limit == 0) {
+            self.discarded +%= count;
+            return;
+        }
+        if (self.count == self.limit and self.run >= self.count and
+            lineMatches(&self.lines[self.slot(0)], line, len, wrapped))
+        {
+            self.discarded +%= count;
+            return;
+        }
+        var left = count;
+        while (left > 0 and self.count < self.limit) : (left -= 1) self.push(line, len, wrapped);
+        // A full ring turns one slot over per push, and every slot holds the
+        // same cells by the time a whole ring of them is written.
+        const turns = @min(left, self.limit);
+        var turn: u32 = 0;
+        while (turn < turns) : (turn += 1) self.push(line, len, wrapped);
+        self.discarded +%= left - turns;
+    }
+
     /// Remove and return the most recent line, the one `getLine(0)` returns.
     /// A vertical grow pulls rows back out of history into the viewport, so the
     /// store is no longer append-only: offsets shift and any host holding one
@@ -121,6 +161,7 @@ pub const Scrollback = struct {
         const len: u32 = @intCast(self.lines.len);
         self.write_pos = (self.write_pos + len - 1) % len;
         self.count -= 1;
+        self.run = @min(self.run -| 1, self.count);
         return &self.lines[self.write_pos];
     }
 
@@ -202,4 +243,44 @@ test "raising the limit past a full ring keeps growing instead of overwriting" {
     try testing.expectEqual(@as(u32, 300), sb.count);
     for (0..300) |offset|
         try testing.expectEqual(@as(u32, 299) - @as(u32, @intCast(offset)), sb.getLine(@intCast(offset)).?.cells[0].char);
+}
+
+test "repeated pushes keep the counts and the newest lines a push per line keeps" {
+    const row = [_]Cell{ Cell{ .char = 'x' }, Cell{ .char = 'x' } };
+    inline for (.{ 1, 3, 64, 99, 100, 101, 1000, 4096 }) |times| {
+        var repeated: Scrollback = .{ .limit = 100 };
+        defer _ = repeated.setLimit(0);
+        var single: Scrollback = .{ .limit = 100 };
+        defer _ = single.setLimit(0);
+        pushChar(&single, 'q');
+        pushChar(&repeated, 'q');
+        repeated.pushRepeat(&row, 2, 0, times);
+        var i: u32 = 0;
+        while (i < times) : (i += 1) single.push(&row, 2, 0);
+        try testing.expectEqual(single.count, repeated.count);
+        try testing.expectEqual(single.discarded, repeated.discarded);
+        var offset: u32 = 0;
+        while (offset < single.count) : (offset += 1) {
+            const want = single.getLine(offset).?;
+            const got = repeated.getLine(offset).?;
+            try testing.expectEqual(want.len, got.len);
+            for (want.cells[0..want.len], got.cells[0..got.len]) |want_cell, got_cell| {
+                try testing.expectEqual(want_cell.char, got_cell.char);
+            }
+        }
+    }
+}
+
+test "a repeated push mixes with lines that differ" {
+    const row = [_]Cell{Cell{ .char = 'x' }};
+    var sb: Scrollback = .{ .limit = 4 };
+    defer _ = sb.setLimit(0);
+    pushChar(&sb, 'a');
+    sb.pushRepeat(&row, 1, 0, 7);
+    pushChar(&sb, 'b');
+    try testing.expectEqual(@as(u32, 4), sb.count);
+    try testing.expectEqual(@as(u32, 5), sb.discarded);
+    try testing.expectEqual(@as(u32, 'b'), sb.getLine(0).?.cells[0].char);
+    for (1..4) |offset|
+        try testing.expectEqual(@as(u32, 'x'), sb.getLine(@intCast(offset)).?.cells[0].char);
 }
