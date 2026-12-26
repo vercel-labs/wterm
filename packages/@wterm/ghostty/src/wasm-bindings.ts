@@ -167,7 +167,7 @@ export interface GhosttyWasm {
 
 const CELL_BYTES = 16;
 export const CELL_BYTES_V2 = 20;
-const UNDERLINE_STYLES: readonly UnderlineStyle[] = [
+export const UNDERLINE_STYLES: readonly UnderlineStyle[] = [
   "none",
   "single",
   "double",
