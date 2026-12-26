@@ -82,8 +82,7 @@ await term.init();
 
 ## Serving WASM separately
 
-By default the ~49 KB WASM binary is embedded in the package and imported when
-the built-in core is first loaded. Bundlers with code splitting emit it in a
+By default the ~88 KB WASM binary, about 31 KB with gzip, is embedded in the package and imported when the built-in core is first loaded. Bundlers with code splitting emit it in a
 separate JavaScript chunk, so deploy all emitted application assets. Ghostty and
 custom `wasmUrl` loads do not request that chunk. To serve it as a separate static file instead (for caching or CDN), copy it from the package and pass `wasmUrl`:
 
@@ -105,13 +104,40 @@ Serve `Content-Type: application/wasm` to compile during download in supported
 browsers. Other MIME types, unavailable streaming, or streaming failures fall
 back to buffered compilation without fetching the file again.
 
+## WebAssembly SIMD
+
+The bundled `wterm.wasm` is compiled with the WebAssembly SIMD128 feature, which
+shipped in Chrome 91, Firefox 89, Safari 16.4, and Node.js 16. A runtime without
+SIMD128 cannot compile the module, so the built-in core fails to load there.
+
+To support those runtimes, build the core without SIMD and serve that file with
+`wasmUrl`:
+
+```bash
+git clone https://github.com/vercel-labs/wterm
+cd wterm
+zig build -Doptimize=ReleaseFast -Dsimd=false
+cp zig-out/bin/wterm.wasm public/wterm.wasm
+```
+
+```tsx
+<Terminal wasmUrl="/wterm.wasm" />
+```
+
+The scalar build leaves out every `v128` instruction, which trades some parsing
+throughput for reach. The embedded binary in the package is the SIMD128 build, so
+a terminal that omits `wasmUrl` still depends on SIMD128 support.
+
 ## Building the WASM Binary
 
 Requires [Zig](https://ziglang.org/) 0.16.0
 
 ```bash
-zig build -Doptimize=ReleaseSmall
+zig build -Doptimize=ReleaseFast
 ```
+
+Release builds strip debug info and enable the wasm SIMD feature. Add
+`-Dsimd=false` to build a module without `v128` instructions.
 
 The build writes `zig-out/bin/wterm.wasm` and `web/wterm.wasm`. The packages ship
 `packages/@wterm/core/wasm/wterm.wasm`. Copy the build there, then run

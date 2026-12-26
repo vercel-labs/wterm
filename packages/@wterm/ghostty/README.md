@@ -356,7 +356,7 @@ verified behavior and remaining compatibility gaps.
 
 | | Built-in (default) | `@wterm/ghostty` |
 |---|---|---|
-| WASM binary size | ~49 KB | ~580 KB |
+| WASM binary size | ~88 KB | ~580 KB |
 | VT compliance | Basic VT100/VT220/xterm | Comprehensive |
 | Unicode | Single codepoints | Full grapheme clusters |
 | Dependencies | None | None (WASM built from source) |

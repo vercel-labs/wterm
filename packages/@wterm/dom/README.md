@@ -237,6 +237,7 @@ new WTerm(element: HTMLElement, options?: WTermOptions)
 | `scrollToPrompt(-1 \| 1)` | Scroll to the previous/next shell prompt from the viewport top; returns whether scrolling moved |
 | `getSearchState()` | Get query, caseSensitive, count, activeIndex, searching, and limited |
 | `getSelectionText(): string \| null` | Read selected text with terminal line and cell semantics; returns null when unavailable |
+| `hasSelection(): boolean` | Whether a copyable selection exists, including a Select All still scanning |
 | `selectWord({ row, col }): boolean` | Select a word at a retained-buffer cell, including confirmed soft wraps |
 | `selectLine(row): boolean` | Select the complete logical line containing a retained-buffer row |
 | `selectRectangle(start, end): boolean` | Select inclusive column and row bounds, preserving spaces and physical line breaks |
@@ -358,6 +359,8 @@ if (text !== null) {
 
 The method reads the painted text, including while synchronized output holds a newer frame. Filling unmounted history needs a current frame and a selection of at most 1,000 physical rows and 1,048,576 UTF-16 units. It returns `null` for a collapsed or unavailable selection, selections extending outside this terminal, multiple ranges, or a gap it cannot fill. In those cases, Copy keeps the browser's normal behavior. Input-field selections and previously handled copy events are also left to the host. An all-padding selection can return an empty string.
 
+`hasSelection()` reports the state Copy uses. It is `true` for a native selection wholly inside the terminal and for a Select All or rectangular selection, including one whose scan is still running, so it answers before `getSelectionText()` stops returning `null`. It stays `true` after `selectAll()` resolves and returns to `false` when output, input, or `clearSelection()` drops the selection. A host that decides keys before WTerm does can check it to learn whether Escape will clear a selection rather than reach the application.
+
 With Ghostty's current WASM binary, WTerm tracks both selection edges through output scrolling and resize/reflow and restores the native highlight, including backward selections. If selected text changes, an edge is discarded, or the application resets or switches screens, the selection clears. The copied text stays tied to what was selected. Resize reports applied dimensions immediately and rebuilds the DOM on the next paint frame.
 
 Preservation covers native selections of at most 1,000 physical rows and 1,048,576 UTF-16 units. Reflow beyond the row limit clears a tracked selection. Larger selections, cores without `trackPosition`, and new selections made while an older frame awaits rendering retain native browser behavior and may change or clear on rendering. Select after the current frame has painted for tracked preservation. Native selection begins in mounted text. The method is available through the underlying WTerm instance in every framework binding.
@@ -406,7 +409,7 @@ term.clearSelection();
 
 `selectAll(): Promise<boolean>` captures the complete buffer in cancellable batches after painting. It resolves `true` when ready, or `false` if unavailable, cancelled, or too large. It uses the same line/cell semantics as native Copy and includes blank screen rows. Only the active screen and its retained history are included; discarded history and the inactive screen are excluded. Virtual highlights do not mount extra rows or create a browser DOM selection. Set `--term-selection-bg` to customize their color. These methods are available through the underlying WTerm instance in every framework binding.
 
-Select All retains at most 16,777,216 UTF-16 units. It never exposes or copies a truncated prefix. While preparing, `getSelectionText()` returns `null` and Copy is withheld; wait until “Selecting terminal text…” disappears before copying. A visible status reports cancellation during capture or failure. Selection remains intact while scrolling. Any `write` or `resize`, new input, pointer selection, focus outside the terminal, replacement selection, or destruction clears it. Route core mutations through WTerm. `clearSelection()` also clears a native selection wholly inside this terminal, leaving selections elsewhere untouched.
+Select All retains at most 16,777,216 UTF-16 units. It never exposes or copies a truncated prefix. While preparing, `getSelectionText()` returns `null` and Copy is withheld; `hasSelection()` is already `true`. Wait until “Selecting terminal text…” disappears before copying. A visible status reports cancellation during capture or failure. Selection remains intact while scrolling. Any `write` or `resize`, new input, pointer selection, focus outside the terminal, replacement selection, or destruction clears it. Route core mutations through WTerm. `clearSelection()` also clears a native selection wholly inside this terminal, leaving selections elsewhere untouched.
 
 ### Terminal search
 
@@ -507,18 +510,20 @@ In the DOM renderer, `--term-block-bg` sets the background of the part a block e
 
 Text drawn in the default background color, such as inverse cells and the text under a focused block cursor, keeps `--term-bg`.
 
-Ghostty applications can set the default foreground, background, and cursor
-colors with OSC `10`, `11`, and `12`. OSC `110`, `111`, and `112` reset the
-corresponding color to the current CSS theme, including theme changes made
-while an override was active. Explicit SGR cell colors are unaffected. Inverse
-cells swap the actual foreground/background, including default colors, in both
-cores.
+Applications can set the default foreground, background, and cursor colors
+with OSC `10`, `11`, and `12`, in both cores. The background reaches the
+container's padding and the cells that keep it, so a full-screen application
+draws no frame in the CSS theme color around its own. OSC `110`, `111`, and
+`112` reset the corresponding color to the current CSS theme, including theme
+changes made while an override was active. Explicit SGR cell colors are
+unaffected. Inverse cells swap the actual foreground/background, including
+default colors, in both cores.
 
 Application overrides are separate from `--term-fg`, `--term-bg`, and
 `--term-cursor`; the renderer never overwrites these host theme properties.
 Updates follow normal rendering, including synchronized output and paused
-panes. Destroying the terminal removes its overrides. The built-in core and
-older Ghostty WASM binaries retain CSS theme defaults.
+panes. Destroying the terminal removes its overrides. Older Ghostty WASM
+binaries retain CSS theme defaults.
 
 For direct `Renderer` use, pass `{ colorHost: element }` if the themed host
 differs from the grid container. Otherwise overrides apply to the supplied

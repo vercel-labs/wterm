@@ -2,6 +2,7 @@ import type {
   CellData,
   CursorState,
   MouseEncoding,
+  TerminalColorOverrides,
   TerminalResourceState,
   TerminalThemeColors,
   ThemeColorsOptions,
@@ -46,6 +47,8 @@ export interface CoreUpdate {
   modes: CoreModes;
   /** A changed title, or null when it did not change. */
   title: string | null;
+  /** Colors the application pinned with OSC 10, 11 or 12. */
+  colors: TerminalColorOverrides;
   bells: number;
   responses: string[];
   resources: TerminalResourceState;

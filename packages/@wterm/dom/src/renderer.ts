@@ -10,6 +10,7 @@ import { GpuGrid, type GpuCursor, type GpuPalette } from "./gpu-renderer.js";
 import {
   getSelectionText,
   offsetAtCell,
+  ownsNativeSelection,
   textPoint,
   type RenderedRowText,
 } from "./selection.js";
@@ -38,6 +39,10 @@ const FLAG_REVERSE = 0x20;
 const FLAG_INVISIBLE = 0x40;
 const FLAG_STRIKETHROUGH = 0x80;
 const DEFAULT_SCROLLBACK_OVERSCAN_ROWS = 10;
+// Ceiling on the history mounted ahead of a large scroll step. The overscan
+// alone is sized for smooth scrolling, so a native thumb drag or a fast wheel
+// step outruns it before the window can be remounted.
+const MAX_SCROLLBACK_LEAD_ROWS = 32;
 
 export interface RenderViewport {
   scrollTop: number;
@@ -438,6 +443,12 @@ export class Renderer {
   private _scrollbackRowEls: HTMLDivElement[] = [];
   private _scrollbackKeys: number[] = [];
   private _scrollbackRowHeight = 0;
+  /** Viewport scrollTop of the last history sync, for the scroll step. */
+  private _scrollbackScrollTop: number | null = null;
+  /** Direction of the last scroll step: -1 toward history, 1 toward live. */
+  private _scrollbackScrollDirection: -1 | 0 | 1 = 0;
+  /** History lead mounted for the last large scroll step. */
+  private _scrollbackLead = 0;
   private _scrollbackGapSpacers: HTMLDivElement[] = [];
   private _renderedScrollbackCount = -1;
   private _renderedDiscardedCount = -1;
@@ -480,6 +491,7 @@ export class Renderer {
   private cellEnabled = false;
   private cellSuspended = false;
   private cellRowHeight = 0;
+  private cellRowEdges: Uint32Array | null = null;
   private cellCharWidth = 0;
 
   get hasImageFlow(): boolean {
@@ -523,10 +535,14 @@ export class Renderer {
     this._scrollbackRowEls = [];
     this._scrollbackKeys = [];
     this._scrollbackGapSpacers = [];
+    this._scrollbackScrollTop = null;
+    this._scrollbackScrollDirection = 0;
+    this._scrollbackLead = 0;
     this._renderedScrollbackCount = -1;
     this._renderedDiscardedCount = -1;
     this.cellEnabled = false;
     this.cellRowHeight = 0;
+    this.cellRowEdges = null;
     this.cellCharWidth = 0;
     this.releaseCellImage();
 
@@ -560,15 +576,19 @@ export class Renderer {
   }
 
   /**
-   * Sizes the live-row color canvas to the grid and rounds column edges to
-   * whole CSS pixels. A row holding a block the canvas cannot paint is drawn
-   * in DOM cells instead, where the browser snaps every edge itself.
+   * Sizes the live-row color canvas to the grid and rounds every row and
+   * column edge to a whole CSS pixel. A fractional row height still has a
+   * canvas: each band covers the rows its edges round to, so a zoom that makes
+   * the row taller or shorter than whole pixels keeps backgrounds off the DOM
+   * cells, where they would paint over a wider glyph's overhang. A row holding
+   * a block the canvas cannot paint is drawn in DOM cells instead, where the
+   * browser snaps every edge itself.
    */
   private syncCellCanvas(viewport?: RenderViewport): boolean {
     const rowHeight = viewport?.rowHeight ?? 0;
     const charWidth = viewport?.charWidth ?? 0;
     const enabled =
-      Number.isInteger(rowHeight) &&
+      Number.isFinite(rowHeight) &&
       rowHeight > 0 &&
       Number.isFinite(charWidth) &&
       charWidth > 0 &&
@@ -590,11 +610,17 @@ export class Renderer {
     const edges = new Int32Array(this.cols + 1);
     for (let col = 0; col <= this.cols; col++)
       edges[col] = Math.round(col * charWidth);
+    const rowEdges = new Uint32Array(this.rows + 1);
+    for (let row = 0; row <= this.rows; row++)
+      rowEdges[row] = Math.round(row * rowHeight);
+    // A grid shorter than one pixel still needs a bitmap to paint into.
+    rowEdges[this.rows] = Math.max(rowEdges[this.rows], 1);
     this.releaseCellImage();
     this.cellEnabled = true;
     this.cellRowHeight = rowHeight;
     this.cellCharWidth = charWidth;
     this.cellEdges = edges;
+    this.cellRowEdges = rowEdges;
     this.cellTop = new Uint32Array(this.cols);
     this.cellBottom = new Uint32Array(this.cols);
     return true;
@@ -615,7 +641,7 @@ export class Renderer {
     if (this.cellImage) return true;
     if (!this.cellContext) return false;
     const width = Math.max(1, this.cellEdges![this.cols]);
-    const height = this.rows * this.cellRowHeight;
+    const height = this.cellRowEdges![this.rows];
     this.cellCanvas.width = width;
     this.cellCanvas.height = height;
     this.cellCanvas.style.width = `${width}px`;
@@ -633,8 +659,16 @@ export class Renderer {
     const pixels = this.cellPixels!;
     const image = this.cellImage!;
     const width = image.width;
-    const height = this.cellRowHeight;
-    const band = rowIndex * height * width;
+    const rowEdges = this.cellRowEdges!;
+    const bandTop = rowEdges[rowIndex];
+    const height = rowEdges[rowIndex + 1] - bandTop;
+    // Rows below half a pixel round into their neighbour's band: paint nothing
+    // rather than the next row's pixels.
+    if (height <= 0) {
+      this.cellBandUsed[rowIndex] = false;
+      return;
+    }
+    const band = bandTop * width;
     if (!used) {
       pixels.fill(0, band, band + height * width);
     } else {
@@ -658,15 +692,7 @@ export class Renderer {
       }
     }
     this.cellBandUsed[rowIndex] = used;
-    this.cellContext!.putImageData(
-      image,
-      0,
-      0,
-      0,
-      rowIndex * height,
-      width,
-      height,
-    );
+    this.cellContext!.putImageData(image, 0, 0, 0, bandTop, width, height);
   }
 
   /**
@@ -1158,6 +1184,41 @@ export class Renderer {
       metadata && lineLen <= this.cols ? { ...metadata } : null;
   }
 
+  /** Largest history lead mounted past the viewport for one scroll step. */
+  private _scrollbackLeadCap(visibleRows: number): number {
+    return Math.min(visibleRows, MAX_SCROLLBACK_LEAD_ROWS);
+  }
+
+  /**
+   * History rows to mount ahead of the travel for the scroll step since the
+   * last sync. Steps within the overscan stay covered by scrolling normally;
+   * a larger step is the one that outruns the mounted window.
+   */
+  private _scrollbackLeadRows(
+    scrollTop: number,
+    rowHeight: number,
+    visibleRows: number,
+    overscan: number,
+  ): number {
+    const previous = this._scrollbackScrollTop;
+    this._scrollbackScrollTop = scrollTop;
+    if (previous === null) return 0;
+    const step = (scrollTop - previous) / rowHeight;
+    // A sync that does not move the viewport keeps the lead it mounted, so a
+    // repaint at the same position (an OSC palette change, say) reuses the same
+    // rows instead of dropping the lead and remounting the window.
+    if (Math.abs(step) < 1) return this._scrollbackLead;
+    this._scrollbackScrollDirection = step < 0 ? -1 : 1;
+    this._scrollbackLead =
+      Math.abs(step) <= overscan
+        ? 0
+        : Math.min(
+            Math.floor(Math.abs(step)),
+            this._scrollbackLeadCap(visibleRows),
+          );
+    return this._scrollbackLead;
+  }
+
   private syncScrollback(core: TerminalCore, viewport?: RenderViewport): void {
     const scrollbackCount = core.getScrollbackCount();
     const rowHeight = viewport?.rowHeight ?? 0;
@@ -1175,13 +1236,28 @@ export class Renderer {
     const visibleRows = virtual
       ? Math.ceil(viewportHeight / rowHeight)
       : scrollbackCount;
+    // A native thumb drag or a fast wheel step moves the viewport on the
+    // compositor, which can paint the new position before this window is
+    // remounted, exposing the spacer as a blank band where history should be.
+    // Remember the step and mount that much history ahead of the travel, so the
+    // next step of the same gesture already has rows under it.
+    const lead = virtual
+      ? this._scrollbackLeadRows(
+          viewport.scrollTop,
+          rowHeight,
+          visibleRows,
+          overscan,
+        )
+      : 0;
+    const head = overscan + (this._scrollbackScrollDirection < 0 ? lead : 0);
+    const tail = overscan + (this._scrollbackScrollDirection > 0 ? lead : 0);
     const start = virtual
-      ? Math.max(0, Math.min(scrollbackCount, firstVisible - overscan))
+      ? Math.max(0, Math.min(scrollbackCount, firstVisible - head))
       : 0;
     const end = virtual
       ? Math.max(
           start,
-          Math.min(scrollbackCount, firstVisible + visibleRows + overscan),
+          Math.min(scrollbackCount, firstVisible + visibleRows + tail),
         )
       : scrollbackCount;
     const selection = selectionMayExist(this.container.ownerDocument)
@@ -1214,7 +1290,8 @@ export class Renderer {
       !viewport?.selectedRows &&
       rowHeight === this._scrollbackRowHeight &&
       this._scrollbackKeys.length === last - first &&
-      this._scrollbackKeys.length <= visibleRows + 2 * overscan &&
+      this._scrollbackKeys.length <=
+        visibleRows + 2 * overscan + this._scrollbackLeadCap(visibleRows) &&
       first <= Math.max(0, Math.min(scrollbackCount, firstVisible - margin)) &&
       last >= Math.min(scrollbackCount, firstVisible + visibleRows + margin)
     )
@@ -1387,13 +1464,33 @@ export class Renderer {
 
     if (this.cellPixels && this.cellBandUsed.some(Boolean)) {
       const pixels = this.cellPixels.slice();
-      const bandSize = this.cellImage!.width * this.cellRowHeight;
+      const rowEdges = this.cellRowEdges!;
+      const stride = this.cellImage!.width;
       for (let row = 0; row < this.rows; row++) {
-        const start = sources[row] * bandSize;
-        this.cellPixels.set(
-          pixels.subarray(start, start + bandSize),
-          row * bandSize,
-        );
+        const source = sources[row];
+        // Rounded row edges give a fractional row height bands of different
+        // pixel heights, so each band moves at its own offset, scaled line for
+        // line and never read past its source.
+        const sourceStart = rowEdges[source] * stride;
+        const sourceLines = rowEdges[source + 1] - rowEdges[source];
+        const start = rowEdges[row] * stride;
+        const end = rowEdges[row + 1] * stride;
+        const lines = rowEdges[row + 1] - rowEdges[row];
+        this.cellPixels.fill(0, start, end);
+        if (!sourceLines) continue;
+        for (let line = 0; line < lines; line++) {
+          const sourceLine = Math.min(
+            sourceLines - 1,
+            Math.round((line * sourceLines) / lines),
+          );
+          this.cellPixels.set(
+            pixels.subarray(
+              sourceStart + sourceLine * stride,
+              sourceStart + (sourceLine + 1) * stride,
+            ),
+            start + line * stride,
+          );
+        }
       }
       this.cellContext!.putImageData(this.cellImage!, 0, 0);
     }
@@ -1528,6 +1625,12 @@ export class Renderer {
         element: this.rowEls[i],
       };
     }
+  }
+
+  /** Whether the browser selection is non-collapsed and wholly inside this terminal. */
+  hasNativeSelection(): boolean {
+    const terminal = this.container.parentElement;
+    return terminal !== null && ownsNativeSelection(terminal);
   }
 
   /** Plain text for the native selection, or null when this terminal does not own it. */

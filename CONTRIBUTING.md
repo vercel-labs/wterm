@@ -33,13 +33,15 @@ pnpm build
 ### Built-in core WASM
 
 ```bash
-zig build -Doptimize=ReleaseSmall
+zig build -Doptimize=ReleaseFast
 ```
 
-The release build writes `zig-out/bin/wterm.wasm` and `web/wterm.wasm`. The
-packages ship `packages/@wterm/core/wasm/wterm.wasm`, and CI fails if that file
-does not match a release build of the Zig sources. Copy the new binary there,
-run `pnpm --filter @wterm/core build` to regenerate the embedded copy in
+Release builds strip debug info and enable wasm SIMD, which is what the shipped
+binary uses; pass `-Dsimd=false` to build without `v128` instructions. The build
+writes `zig-out/bin/wterm.wasm` and `web/wterm.wasm`. The packages ship
+`packages/@wterm/core/wasm/wterm.wasm`, and CI fails if that file does not match
+a release build of the Zig sources. Copy the new binary there, run
+`pnpm --filter @wterm/core build` to regenerate the embedded copy in
 `src/wasm-inline.ts`, and commit the binary with any change under `src/`.
 
 `src/unicode_width_table.zig` holds the East Asian Width ranges the core uses to

@@ -15,6 +15,7 @@ import type {
   TrackedTerminalPosition,
 } from "@wterm/core";
 import {
+  type AfterChunk,
   type GhosttyWasm,
   loadGhosttyWasm,
   UNDERLINE_STYLES,
@@ -197,6 +198,9 @@ export class GhosttyCore implements TerminalCore {
   private _viewportBufSize = 0;
   private _viewportView: DataView | null = null;
   private _viewportStale = true;
+  // Set whenever the grid may have changed size (writes, init, resize) and
+  // cleared once the size has been read back from the render state.
+  private _gridSizeStale = true;
   private _cols = 0;
   private _rows = 0;
   private readonly _textDecoder = new TextDecoder();
@@ -221,7 +225,8 @@ export class GhosttyCore implements TerminalCore {
   private _scrollbackBufPtr = 0;
   private _scrollbackBufSize = 0;
   private _scrollbackView: DataView | null = null;
-  private _scrollbackOffset = -1;
+  // Offset of the history row in the buffer; null when none is cached.
+  private _scrollbackCachedOffset: number | null = null;
   private _scrollbackLen = 0;
   private _graphemeBufPtr = 0;
   private _graphemeBufSize = GRAPHEME_BUFFER_BYTES;
@@ -232,6 +237,9 @@ export class GhosttyCore implements TerminalCore {
   private _graphicsState: TerminalGraphicsState | null = null;
   private _disposed = false;
   private _positionOwner = {};
+  // Bumped by init() and dispose(), so a write in progress can tell that the
+  // terminal it targets was replaced or freed by one of its callbacks.
+  private _termGeneration = 0;
 
   private constructor(wasm: GhosttyWasm, options: GhosttyOptions) {
     this.wasm = wasm;
@@ -274,6 +282,7 @@ export class GhosttyCore implements TerminalCore {
 
   init(cols: number, rows: number): void {
     if (this._disposed) return;
+    this._termGeneration++;
     if (this.termPtr !== 0) this._deinitTerminal();
     this._cols = cols;
     this._rows = rows;
@@ -296,13 +305,13 @@ export class GhosttyCore implements TerminalCore {
     if (this._graphemeBufPtr !== 0)
       freeBuffer(this.wasm, this._graphemeBufPtr, this._graphemeBufSize);
     this._graphemeBufPtr = allocBuffer(this.wasm, GRAPHEME_BUFFER_BYTES);
+    this._graphemeBufSize = this._graphemeBufPtr ? GRAPHEME_BUFFER_BYTES : 0;
     if (this._hyperlinkBufPtr !== 0) {
       freeBuffer(this.wasm, this._hyperlinkBufPtr, this._hyperlinkBufSize);
     }
-    this._hyperlinkBufSize = HYPERLINK_BUFFER_BYTES;
     this._hyperlinkBufPtr = allocBuffer(this.wasm, HYPERLINK_BUFFER_BYTES);
-    this._allocViewportBuffer();
-    this._resetRowTracking();
+    this._hyperlinkBufSize = this._hyperlinkBufPtr ? HYPERLINK_BUFFER_BYTES : 0;
+    this._allocGridBuffers();
     this._invalidate();
   }
 
@@ -311,8 +320,7 @@ export class GhosttyCore implements TerminalCore {
     this._cols = cols;
     this._rows = rows;
     this.wasm.exports.resize(this.termPtr, cols, rows);
-    this._allocViewportBuffer();
-    this._resetRowTracking();
+    this._allocGridBuffers();
     this._invalidate();
   }
 
@@ -333,14 +341,43 @@ export class GhosttyCore implements TerminalCore {
 
   writeString(str: string, afterChunk?: () => void): void {
     if (this._disposed || this.termPtr === 0) return;
-    wasmWriteString(this.wasm, this.termPtr, str, afterChunk);
-    this._invalidate();
+    const termPtr = this.termPtr;
+    this._write(afterChunk, (onChunk) =>
+      wasmWriteString(this.wasm, termPtr, str, onChunk),
+    );
   }
 
   writeRaw(data: Uint8Array, afterChunk?: () => void): void {
     if (this._disposed || this.termPtr === 0) return;
-    wasmWriteBytes(this.wasm, this.termPtr, data, afterChunk);
-    this._invalidate();
+    const termPtr = this.termPtr;
+    this._write(afterChunk, (onChunk) =>
+      wasmWriteBytes(this.wasm, termPtr, data, onChunk),
+    );
+  }
+
+  /**
+   * Run a chunked write. Each chunk can change the screen or the grid size,
+   * so the caches are invalidated before afterChunk reads them and again
+   * when the write ends, even if a callback throws. A callback that calls
+   * init() or dispose() stops the write before the next chunk.
+   */
+  private _write(
+    afterChunk: (() => void) | undefined,
+    write: (onChunk: AfterChunk | undefined) => void,
+  ): void {
+    const generation = this._termGeneration;
+    const onChunk =
+      afterChunk &&
+      (() => {
+        this._invalidate();
+        afterChunk();
+        return generation === this._termGeneration;
+      });
+    try {
+      write(onChunk);
+    } finally {
+      this._invalidate();
+    }
   }
 
   // -- Grid --
@@ -388,15 +425,13 @@ export class GhosttyCore implements TerminalCore {
   }
 
   getRowId(row: number): number | null {
-    if (!this._isValidRow(row)) return null;
-    this._ensureViewport();
+    if (!this._ensureValidRow(row)) return null;
     this._ensureRowTracking();
     return this._currentRowIds[row] || null;
   }
 
   isRowContentDirty(row: number): boolean {
-    if (!this._isValidRow(row)) return false;
-    this._ensureViewport();
+    if (!this._ensureValidRow(row)) return false;
     this._ensureRowTracking();
     return this._currentRowContentDirty[row] !== 0;
   }
@@ -405,12 +440,15 @@ export class GhosttyCore implements TerminalCore {
     if (
       this._disposed ||
       this.termPtr === 0 ||
-      !(row >= 0 && row < this._rows && col >= 0 && col < this._cols)
+      !Number.isInteger(row) ||
+      !Number.isInteger(col) ||
+      row < 0 ||
+      col < 0
     )
       return BLANK_CELL;
     this._ensureViewport();
     const view = this._viewportView;
-    if (!view) return BLANK_CELL;
+    if (!view || row >= this._rows || col >= this._cols) return BLANK_CELL;
 
     const byteOffset = (row * this._cols + col) * this._cellBytes;
     if (byteOffset + this._cellBytes > this._viewportBufSize) return BLANK_CELL;
@@ -419,8 +457,7 @@ export class GhosttyCore implements TerminalCore {
   }
 
   isDirtyRow(row: number): boolean {
-    if (!this._isValidRow(row)) return false;
-    this._ensureViewport();
+    if (!this._ensureValidRow(row)) return false;
     return (this.wasm.exports.is_dirty_row?.(this.termPtr, row) ?? 0) !== 0;
   }
 
@@ -433,10 +470,12 @@ export class GhosttyCore implements TerminalCore {
   }
 
   getCols(): number {
+    this._syncGridSizeIfStale();
     return this._cols;
   }
 
   getRows(): number {
+    this._syncGridSizeIfStale();
     return this._rows;
   }
 
@@ -697,6 +736,7 @@ export class GhosttyCore implements TerminalCore {
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+    this._termGeneration++;
     this._deinitTerminal();
     this._cols = 0;
     this._rows = 0;
@@ -729,7 +769,7 @@ export class GhosttyCore implements TerminalCore {
         0;
     this._viewportBufSize = this._scrollbackBufSize = this._graphicsBufSize = 0;
     this._viewportView = this._scrollbackView = null;
-    this._scrollbackOffset = -1;
+    this._scrollbackCachedOffset = null;
     this._scrollbackLen = 0;
     this._viewportStale = true;
     this._graphicsState = null;
@@ -841,7 +881,8 @@ export class GhosttyCore implements TerminalCore {
   }
 
   getScrollbackCell(offset: number, col: number): CellData {
-    if (this._disposed || this.termPtr === 0 || !(col >= 0)) return BLANK_CELL;
+    if (this._disposed || this.termPtr === 0) return BLANK_CELL;
+    if (!Number.isInteger(col) || col < 0) return BLANK_CELL;
     const len = this._ensureScrollbackLine(offset);
     const view = this._scrollbackView;
     if (!view || col >= len) return BLANK_CELL;
@@ -929,6 +970,7 @@ export class GhosttyCore implements TerminalCore {
     if (!this.termPtr || !apply) return;
     const bytes = values.length * 4;
     const ptr = allocBuffer(this.wasm, bytes);
+    if (ptr === 0) return;
     try {
       const view = new DataView(this.wasm.exports.memory.buffer, ptr, bytes);
       values.forEach((value, index) => view.setUint32(index * 4, value, true));
@@ -940,14 +982,16 @@ export class GhosttyCore implements TerminalCore {
     }
   }
 
-  private _isValidRow(row: number): boolean {
-    return (
-      !this._disposed &&
-      this.termPtr !== 0 &&
-      Number.isInteger(row) &&
-      row >= 0 &&
-      row < this._rows
-    );
+  private _ensureValidRow(row: number): boolean {
+    if (
+      this._disposed ||
+      this.termPtr === 0 ||
+      !Number.isInteger(row) ||
+      row < 0
+    )
+      return false;
+    this._ensureViewport();
+    return row < this._rows;
   }
 
   private _decodeCell(
@@ -1243,6 +1287,7 @@ export class GhosttyCore implements TerminalCore {
 
     if (
       this._viewportBufPtr === 0 ||
+      this._viewportStale ||
       !this._baselineValid ||
       this._baselineAltScreen !== altScreen
     ) {
@@ -1296,7 +1341,13 @@ export class GhosttyCore implements TerminalCore {
   private _commitRowBaseline(): void {
     const rows = this._rows;
     const cols = this._cols;
-    if (rows <= 0 || cols <= 0 || this._viewportBufPtr === 0) return;
+    if (
+      rows <= 0 ||
+      cols <= 0 ||
+      this._viewportBufPtr === 0 ||
+      this._viewportStale
+    )
+      return;
     if (!this._baselineDirty) return;
 
     const rowBytes = cols * this._cellBytes;
@@ -1327,9 +1378,10 @@ export class GhosttyCore implements TerminalCore {
 
   private _invalidate(): void {
     this._viewportStale = true;
+    this._gridSizeStale = true;
     this._rowTrackingStale = true;
     this._baselineDirty = true;
-    this._scrollbackOffset = -1;
+    this._scrollbackCachedOffset = null;
     // Graphics state is an O(records) snapshot. Mark it stale here and let
     // the renderer/resource inspector request it when it is actually needed.
     this._graphicsState = null;
@@ -1351,8 +1403,8 @@ export class GhosttyCore implements TerminalCore {
     if (this._graphemeBufPtr !== 0) {
       freeBuffer(this.wasm, this._graphemeBufPtr, this._graphemeBufSize);
     }
-    this._graphemeBufSize = required;
     this._graphemeBufPtr = allocBuffer(this.wasm, required);
+    this._graphemeBufSize = this._graphemeBufPtr ? required : 0;
   }
 
   private _ensureHyperlinkBuffer(required: number): void {
@@ -1360,8 +1412,8 @@ export class GhosttyCore implements TerminalCore {
     if (this._hyperlinkBufPtr !== 0) {
       freeBuffer(this.wasm, this._hyperlinkBufPtr, this._hyperlinkBufSize);
     }
-    this._hyperlinkBufSize = required;
     this._hyperlinkBufPtr = allocBuffer(this.wasm, required);
+    this._hyperlinkBufSize = this._hyperlinkBufPtr ? required : 0;
   }
 
   private _readRawHyperlink(
@@ -1473,22 +1525,32 @@ export class GhosttyCore implements TerminalCore {
     return this._decodeGrapheme(len);
   }
 
+  private _allocGridBuffers(): void {
+    this._allocViewportBuffer();
+    this._allocScrollbackBuffer();
+    this._resetRowTracking();
+  }
+
   private _allocViewportBuffer(): void {
     if (this._viewportBufPtr !== 0) {
       freeBuffer(this.wasm, this._viewportBufPtr, this._viewportBufSize);
     }
-    this._viewportBufSize = this._cols * this._rows * this._cellBytes;
-    this._viewportBufPtr = allocBuffer(this.wasm, this._viewportBufSize);
+    const size = this._cols * this._rows * this._cellBytes;
+    this._viewportBufPtr = allocBuffer(this.wasm, size);
+    this._viewportBufSize = this._viewportBufPtr ? size : 0;
     this._viewportView = null;
     this._viewportStale = true;
+  }
 
+  private _allocScrollbackBuffer(): void {
     if (this._scrollbackBufPtr !== 0) {
       freeBuffer(this.wasm, this._scrollbackBufPtr, this._scrollbackBufSize);
     }
-    this._scrollbackBufSize = this._cols * this._cellBytes;
-    this._scrollbackBufPtr = allocBuffer(this.wasm, this._scrollbackBufSize);
+    const size = this._cols * this._cellBytes;
+    this._scrollbackBufPtr = allocBuffer(this.wasm, size);
+    this._scrollbackBufSize = this._scrollbackBufPtr ? size : 0;
     this._scrollbackView = null;
-    this._scrollbackOffset = -1;
+    this._scrollbackCachedOffset = null;
   }
 
   /**
@@ -1497,9 +1559,16 @@ export class GhosttyCore implements TerminalCore {
    * by column, so without this each cell would cost a page-list walk.
    */
   private _ensureScrollbackLine(offset: number): number {
+    if (!Number.isInteger(offset) || offset < 0 || offset > MAX_WASM_U32)
+      return 0;
+    // The row buffer is sized from the grid width, so apply any pending
+    // terminal-initiated resize before reading history into it.
+    this._syncGridSizeIfStale();
+    // Retry an allocation that failed earlier instead of staying empty.
+    if (this._scrollbackBufPtr === 0) this._allocScrollbackBuffer();
     if (this._scrollbackBufPtr === 0) return 0;
 
-    if (this._scrollbackOffset !== offset) {
+    if (this._scrollbackCachedOffset !== offset) {
       const read =
         this._cellBytes === CELL_BYTES_V2
           ? this.wasm.exports.get_scrollback_line_v2!
@@ -1508,9 +1577,9 @@ export class GhosttyCore implements TerminalCore {
         this.termPtr,
         offset,
         this._scrollbackBufPtr,
-        this._cols,
+        this._scrollbackBufSize / this._cellBytes,
       );
-      this._scrollbackOffset = offset;
+      this._scrollbackCachedOffset = offset;
     }
 
     // Growing WASM memory detaches the view, and a cached row outlives any
@@ -1525,17 +1594,47 @@ export class GhosttyCore implements TerminalCore {
     return this._scrollbackLen;
   }
 
+  private _syncGridSizeIfStale(): void {
+    if (!this._disposed && this.termPtr !== 0 && this._gridSizeStale)
+      this._ensureViewport();
+  }
+
+  /**
+   * Adopt the grid size of the render state. Escape sequences such as
+   * DECCOLM (CSI ? 3 h/l) and XTRESTORE of mode 3 resize the terminal inside
+   * WASM without a resize() call, and get_viewport writes rows * cols cells
+   * of that size, so the buffers must follow it before the read. Returns
+   * whether the viewport buffer is ready for that read.
+   */
+  private _syncGridSize(): boolean {
+    const cols = this.wasm.exports.get_cols(this.termPtr);
+    const rows = this.wasm.exports.get_rows(this.termPtr);
+    if (!(cols > 0 && rows > 0)) return false;
+    if (cols !== this._cols || rows !== this._rows) {
+      this._cols = cols;
+      this._rows = rows;
+      this._allocGridBuffers();
+    } else if (this._viewportBufPtr === 0) {
+      // Retry an allocation that failed earlier instead of staying blank.
+      this._allocViewportBuffer();
+    }
+    return this._viewportBufPtr !== 0;
+  }
+
   private _ensureViewport(): void {
     if (this._viewportStale) {
+      // The update may grow memory or resize the grid; rebuild the view after.
+      this._viewportView = null;
       this.wasm.exports.update(this.termPtr);
+      // Without a grid size or a buffer, stay stale so the next read retries.
+      if (!this._syncGridSize()) return;
       const read =
         this._cellBytes === CELL_BYTES_V2
           ? this.wasm.exports.get_viewport_v2!
           : this.wasm.exports.get_viewport;
       read(this.termPtr, this._viewportBufPtr);
       this._viewportStale = false;
-      // The update may have grown memory; rebuild over the current buffer.
-      this._viewportView = null;
+      this._gridSizeStale = false;
     }
     // Reading memory.buffer for every cell is costly. Memory growth detaches
     // the old buffer, and a detached view throws on byteLength.

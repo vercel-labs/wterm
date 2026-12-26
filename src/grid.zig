@@ -329,6 +329,24 @@ pub const Grid = struct {
         }
     }
 
+    /// Advance live row identities for `count` skipped upward scrolls whose
+    /// visible cells already match the settled state of `[top, bottom)`.
+    pub fn advanceScrollRowIds(self: *Grid, top: u16, bottom: u16, count: u32) void {
+        if (count == 0 or top >= bottom) return;
+        const height: u32 = bottom - top;
+        const n: u16 = if (count >= height) bottom - top else @intCast(count);
+        if (n < bottom - top) {
+            std.mem.copyForwards(u32, self.row_ids[top .. bottom - n], self.row_ids[top + n .. bottom]);
+        }
+        var d: u16 = top;
+        while (d < bottom - n) : (d += 1) self.dirty[d] = 1;
+        var r: u16 = bottom - n;
+        while (r < bottom) : (r += 1) {
+            self.row_ids[r] = freshRowId();
+            self.dirty[r] = 1;
+        }
+    }
+
     /// Move the visible window back to physical row 0 so `cells.ptr` addresses
     /// logical row 0, the layout the host reads.
     pub fn normalize(self: *Grid) void {

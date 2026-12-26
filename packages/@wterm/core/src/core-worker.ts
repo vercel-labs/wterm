@@ -115,6 +115,7 @@ function buildUpdate(b: WasmBridge): {
       kittyKeyboardFlags: b.kittyKeyboardFlags(),
     },
     title: b.getTitle(),
+    colors: b.getColorOverrides?.() ?? {},
     bells: b.getBellCount(),
     responses,
     resources: b.getResourceState(),

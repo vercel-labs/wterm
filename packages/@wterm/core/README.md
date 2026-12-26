@@ -22,7 +22,7 @@ npm install @wterm/core
 
 ## Pluggable Cores
 
-`@wterm/core` defines a `TerminalCore` interface that any terminal emulation backend can implement. The built-in `WasmBridge` implements it using wterm's lightweight Zig WASM binary (~49 KB). For additional protocols and proper grapheme handling, use [`@wterm/ghostty`](https://www.npmjs.com/package/@wterm/ghostty), which implements the same interface using libghostty.
+`@wterm/core` defines a `TerminalCore` interface that any terminal emulation backend can implement. The built-in `WasmBridge` implements it using wterm's lightweight Zig WASM binary (~88 KB). For additional protocols and proper grapheme handling, use [`@wterm/ghostty`](https://www.npmjs.com/package/@wterm/ghostty), which implements the same interface using libghostty.
 
 ```ts
 import { WTerm } from "@wterm/dom";
@@ -101,6 +101,18 @@ splitting emit the embedded binary in a separate JavaScript chunk; Ghostty and
 custom-URL loads do not request it. Deploy that chunk with your other application
 assets. No separate WASM file setup is required.
 
+The embedded binary is built with the WebAssembly SIMD128 feature, which shipped
+in Chrome 91, Firefox 89, Safari 16.4, and Node.js 16. A runtime without SIMD128
+cannot compile it. For those runtimes, build the core without SIMD from a
+checkout of the repository and pass the file to `WasmBridge.load(url)`:
+
+```bash
+zig build -Doptimize=ReleaseFast -Dsimd=false
+```
+
+The scalar build leaves out every `v128` instruction and gives up some parsing
+throughput.
+
 Custom URLs share downloads and compiled modules for up to four recently used
 resolved URLs per page or worker. Failed downloads and compilations can be
 retried. Cached modules remain until eviction or page/worker reload; use
@@ -177,10 +189,15 @@ to use the host's current CSS theme. These are application overrides, not
 configured theme colors, and reading them does not consume them. A missing
 method is equivalent to an empty snapshot.
 
-Ghostty supplies OSC 10/11/12 overrides and clears each with OSC 110/111/112.
-Its native color state survives resize, screen switches, SGR 0, and RIS;
-reinitialization clears it. Older WASM binaries and uninitialized/disposed
-Ghostty cores return an empty snapshot. The built-in core omits this method.
+Both cores supply OSC 10/11/12 overrides and clear each with OSC
+110/111/112. Ghostty keeps its native color state across resize, screen
+switches, SGR 0, and RIS; reinitialization clears it. Older Ghostty WASM
+binaries and uninitialized or disposed Ghostty cores return an empty snapshot.
+The built-in core reads a color as `#rgb`, `#rrggbb`, `#rrrgggbbb`,
+`#rrrrggggbbbb`, or `rgb:` with 1 to 4 hex digits per channel, ignores a
+parameter it cannot read, and drops every override on reset. A query reports
+the override while one is set and the host theme otherwise. Until an
+application names a cursor color, OSC 12 queries report the foreground.
 
 `CursorState.shape` (`"block"`, `"bar"`, or `"underline"`) and `blinking` are
 optional for custom cores. The built-in and Ghostty cores expose both fields
