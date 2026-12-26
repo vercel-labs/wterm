@@ -398,6 +398,35 @@ describe("terminal selection text", () => {
     expect(element.querySelectorAll(".term-row")).toHaveLength(mounted.length);
   });
 
+  it("copies built-in soft wraps without joining a full row followed by CRLF", async () => {
+    term.destroy();
+    term = new WTerm(element, {
+      core: await WasmBridge.load(),
+      cols: 6,
+      rows: 3,
+      autoResize: false,
+    });
+    await term.init();
+    await write("abcdef");
+    await write("ghijkl\r\n12345界");
+    select(0, 0, 3, 1);
+    expect(copy().clipboardData.setData).toHaveBeenCalledExactlyOnceWith(
+      "text/plain",
+      "abcdefghijkl\n12345界",
+    );
+  });
+
+  it("copies wrapped history at its stored width after the screen widens", async () => {
+    term.destroy();
+    term = new WTerm(element, { cols: 4, rows: 2, autoResize: false });
+    await term.init();
+    await write("abc efghi\r\nnext\x1b[?1049h");
+    term.resize(6, 2);
+    await write("\x1b[?1049l");
+    select(0, 0, 2, 1);
+    expect(term.getSelectionText()).toBe("abc efghi");
+  });
+
   it("clips unmounted history to the mounted grid width after a resize", async () => {
     term.destroy();
     const bridge = await WasmBridge.load();

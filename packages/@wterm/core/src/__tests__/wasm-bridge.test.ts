@@ -57,6 +57,152 @@ describe("WasmBridge", () => {
     expect([row(0, 80), row(1, 80)]).toEqual(["R".repeat(80), "second"]);
   });
 
+  it("tracks automatic wraps across writes, scrollback, and the active screen", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcd");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    bridge.clearDirty();
+    bridge.writeString("e");
+    expect(bridge.isRowContentDirty(0)).toBe(true);
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+    bridge.writeString("fg界xyz");
+    expect(bridge.getScrollbackRowMetadata(1)).toEqual({
+      wrapsToNext: true,
+      continuesPrevious: false,
+    });
+    expect(bridge.getScrollbackRowMetadata(0)).toEqual({
+      wrapsToNext: true,
+      continuesPrevious: true,
+    });
+    expect(bridge.getScrollbackCell(0, 3).spacerHead).toBe(true);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    bridge.writeString("\x1b[?1049h");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+    bridge.writeString("\x1b[?1049l");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    for (const index of [-1, 0.5, 2, NaN, Infinity, 2 ** 32]) {
+      expect(bridge.getRowMetadata(index)).toBeNull();
+      expect(bridge.getScrollbackRowMetadata(index)).toBeNull();
+    }
+  });
+
+  it("drops stale wraps after a hard break, a screen clear, or a resize without reflow", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcde\x1b[H1234\r\nX");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abcdx\r\x1b[2KNEW");
+    expect(bridge.getRowMetadata(1)?.continuesPrevious).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abcdefghi\x1b[2J\x1b[HNEW");
+    expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+
+    bridge.init(4, 2);
+    bridge.writeString("abc界\x1b[?1049h");
+    bridge.resize(6, 2);
+    bridge.writeString("\x1b[?1049l");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getCell(0, 5).spacerHead).toBeUndefined();
+  });
+
+  it.each([
+    ["IL", "\x1b[L", 2],
+    ["DL", "\x1b[M", 1],
+    ["SU", "\x1b[S", 1],
+    ["SD", "\x1b[T", 2],
+    ["RI", "\x1bM", 2],
+    ["LF", "\x1b[4;1H\n", 1],
+  ] as const)(
+    "keeps only wraps that move together after %s in a scroll region",
+    (_, edit, start) => {
+      bridge.init(4, 5);
+      bridge.writeString("abcdefghijklmnopq");
+      bridge.writeString(`\x1b[2;4r\x1b[2;1H${edit}`);
+      for (let row = 0; row < 5; row++) {
+        expect(bridge.getRowMetadata(row)).toEqual({
+          wrapsToNext: row === start,
+          continuesPrevious: row === start + 1,
+        });
+      }
+    },
+  );
+
+  it.each(["\x1b[L", "\x1b[M", "\x1b[T", "\x1bM"])(
+    "detaches history when %j replaces the first live row",
+    (edit) => {
+      bridge.init(4, 2);
+      bridge.writeString(`abcdefghi\x1b[H${edit}`);
+      expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+    },
+  );
+
+  it("does not scroll the region or wrap past the screen below the bottom margin", () => {
+    bridge.init(4, 5);
+    bridge.writeString("abcdefghi\x1b[2;3r\x1b[4;1H\n12345");
+    expect(bridge.getCell(1, 0).char).toBe("e".codePointAt(0));
+    expect(bridge.getCursor().row).toBe(4);
+    expect(bridge.getRowMetadata(4)?.wrapsToNext).toBe(false);
+  });
+
+  it("preserves new wraps at the bottom margin and wraps into history", () => {
+    bridge.init(4, 4);
+    bridge.writeString("abcdefghijkl\x1b[2;4r\x1b[4;1H12345");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+    expect(bridge.getRowMetadata(2)?.wrapsToNext).toBe(true);
+    expect(bridge.getRowMetadata(3)?.continuesPrevious).toBe(true);
+
+    bridge.init(4, 3);
+    bridge.writeString("abcdefghi\x1b[S");
+    expect(bridge.getScrollbackRowMetadata(0)?.wrapsToNext).toBe(true);
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+  });
+
+  it.each([false, true])(
+    "drops wraps into rows lost on height shrink (alternate: %s)",
+    (alt) => {
+      bridge.init(4, 3);
+      bridge.writeString("abcdefghi\x1b[H");
+      if (alt) bridge.writeString("\x1b[?1049h");
+      bridge.resize(4, 2);
+      bridge.resize(4, 3);
+      if (alt) bridge.writeString("\x1b[?1049l");
+      bridge.writeString("\x1b[3;1HZ");
+      expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+      expect(bridge.getRowMetadata(1)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(2)?.continuesPrevious).toBe(false);
+    },
+  );
+
+  it.each(["4X", "4P", "4@", "2K"])(
+    "disconnects a row cleared by CSI %s",
+    (edit) => {
+      bridge.init(4, 2);
+      bridge.writeString(`abcde\r\x1b[${edit}NEW`);
+      expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+      expect(bridge.getRowMetadata(1)?.continuesPrevious).toBe(false);
+    },
+  );
+
+  it("disconnects a full erase expanded over a wide cell, but not a partial erase", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcd界ef\r\x1b[2X");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(true);
+    bridge.writeString("界\x1b[2;2H\x1b[K");
+    expect(bridge.getRowMetadata(0)?.wrapsToNext).toBe(false);
+  });
+
+  it("keeps history attached after a partial erase of the first row", () => {
+    bridge.init(4, 2);
+    bridge.writeString("abcdefghi\x1b[H\x1b[1J");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(true);
+    bridge.writeString("\x1b[4X");
+    expect(bridge.getRowMetadata(0)?.continuesPrevious).toBe(false);
+  });
+
   it("reads grapheme clusters from visible and scrollback cells", () => {
     const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
     bridge.writeString(`${family}x e\u0301z`);

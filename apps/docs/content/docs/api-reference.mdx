@@ -63,7 +63,7 @@ themes and rendering behavior.
 ## Row Metadata
 
 `TerminalCore` has two optional methods for reading soft-wrap relationships.
-The Ghostty core implements both; the lightweight core omits them.
+The built-in `WasmBridge` and `GhosttyCore` implement both. `WorkerCore` omits them.
 
 <table>
   <thead>
@@ -99,7 +99,7 @@ disposal, and when an older WASM binary lacks the exports.
     <tr>
       <td><code>continuesPrevious</code></td>
       <td><code>boolean</code></td>
-      <td>This row continues the preceding row, which may already have been discarded from history.</td>
+      <td>This row continues the preceding row. <code>WasmBridge</code> checks retained rows only. Ghostty can also report a continuation after the preceding row leaves history.</td>
     </tr>
   </tbody>
 </table>
@@ -680,7 +680,7 @@ Outside synchronized output, writes request the next animation frame directly. W
 
 ## Selection and Copy
 
-WTerm handles the browser's normal Copy action for a native terminal selection. It can read retained history between two mounted endpoints. When a retained row is wider than the current grid, Copy includes only the cells that fit and preserves the physical row break. Ghostty soft wraps join without a newline and explicit breaks remain `\n`. Cores with unknown wrap boundaries, including the built-in core, retain physical row breaks.
+WTerm handles the browser's normal Copy action for a native terminal selection. It can read retained history between two mounted endpoints. When a retained row is wider than the current grid, Copy includes only the cells that fit and preserves the physical row break. With `WasmBridge` or Ghostty, Copy joins soft wraps and preserves explicit newlines as `\n`. Unknown wrap boundaries retain physical row breaks.
 
 `getSelectionText()` returns the same text without accessing the clipboard. Framework users call it through the WTerm instance received from `onReady` (React/Svelte), `ready` (Vue), or the instance ref.
 
@@ -711,7 +711,7 @@ console.log(wt.getSelectionText());
 
 Coordinates start at the oldest retained row; columns are terminal cells. Both methods return `true` when a native selection is created, or `false` for invalid coordinates, an unavailable or pending frame, or ranges beyond 1,000 physical rows or 1,048,576 UTF-16 units. Gestures fall back to browser selection in those cases. Route writes and resizes through WTerm and select after painting. Successful selection replaces Select All and releases terminal input focus for normal Copy. Framework users call these methods through the underlying WTerm instance.
 
-Word boundaries match Ghostty's defaults: spaces, tabs, quotes, backticks, vertical bars (including `│`), colons, semicolons, commas, parentheses, square/curly/angle brackets, and dollar signs. Adjacent boundary characters form a separate run. Slashes, dots, hyphens, underscores, and Unicode text stay together. Either half of a wide glyph selects the whole grapheme. Line selection preserves indentation, trims trailing hard-line padding on copy, and excludes the next explicit newline. Hard and unknown row breaks stop expansion, so the built-in core selects within a physical row. These native selections follow the preservation behavior above.
+Word boundaries match Ghostty's defaults: spaces, tabs, quotes, backticks, vertical bars (including `│`), colons, semicolons, commas, parentheses, square/curly/angle brackets, and dollar signs. Adjacent boundary characters form a separate run. Slashes, dots, hyphens, underscores, and Unicode text stay together. Either half of a wide glyph selects the whole grapheme. Line selection preserves indentation, trims trailing hard-line padding on copy, and excludes the next explicit newline. Hard and unknown row breaks stop expansion. These native selections follow the preservation behavior above.
 
 ### Rectangular Selection
 
@@ -761,7 +761,7 @@ wt.search("connection refused", options);
 
 `SearchState` contains `query`, `caseSensitive`, `count`, `activeIndex`, `searching`, and `limited`. Results arrive incrementally in chronological order. The first match is selected and revealed; `activeIndex` is zero-based or -1 when empty. Next/previous navigation wraps among matches found so far. Empty queries cancel work and remove highlights. Native text selection is preserved; the host owns Find controls and shortcuts.
 
-Search includes unmounted retained history. It scans in cancellable slices with a soft 4 ms budget, yielding between browser tasks so input and rendering can continue. Long searches avoid nested-timer delays where message tasks are available, with a timer fallback. Single-character cells that cannot start or continue a match skip coordinate bookkeeping, reducing work for sparse or absent matches. Ghostty joins confirmed soft wraps, including the history/screen boundary, while explicit newlines and unknown boundaries separate matches. The built-in core currently searches each physical row independently. Grapheme strings preserve Unicode content; matches highlight whole cells even when only part of a grapheme matches. Width-zero continuations and flagged `spacerHead` cells are omitted. Real spaces and blank-cell padding remain literal. Queries do not cross hard newlines and regular expressions are not interpreted.
+Search includes unmounted retained history. It scans in cancellable slices with a soft 4 ms budget, yielding between browser tasks so input and rendering can continue. Long searches avoid nested-timer delays where message tasks are available, with a timer fallback. Single-character cells that cannot start or continue a match skip coordinate bookkeeping, reducing work for sparse or absent matches. With `WasmBridge` or Ghostty, search joins confirmed soft wraps, including the boundary between history and the live screen. Explicit newlines and unknown boundaries separate matches. Grapheme strings preserve Unicode content; matches highlight whole cells even when only part of a grapheme matches. Width-zero continuations and flagged `spacerHead` cells are omitted. Real spaces and blank-cell padding remain literal. Queries do not cross hard newlines and regular expressions are not interpreted.
 
 Matching ignores case by default using locale-independent JavaScript `toLowerCase()` on each code point. There is no Unicode normalization or full case folding: composed and decomposed accents differ, `ß` does not match `ss`, and final sigma differs from sigma. Lowercase expansions keep the original cell coordinates.
 
