@@ -1,0 +1,28 @@
+{
+  "schema": "zerolang-wasm-fingerprint-v1",
+  "params": ["i32", "i32"],
+  "results": ["i32"],
+  "minInsns": 800,
+  "maxInsns": 4000,
+  "requiredConsts": [
+    { "type": "i32", "value": 1109742 },
+    { "type": "i64", "value": "1099511627776" }
+  ],
+  "requiredMemOffsets": [
+    { "mnemonic": "i32.load", "offset": 24 },
+    { "mnemonic": "i32.load", "offset": 196 },
+    { "mnemonic": "i32.load", "offset": 200 },
+    { "mnemonic": "i32.load", "offset": 204 },
+    { "mnemonic": "i32.load16_u", "offset": 208 },
+    { "mnemonic": "i32.load16_u", "offset": 212 },
+    { "mnemonic": "i32.load16_u", "offset": 214 },
+    { "mnemonic": "i32.load8_u", "offset": 217 },
+    { "mnemonic": "i32.load8_u", "offset": 218 },
+    { "mnemonic": "i32.load8_u", "offset": 2296 },
+    { "mnemonic": "i32.load16_u", "offset": 2294 },
+    { "mnemonic": "i32.store16", "offset": 2268 },
+    { "mnemonic": "i32.store8", "offset": 2272 },
+    { "mnemonic": "i32.load", "offset": 64 },
+    { "mnemonic": "i32.load", "offset": 16 }
+  ]
+}

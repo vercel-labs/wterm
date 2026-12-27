@@ -75,6 +75,10 @@ cd "$ZIG_DIR"
   --cache-dir "$TEMP_DIR/local-cache" \
   --prefix "$TEMP_DIR/output"
 BUILT="$TEMP_DIR/output/bin/ghostty-vt.wasm"
+python3 "$SCRIPT_DIR/apply-wasm-patch.py" \
+  --wasm "$BUILT" \
+  --patches-dir "$SCRIPT_DIR/../patches" \
+  --output "$BUILT"
 
 if [[ "$MODE" == --check ]]; then
   if ! cmp -s "$BUILT" "$ARTIFACT"; then

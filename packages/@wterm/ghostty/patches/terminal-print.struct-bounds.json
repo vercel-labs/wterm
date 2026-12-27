@@ -1,0 +1,59 @@
+{
+  "params": [
+    { "param": 0, "struct": "Terminal" }
+  ],
+  "structs": [
+    {
+      "name": "Terminal",
+      "size": 2304,
+      "access": "read_write",
+      "pointerFields": [
+        { "offset": 24, "target": "Screen" }
+      ]
+    },
+    {
+      "name": "Screen",
+      "size": 384,
+      "access": "read_write",
+      "pointerFields": [
+        { "offset": 196, "target": "Pin" },
+        { "offset": 200, "target": "Row" },
+        { "offset": 204, "target": "Cell" }
+      ]
+    },
+    {
+      "name": "Cell",
+      "size": 8,
+      "access": "read_write"
+    },
+    {
+      "name": "Row",
+      "size": 8,
+      "access": "read_write"
+    },
+    {
+      "name": "Pin",
+      "size": 16,
+      "access": "read_write",
+      "pointerFields": [
+        { "offset": 0, "target": "PageNode" }
+      ]
+    },
+    {
+      "name": "PageNode",
+      "size": 80,
+      "access": "read",
+      "pointerFields": [
+        { "offset": 16, "target": "PageMem" }
+      ],
+      "intFields": [
+        { "offset": 64, "width": 4, "lo": 0, "hi": 65536 }
+      ]
+    },
+    {
+      "name": "PageMem",
+      "size": 4194304,
+      "access": "read_write"
+    }
+  ]
+}

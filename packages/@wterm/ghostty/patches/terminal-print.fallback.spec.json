@@ -1,0 +1,14 @@
+{
+  "schema": "zerolang-spec-v1",
+  "params": [
+    { "name": "term", "kind": "ptr", "elem": "u8", "access": "readwrite", "fixed_span": 2304 },
+    { "name": "cp", "kind": "int", "sort": "u32" }
+  ],
+  "returns": [{ "name": "rc", "sort": "u32" }],
+  "requires": [
+    { "op": "eq", "a": { "op": "param", "name": "term" }, "b": { "op": "lit", "sort": "u64", "v": 1024 } }
+  ],
+  "ensures": [
+    { "op": "eq", "a": { "op": "result", "name": "rc" }, "b": { "op": "lit", "sort": "u32", "v": 0 } }
+  ]
+}

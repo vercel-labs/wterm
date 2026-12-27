@@ -1,0 +1,16 @@
+{
+  "schema": "zerolang-proof-hints-v1",
+  "target": "wasm32",
+  "reg_bindings": {
+    "term": "local0",
+    "cp": "local1",
+    "screen": "0x2000",
+    "cell": "0x3000",
+    "row": "0x3100",
+    "pin": "0x3200",
+    "page": "0x3300",
+    "styles": "0x4000"
+  },
+  "ret_bindings": { "rc": "ret0" },
+  "invariants": []
+}
