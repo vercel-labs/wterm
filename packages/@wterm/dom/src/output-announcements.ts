@@ -1,4 +1,5 @@
 import type { TerminalCore } from "@wterm/core";
+import { cellText, hasCellText, readCell, rowInfo } from "./buffer.js";
 
 const INTERVAL_MS = 500;
 const MAX_CELLS = 32768;
@@ -136,18 +137,14 @@ export class OutputAnnouncements {
     const lines: string[] = [];
     let length = 0;
     for (let row = first; row < base + rows; row++) {
-      const offset = base - row - 1;
-      const width = row < base ? core.getScrollbackLineLen(offset) : cols;
+      const info = rowInfo(core, base, row);
       // Old history rows can have a different width after resizing.
-      if (width > cols) return null;
+      if (info.cols > cols) return null;
       let text = "";
-      for (let col = 0; col < width; col++) {
-        const cell =
-          row < base
-            ? core.getScrollbackCell(offset, col)
-            : core.getCell(row - base, col);
-        if (cell.width === 0 || cell.spacerHead) continue;
-        const chars = cell.chars ?? String.fromCodePoint(cell.char || 32);
+      for (let col = 0; col < info.cols; col++) {
+        const cell = readCell(core, info, col);
+        if (!hasCellText(cell)) continue;
+        const chars = cellText(cell);
         length += chars.length;
         if (length > MAX_TEXT) return null;
         text += chars;

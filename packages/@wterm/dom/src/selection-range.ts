@@ -1,4 +1,5 @@
-import type { CellData, TerminalCore, TerminalPosition } from "@wterm/core";
+import type { TerminalCore, TerminalPosition } from "@wterm/core";
+import * as buffer from "./buffer.js";
 
 export const MAX_SELECTION_ROWS = 1000;
 export const MAX_SELECTION_TEXT = 1024 * 1024;
@@ -21,9 +22,8 @@ export function selectionRange(
   unit: SelectionUnit,
 ): SelectionRange | null {
   const history = core.getScrollbackCount();
-  const total = history + core.getRows();
+  const total = buffer.retainedRowCount(core);
   const cols = core.getCols();
-  const blank: CellData = { char: 0, fg: 256, bg: 256, flags: 0 };
   if (
     !Number.isInteger(position.row) ||
     !Number.isInteger(position.col) ||
@@ -34,17 +34,9 @@ export function selectionRange(
   )
     return null;
   const cell = (p: TerminalPosition) =>
-    p.row < history
-      ? p.col < core.getScrollbackLineLen(history - p.row - 1)
-        ? core.getScrollbackCell(history - p.row - 1, p.col)
-        : blank
-      : core.getCell(p.row - history, p.col);
+    buffer.readRowCell(core, history, p.row, p.col);
   const metadata = (row: number) =>
-    row < history
-      ? core.getScrollbackLineLen(history - row - 1) <= cols
-        ? core.getScrollbackRowMetadata?.(history - row - 1)
-        : null
-      : core.getRowMetadata?.(row - history);
+    buffer.rowInfo(core, history, row, cols).metadata;
   const wraps = (row: number) =>
     row >= 0 &&
     row + 1 < total &&
@@ -65,10 +57,7 @@ export function selectionRange(
   // has no text to select; let the browser handle that empty hit instead.
   if (cell(origin).spacerHead) return null;
   if (cell(origin).width === 0 && origin.col > 0) origin.col--;
-  const text = (p: TerminalPosition) => {
-    const value = cell(p);
-    return value.chars ?? String.fromCodePoint(value.char || 32);
-  };
+  const text = (p: TerminalPosition) => buffer.cellText(cell(p));
   const boundary = (text: string) =>
     WORD_BOUNDARIES.has(String.fromCodePoint(text.codePointAt(0) ?? 32));
   const expected = boundary(text(origin));
@@ -89,7 +78,7 @@ export function selectionRange(
       }
       const value = cell(next);
       if (value.width !== 0 && !value.spacerHead) {
-        const chars = value.chars ?? String.fromCodePoint(value.char || 32);
+        const chars = buffer.cellText(value);
         if (unit === "word" && boundary(chars) !== expected) return included;
         length += chars.length;
         included = next;

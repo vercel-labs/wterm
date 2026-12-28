@@ -1,4 +1,5 @@
 import type { TerminalCore } from "@wterm/core";
+import * as buffer from "./buffer.js";
 
 export interface SearchOptions {
   /** Defaults to false. Uses locale-independent, per-code-point lowercase. */
@@ -47,6 +48,7 @@ export function* scanSearch(
 ): Generator<SearchMatch | null> {
   const needle = fold(query, caseSensitive);
   if (!needle) return;
+  const firstCode = needle.charCodeAt(0);
   const prefix = new Uint32Array(needle.length);
   for (let i = 1, length = 0; i < needle.length; i++) {
     while (length > 0 && needle[i] !== needle[length])
@@ -56,36 +58,37 @@ export function* scanSearch(
   }
   const positions = new Array<Position>(needle.length);
   const history = core.getScrollbackCount();
+  const totalRows = history + core.getRows();
   let matched = 0;
   let index = 0;
   let work = 0;
   let previousWrap = false;
   let previousMatch: SearchMatch | undefined;
-  for (let row = 0; row < history + core.getRows(); row++) {
-    const offset = history - 1 - row;
-    const metadata =
-      row < history
-        ? core.getScrollbackRowMetadata?.(offset)
-        : core.getRowMetadata?.(row - history);
-    if (!previousWrap || !metadata?.continuesPrevious) matched = 0;
-    previousWrap = metadata?.wrapsToNext ?? false;
-    const cols =
-      row < history ? core.getScrollbackLineLen(offset) : core.getCols();
+  for (let row = 0; row < totalRows; row++) {
+    const info = buffer.rowInfo(core, history, row);
+    if (!previousWrap || !info.metadata?.continuesPrevious) matched = 0;
+    previousWrap = info.metadata?.wrapsToNext ?? false;
+    const cols = info.cols;
+    const fromHistory = info.history;
+    const rowIndex = info.index;
     for (let col = 0; col < cols; col++) {
       // Yield even for blank/continuation cells, so empty history is bounded too.
       if (++work >= 256) {
         work = 0;
         yield null;
       }
-      const cell =
-        row < history
-          ? core.getScrollbackCell(offset, col)
-          : core.getCell(row - history, col);
-      if (cell.width === 0 || cell.spacerHead) continue;
-      const text = fold(
-        cell.chars ?? String.fromCodePoint(cell.char || 32),
-        caseSensitive,
-      );
+      const cell = fromHistory
+        ? core.getScrollbackCell(rowIndex, col)
+        : core.getCell(rowIndex, col);
+      if (!buffer.hasCellText(cell)) continue;
+      if (matched === 0 && cell.chars === undefined) {
+        let code = cell.char || 32;
+        if (code < 0x80) {
+          if (!caseSensitive && code >= 65 && code <= 90) code += 32;
+          if (code !== firstCode) continue;
+        }
+      }
+      const text = fold(buffer.cellText(cell), caseSensitive);
       // With no prefix in progress, an unrelated single-unit cell cannot
       // contribute coordinates. A later full match replaces every ring slot.
       if (matched === 0 && text.length === 1 && text !== needle[0]) continue;
@@ -169,8 +172,7 @@ export class SearchController {
     searching: false,
     limited: false,
   };
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private channel: MessageChannel | null = null;
+  private task: ReturnType<typeof buffer.runSliced> | null = null;
   private scan: Generator<SearchMatch | null> | null = null;
   /** A fresh scan is queued for the current query. */
   private pending = false;
@@ -282,9 +284,8 @@ export class SearchController {
     const replacing = this.matches.length > 0;
     const draft: SearchMatch[] = replacing ? [] : this.matches;
     let limited = false;
-    const tick = () => {
-      if (this.scan !== scan) return;
-      this.timer = null;
+    const step = (): boolean => {
+      if (this.scan !== scan) return true;
       if (generation !== this.generation) {
         // The buffer changed mid-scan, so the draft holds matches from mixed
         // generations. Drop it rather than publishing a list that never
@@ -300,7 +301,7 @@ export class SearchController {
         }
         this.state.searching = this.pending;
         this.changed(false);
-        return;
+        return true;
       }
       const deadline = performance.now() + 4;
       let done = false;
@@ -355,10 +356,11 @@ export class SearchController {
       }
       this.changed(reveal);
       // A host callback can cancel, replace the query, write, or destroy WTerm.
-      if (this.scan === scan) this.schedule(tick);
-      else if (!this.scan && this.pending && !this.held) this.resume(core);
+      if (this.scan === scan) return false;
+      if (!this.scan && this.pending && !this.held) this.resume(core);
+      return true;
     };
-    this.schedule(tick);
+    this.task = buffer.runSliced(step);
   }
 
   /**
@@ -394,27 +396,9 @@ export class SearchController {
     return matches.length - 1;
   }
 
-  private schedule(tick: () => void): void {
-    // A task boundary lets input and painting run between 4 ms slices without
-    // the minimum delay browsers impose on repeatedly nested zero-delay timers.
-    if (typeof MessageChannel === "undefined") {
-      this.timer = setTimeout(tick, 0);
-    } else {
-      const channel = (this.channel ??= new MessageChannel());
-      channel.port1.onmessage = tick;
-      channel.port2.postMessage(null);
-    }
-  }
-
   private clearTask(): void {
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
-    if (this.channel) {
-      this.channel.port1.onmessage = null;
-      this.channel.port1.close();
-      this.channel.port2.close();
-      this.channel = null;
-    }
+    this.task?.cancel();
+    this.task = null;
   }
 
   navigate(direction: 1 | -1): boolean {
