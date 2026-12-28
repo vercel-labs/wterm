@@ -137,6 +137,7 @@ pub const Grid = struct {
                 self.clearRow(r);
             } else {
                 if (cols > old_cols) @memset(self.getRow(r)[old_cols..cols], Cell{});
+                if (cols != old_cols or r + 1 == rows) self.wrapped[r] = 0;
                 self.sanitizeWideRowWidth(r, cols, Cell{});
                 self.dirty[r] = 1;
             }
@@ -179,11 +180,12 @@ pub const Grid = struct {
     }
 
     pub fn clearRange(self: *Grid, row: u16, start_col: u16, end_col: u16) void {
-        self.clearRangeAs(row, start_col, end_col, Cell{});
+        _ = self.clearRangeAs(row, start_col, end_col, Cell{});
     }
 
-    pub fn clearRangeAs(self: *Grid, row: u16, start_col: u16, end_col: u16, blank: Cell) void {
-        if (row >= self.rows) return;
+    /// Returns whether the erase covers the whole row after expanding wide cells.
+    pub fn clearRangeAs(self: *Grid, row: u16, start_col: u16, end_col: u16, blank: Cell) bool {
+        if (row >= self.rows) return false;
         var start = if (start_col > self.cols) self.cols else start_col;
         var end = if (end_col > self.cols) self.cols else end_col;
 
@@ -204,7 +206,9 @@ pub const Grid = struct {
         }
         self.dirty[row] = 1;
         if (end >= self.cols) self.wrapped[row] = 0;
-        if (start == 0 and end == self.cols) self.row_ids[row] = freshRowId();
+        const full = start == 0 and end == self.cols;
+        if (full) self.row_ids[row] = freshRowId();
+        return full;
     }
 
     pub fn clearWideCellAt(self: *Grid, row: u16, col: u16, blank: Cell) void {
@@ -267,10 +271,10 @@ pub const Grid = struct {
     /// Delete exactly `count` columns, blanking any wide pair split by the
     /// deletion before shifting. Repairing only after the shift could join
     /// halves of two different wide characters into a seemingly valid pair.
-    pub fn deleteCells(self: *Grid, row: u16, start: u16, count: u16, blank: Cell) void {
-        if (row >= self.rows or start >= self.cols or count == 0) return;
+    pub fn deleteCells(self: *Grid, row: u16, start: u16, count: u16, blank: Cell) bool {
+        if (row >= self.rows or start >= self.cols or count == 0) return false;
         const n = @min(count, self.cols - start);
-        self.clearRangeAs(row, start, start + n, blank);
+        if (self.clearRangeAs(row, start, start + n, blank)) return true;
         var col = start;
         while (col + n < self.cols) : (col += 1) {
             self.getRow(row)[col] = self.getRow(row)[col + n];
@@ -278,17 +282,18 @@ pub const Grid = struct {
         while (col < self.cols) : (col += 1) {
             self.getRow(row)[col] = blank;
         }
+        return false;
     }
 
     /// Insert exactly `count` columns at `start`, clearing wide pairs split
     /// by the insertion point or the right edge without moving either boundary.
-    pub fn insertCells(self: *Grid, row: u16, start: u16, count: u16, blank: Cell) void {
-        if (row >= self.rows or start >= self.cols or count == 0) return;
+    pub fn insertCells(self: *Grid, row: u16, start: u16, count: u16, blank: Cell) bool {
+        if (row >= self.rows or start >= self.cols or count == 0) return false;
         const n = @min(count, self.cols - start);
         if (self.getRow(row)[start].width == cell_mod.WIDTH_CONTINUATION) {
             self.clearWideCellAt(row, start, blank);
         }
-        self.clearRangeAs(row, self.cols - n, self.cols, blank);
+        if (self.clearRangeAs(row, self.cols - n, self.cols, blank)) return true;
         var col = self.cols;
         while (col > start + n) {
             col -= 1;
@@ -298,6 +303,7 @@ pub const Grid = struct {
         while (col < start + n) : (col += 1) {
             self.getRow(row)[col] = blank;
         }
+        return false;
     }
 
     pub fn scrollUp(self: *Grid, top: u16, bottom: u16, count: u16, blank: Cell) void {

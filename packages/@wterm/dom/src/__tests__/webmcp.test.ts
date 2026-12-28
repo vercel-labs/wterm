@@ -135,10 +135,10 @@ describe("WebMCP", () => {
     expect((await call("read_terminal", { lines: 50 })).text).toBe(
       "one\ntwo\nthree\nfour\nfive\n$",
     );
-    // lines counts physical rows; the built-in core reports no soft wraps.
+    // The limit counts physical rows before joining soft wraps.
     wt.write("\r\n" + "x".repeat(30));
     expect((await call("read_terminal", { lines: 2 })).text).toBe(
-      "x".repeat(20) + "\n" + "x".repeat(10),
+      "x".repeat(30),
     );
     expect((await call("read_terminal", { lines: 0 })).error).toContain(
       "lines must be an integer",

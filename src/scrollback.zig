@@ -152,6 +152,15 @@ pub const Scrollback = struct {
         self.discarded +%= left - turns;
     }
 
+    pub fn clearLastWrap(self: *Scrollback) void {
+        if (self.count == 0) return;
+        const last = &self.lines[self.slot(0)];
+        if (last.wrapped == 0) return;
+        last.wrapped = 0;
+        // The newest line may no longer match the rest of the repeated run.
+        self.run = 1;
+    }
+
     /// Remove and return the most recent line, the one `getLine(0)` returns.
     /// A vertical grow pulls rows back out of history into the viewport, so the
     /// store is no longer append-only: offsets shift and any host holding one
@@ -269,6 +278,16 @@ test "repeated pushes keep the counts and the newest lines a push per line keeps
             }
         }
     }
+}
+
+test "clearing the last wrap ends a repeated run" {
+    var sb: Scrollback = .{ .limit = 2 };
+    defer _ = sb.setLimit(0);
+    const row = [_]Cell{Cell{ .char = 'x' }};
+    sb.pushRepeat(&row, 1, 1, 2);
+    sb.clearLastWrap();
+    sb.pushRepeat(&row, 1, 0, 1);
+    try testing.expectEqual(@as(u8, 0), sb.getLine(1).?.wrapped);
 }
 
 test "a repeated push mixes with lines that differ" {

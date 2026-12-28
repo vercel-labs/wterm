@@ -23,6 +23,12 @@ import {
 } from "./tracked-selection.js";
 
 const DEFAULT_COLOR = 256;
+const ROW_PADDING: CellData = {
+  char: 32,
+  fg: DEFAULT_COLOR,
+  bg: DEFAULT_COLOR,
+  flags: 0,
+};
 const DEFAULT_FG_CSS = "var(--term-app-fg, var(--term-fg))";
 const DEFAULT_BG_CSS = "var(--term-app-bg, var(--term-bg))";
 // The part of a block element its glyph leaves empty on the default
@@ -827,8 +833,8 @@ export class Renderer {
     };
 
     for (let col = 0; col < this.cols; col++) {
-      const cell = getCell(col);
       const inBounds = col < lineLen;
+      const cell = inBounds ? getCell(col) : ROW_PADDING;
       const cp = inBounds ? cell.char : 0;
       const width = inBounds ? (cell.width ?? 1) : 1;
       const cellLinkKey = inBounds ? linkIdentity(cell) : "";
@@ -1036,8 +1042,7 @@ export class Renderer {
         runCells = [];
         runStart = col + 1;
       } else {
-        const ch =
-          cell.chars ?? (inBounds && cp >= 32 ? String.fromCodePoint(cp) : " ");
+        const ch = cell.chars ?? (cp >= 32 ? String.fromCodePoint(cp) : " ");
         recordText(ch, col, 1, cell.spacerHead === true);
         const style = inBounds
           ? buildCellStyle(cell, canvasBackground === undefined)
@@ -1182,6 +1187,17 @@ export class Renderer {
     const metadata = core.getScrollbackRowMetadata?.(sbOffset);
     content.metadata =
       metadata && lineLen <= this.cols ? { ...metadata } : null;
+    // A wider viewport adds layout spaces after the stored row, not to its text.
+    if (metadata?.wrapsToNext && lineLen < this.cols) {
+      const padding = this.cols - lineLen;
+      content.specialCells.push({
+        start: content.text.length - padding,
+        end: content.text.length,
+        col: lineLen,
+        width: padding,
+        omit: true,
+      });
+    }
   }
 
   /** Largest history lead mounted past the viewport for one scroll step. */

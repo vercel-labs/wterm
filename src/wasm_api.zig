@@ -91,6 +91,12 @@ export fn getRowId(row: u32) u32 {
     return terminal.grid.row_ids[row];
 }
 
+/// Return the grid's autowrap marker, including wide-glyph padding.
+export fn getRowWrap(row: u32) u32 {
+    if (!initialized or row >= terminal.rows) return 0;
+    return terminal.grid.wrapped[row];
+}
+
 export fn clearDirty() void {
     terminal.grid.clearDirty();
 }
@@ -271,6 +277,11 @@ export fn getScrollbackLine(offset: u32) [*]const u8 {
         return @ptrCast(l.cells.ptr);
     }
     return &scrollback_line_buf;
+}
+
+export fn getScrollbackWrap(offset: u32) u32 {
+    const line = scrollback.getLine(offset) orelse return 0;
+    return line.wrapped;
 }
 
 export fn getScrollbackLineLen(offset: u32) u32 {

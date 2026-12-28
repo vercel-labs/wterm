@@ -45,13 +45,11 @@ for (const core of ["builtin", "ghostty"]) {
     await clickCell(page, 1, 2, 2);
     await expect
       .poll(() => page.evaluate(() => window.ptyHarness.selectionText()))
-      .toBe(core === "ghostty" ? "./src/long-file.ts" : "ng-file.ts");
+      .toBe("./src/long-file.ts");
     await clickCell(page, 1, 2, 3);
     await expect
       .poll(() => page.evaluate(() => window.ptyHarness.selectionText()))
-      .toBe(
-        core === "ghostty" ? "run ./src/long-file.ts done" : "ng-file.ts d",
-      );
+      .toBe("run ./src/long-file.ts done");
     expect(
       await page.evaluate(() => window.ptyHarness.snapshot().responses),
     ).toEqual([]);

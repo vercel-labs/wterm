@@ -6,6 +6,7 @@ import type {
   MouseEncoding,
   TerminalColorOverrides,
   TerminalResourceState,
+  TerminalRowMetadata,
   UnhandledSequence,
   TerminalCore,
 } from "./terminal-core.js";
@@ -14,6 +15,7 @@ import { loadWasmModule } from "./wasm-loading.js";
 /** Set in a cell char when the low bits index the core's grapheme cluster table. */
 const CLUSTER_BIT = 0x80000000;
 const DEFAULT_COLOR = 256;
+const WRAPPED_PADDED = 2; // Matches grid.zig.
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -24,6 +26,7 @@ interface WasmExports {
   getGridPtr(): number;
   getDirtyPtr(): number;
   getRowId?(row: number): number;
+  getRowWrap?(row: number): number;
   clearDirty(): void;
   getCursorRow(): number;
   getCursorCol(): number;
@@ -61,6 +64,7 @@ interface WasmExports {
   getScrollbackDiscardedCount(): number;
   getScrollbackLine(offset: number): number;
   getScrollbackLineLen(offset: number): number;
+  getScrollbackWrap?(offset: number): number;
   setThemeColors?(foreground: number, background: number, quiet: number): void;
   getColorOverride?(index: number): number;
   getScrollbackClearCount?(): number;
@@ -173,6 +177,12 @@ export class WasmBridge implements TerminalCore {
       flags: dv.getUint8(offset + 8),
       width: dv.getUint8(offset + 9),
     };
+    if (
+      result.char === 32 &&
+      col + 1 === this.getCols() &&
+      this.exports.getRowWrap?.(row) === WRAPPED_PADDED
+    )
+      result.spacerHead = true;
     this._resolveCluster(result);
     this._resolveRgb(result);
     Object.assign(result, this._readLink(dv.getUint16(offset + 10, true)));
@@ -246,6 +256,24 @@ export class WasmBridge implements TerminalCore {
       new Uint8Array(this.memory.buffer, this.dirtyPtr, this.getRows())[row] !==
       0
     );
+  }
+
+  getRowMetadata(row: number): TerminalRowMetadata | null {
+    const { getRowWrap, getScrollbackWrap } = this.exports;
+    if (
+      !getRowWrap ||
+      !Number.isInteger(row) ||
+      row < 0 ||
+      row >= this.getRows()
+    )
+      return null;
+    return {
+      wrapsToNext: getRowWrap(row) !== 0,
+      continuesPrevious:
+        row > 0
+          ? getRowWrap(row - 1) !== 0
+          : !this.usingAltScreen() && !!getScrollbackWrap?.(0),
+    };
   }
 
   getRowId(row: number): number | null {
@@ -400,10 +428,31 @@ export class WasmBridge implements TerminalCore {
       flags: dv.getUint8(off + 8),
       width: dv.getUint8(off + 9),
     };
+    if (
+      result.char === 32 &&
+      this.exports.getScrollbackWrap?.(offset) === WRAPPED_PADDED &&
+      col + 1 === this.getScrollbackLineLen(offset)
+    )
+      result.spacerHead = true;
     this._resolveCluster(result);
     this._resolveRgb(result);
     Object.assign(result, this._readLink(dv.getUint16(off + 10, true)));
     return result;
+  }
+
+  getScrollbackRowMetadata(offset: number): TerminalRowMetadata | null {
+    const { getScrollbackWrap } = this.exports;
+    if (
+      !getScrollbackWrap ||
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      offset >= this.getScrollbackCount()
+    )
+      return null;
+    return {
+      wrapsToNext: getScrollbackWrap(offset) !== 0,
+      continuesPrevious: getScrollbackWrap(offset + 1) !== 0,
+    };
   }
 
   getScrollbackLineLen(offset: number): number {

@@ -63,7 +63,7 @@ async function copy(page: Page) {
 }
 
 for (const core of ["builtin", "ghostty"]) {
-  test(`${core}: copies wrapped rows with the core's line semantics`, async ({
+  test(`${core}: joins soft wraps and preserves explicit newlines`, async ({
     page,
   }) => {
     await page.goto(`/?core=${core}&mode=replay`);
@@ -72,8 +72,7 @@ for (const core of ["builtin", "ghostty"]) {
     await write(page, "abcdefghij\r\nnext");
     for (const backward of [false, true]) {
       await select(page, 0, 2, 2, 4, backward);
-      const expected =
-        core === "ghostty" ? "cdefghij\nnext" : "cdef\nghij\nnext";
+      const expected = "cdefghij\nnext";
       expect(await copy(page)).toEqual({
         handled: true,
         entries: [["text/plain", expected]],

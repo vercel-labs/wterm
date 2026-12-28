@@ -74,14 +74,15 @@ function continuesIntoViewport(core: TerminalCore): boolean | undefined {
 
 `wrapsToNext` means the following row continues the same logical line;
 `continuesPrevious` means this row continues the preceding row. Filling the
-rightmost cell alone does not count as wrapping. The first retained row can
-still continue a row that has been discarded.
+rightmost cell alone does not count as wrapping. `WasmBridge` checks the preceding
+retained row, so `continuesPrevious` is false on the oldest retained row.
+Ghostty can also report a continuation after it discards the preceding row.
 
 These are current physical-row relationships, not stable line IDs. Read them
 again after output, resize, reset, or screen changes; do not retain row indexes
-across those operations. Ghostty implements both methods with its native wrap
-flags. The lightweight core does not expose them, and older Ghostty WASM
-binaries return `null`. Missing metadata means unknown, not a hard newline.
+across those operations. `WasmBridge` and `GhosttyCore` implement both methods.
+Older WASM binaries without the wrap exports return `null`. Missing metadata
+means unknown, not a hard newline.
 
 ### Tracked cell positions
 
@@ -178,7 +179,7 @@ Ghostty supplies both fields for viewport and scrollback cells. The built-in
 core and older Ghostty binaries keep flag-based single underlines. Custom cores
 can adopt either optional field; `UnderlineStyle` is exported by `@wterm/core`.
 
-`CellData.spacerHead` optionally identifies an empty right-edge cell left when a wide glyph wraps to the next row. Ghostty supplies it in live rows and history. Text extraction should omit these cells and width-zero continuations while preserving real spaces; an absent flag does not identify a spacer.
+`CellData.spacerHead` optionally identifies an empty right-edge cell left when a wide glyph wraps to the next row. `WasmBridge` and `GhosttyCore` supply it in live rows and history. Text extraction should omit these cells and width-zero continuations while preserving real spaces; an absent flag does not identify a spacer.
 
 The built-in core supports ASCII (`B`), British (`A`), and DEC Special Graphics (`0`) designations for G0–G3. For example, `\x1b(0lqqk\x1b(B` produces `┌──┐`. SI/SO select G0/G1; `ESC n/o` select G2/G3, and `ESC N/O` select them for one character. Cursor save/restore preserves character-set state. Mapping affects ASCII characters only, so UTF-8 text remains intact.
 
