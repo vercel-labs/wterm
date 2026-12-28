@@ -1,0 +1,207 @@
+# Hand-authored wasm32 fast-path body for Ghostty Terminal.print
+# Signature: (param $term i32, $cp i32) (result i32)
+# Fallback: calls appended verbatim original body (placeholder 909, 5-byte padded LEB128)
+# Locals:
+#   0: $term (i32), 1: $cp (i32)
+#   2: $screen (i32), 3: $x (i32), 4: $cell_ptr (i32), 5: $style (i32),
+#   6: $row (i32), 7: $pin (i32), 8: $tmp (i32)
+#   9: $old (i64), 10: $row_flag (i64)
+#
+# All pointer-field and bounded-int loads (Terminal->Screen, Screen->Cell/Row/Pin,
+# Pin->PageNode, PageNode->PageMem/styles_off) complete strictly before the first store.
+
+# Local decls: 2 groups: (7 x i32), (2 x i64)
+02
+07 7f
+02 7e
+
+# block $slow (void)
+02 40
+
+  # 1. Guard: if (cp >u 255) br $slow
+  20 01                   # local.get $cp
+  41 ff 01                # i32.const 255
+  4b                      # i32.gt_u
+  0d 00                   # br_if 0 ($slow)
+
+  # 2. Guard: if ((term[2296] & 1) | (term[0] & 2)) != 0 br $slow
+  20 00                   # local.get $term
+  2d 00 f8 11             # i32.load8_u align=0 offset=2296
+  41 01                   # i32.const 1
+  71                      # i32.and
+  20 00                   # local.get $term
+  2d 00 00                # i32.load8_u align=0 offset=0
+  41 02                   # i32.const 2
+  71                      # i32.and
+  72                      # i32.or
+  0d 00                   # br_if 0 ($slow)
+
+  # 3. Load $screen = term[24]; guard pending_wrap|hyperlink|charset == 0
+  20 00                   # local.get $term
+  28 02 18                # i32.load align=2 offset=24
+  22 02                   # local.tee $screen
+  2d 00 d9 01             # i32.load8_u align=0 offset=217 (pending_wrap)
+  20 02                   # local.get $screen
+  2f 01 d6 01             # i32.load16_u align=1 offset=214 (hyperlink_id)
+  72                      # i32.or
+  20 02                   # local.get $screen
+  2d 00 e9 02             # i32.load8_u align=0 offset=361 (G0 charset)
+  72                      # i32.or
+  20 02                   # local.get $screen
+  2d 00 ed 02             # i32.load8_u align=0 offset=365 (GL active slot)
+  72                      # i32.or
+  20 02                   # local.get $screen
+  2d 00 f0 02             # i32.load8_u align=0 offset=368 (single_shift)
+  72                      # i32.or
+  0d 00                   # br_if 0 ($slow)
+
+  # 4. Guard: $x = screen[208] (u16); if ($x >=u term[2294] (right_margin)) br $slow
+  20 02                   # local.get $screen
+  2f 01 d0 01             # i32.load16_u align=1 offset=208
+  22 03                   # local.tee $x
+  20 00                   # local.get $term
+  2f 01 f6 11             # i32.load16_u align=1 offset=2294
+  4f                      # i32.ge_u
+  0d 00                   # br_if 0 ($slow)
+
+  # 5. Load $cell_ptr = screen[204], $old = i64.load($cell_ptr)
+  #    Guard: ($old & 0x00002c0000000003) != 0 br $slow (wide|hyperlink|content_tag)
+  20 02                   # local.get $screen
+  28 02 cc 01             # i32.load align=2 offset=204
+  22 04                   # local.tee $cell_ptr
+  29 03 00                # i64.load align=3 offset=0
+  22 09                   # local.tee $old
+  42 83 80 80 80 80 80 0b # i64.const 0x00002c0000000003
+  83                      # i64.and
+  42 00                   # i64.const 0
+  52                      # i64.ne
+  0d 00                   # br_if 0 ($slow)
+
+  # 6. Hoist remaining Screen pointer fields ($row, $pin) and $style before any store
+  20 02                   # local.get $screen
+  28 02 c8 01             # i32.load align=2 offset=200 (row_ptr)
+  21 06                   # local.set $row
+  20 02                   # local.get $screen
+  28 02 c4 01             # i32.load align=2 offset=196 (pin)
+  21 07                   # local.set $pin
+  20 02                   # local.get $screen
+  2f 01 d4 01             # i32.load16_u align=1 offset=212 (style_id)
+  21 05                   # local.set $style
+  42 80 80 80 80 80 20    # i64.const 0x10000000000 (1 << 40, dirty)
+  21 0a                   # local.set $row_flag
+
+  # 7. Check old_style = i32.wrap_i64($old >> 26) & 0xffff
+  20 09                   # local.get $old
+  42 1a                   # i64.const 26
+  88                      # i64.shr_u
+  a7                      # i32.wrap_i64
+  41 ff ff 03             # i32.const 65535
+  71                      # i32.and
+  22 08                   # local.tee $tmp (old_style)
+  20 05                   # local.get $style
+  47                      # i32.ne
+  04 40                   # if (old_style != $style)
+    20 08                 #   local.get $tmp (old_style)
+    0d 01                 #   br_if 1 ($slow)  -- non-zero old_style needs unref call
+    # old_style == 0 && $style != 0: bump refcount of $style, set row.styled
+    20 07                 #   local.get $pin
+    28 02 00              #   i32.load align=2 offset=0 (page_node)
+    22 08                 #   local.tee $tmp
+    28 02 40              #   i32.load align=2 offset=64 (styles offset)
+    20 08                 #   local.get $tmp
+    28 02 10              #   i32.load align=2 offset=16 (page base)
+    6a                    #   i32.add
+    20 05                 #   local.get $style
+    41 24                 #   i32.const 36
+    6c                    #   i32.mul
+    6a                    #   i32.add
+    22 08                 #   local.tee $tmp (style entry ptr)
+    20 08                 #   local.get $tmp
+    2f 01 20              #   i32.load16_u align=1 offset=32 (refcount)
+    41 01                 #   i32.const 1
+    6a                    #   i32.add
+    3b 01 20              #   i32.store16 align=1 offset=32
+    42 80 80 80 80 80 21  #   i64.const 0x10800000000 ((1 << 40) | (1 << 35))
+    21 0a                 #   local.set $row_flag
+  0b                      # end if
+
+  # === COMMIT POINT (all guards passed; all pointer fields already in locals) ===
+
+  # 8. Store term.previous_char (2268=cp_lo16, 2270=0, 2272=1)
+  20 00                   # local.get $term
+  20 01                   # local.get $cp
+  3b 01 dc 11             # i32.store16 align=1 offset=2268
+  20 00                   # local.get $term
+  41 00                   # i32.const 0
+  3a 00 de 11             # i32.store8 align=0 offset=2270
+  20 00                   # local.get $term
+  41 01                   # i32.const 1
+  3a 00 e0 11             # i32.store8 align=0 offset=2272
+
+  # 9. Mark row dirty (and styled if applicable): *$row |= $row_flag
+  20 06                   # local.get $row
+  20 06                   # local.get $row
+  29 03 00                # i64.load align=3 offset=0
+  20 0a                   # local.get $row_flag
+  84                      # i64.or
+  37 03 00                # i64.store align=3 offset=0
+
+  # 10. Write full 64-bit Cell in ONE store
+  20 04                   # local.get $cell_ptr
+  20 09                   # local.get $old
+  42 80 80 80 1c          # i64.const 0x03800000 (preserve bits 23..25)
+  83                      # i64.and
+  20 01                   # local.get $cp
+  41 02                   # i32.const 2
+  74                      # i32.shl
+  ad                      # i64.extend_i32_u
+  84                      # i64.or
+  20 05                   # local.get $style
+  ad                      # i64.extend_i32_u
+  42 1a                   # i64.const 26
+  86                      # i64.shl
+  84                      # i64.or
+  42 80 80 80 80 80 80 04 # i64.const 0x100000000000 (1 << 44, protected)
+  42 00                   # i64.const 0
+  20 02                   # local.get $screen
+  2d 00 da 01             # i32.load8_u align=0 offset=218 (protected flag)
+  1b                      # select
+  84                      # i64.or
+  20 02                   # local.get $screen
+  31 00 db 01             # i64.load8_u align=0 offset=219 (semantic_content)
+  42 03                   # i64.const 3
+  83                      # i64.and
+  42 2e                   # i64.const 46
+  86                      # i64.shl
+  84                      # i64.or
+  37 03 00                # i64.store align=3 offset=0
+
+  # 11. Advance cursor: page_cell += 8, pin.x += 1, cursor.x += 1
+  20 02                   # local.get $screen
+  20 04                   # local.get $cell_ptr
+  41 08                   # i32.const 8
+  6a                      # i32.add
+  36 02 cc 01             # i32.store align=2 offset=204
+
+  20 07                   # local.get $pin
+  20 07                   # local.get $pin
+  2f 01 06                # i32.load16_u align=1 offset=6
+  41 01                   # i32.const 1
+  6a                      # i32.add
+  3b 01 06                # i32.store16 align=1 offset=6
+
+  20 02                   # local.get $screen
+  20 03                   # local.get $x
+  41 01                   # i32.const 1
+  6a                      # i32.add
+  3b 01 d0 01             # i32.store16 align=1 offset=208
+
+  41 00                   # i32.const 0
+  0f                      # return
+0b                        # end block $slow
+
+# Slow path fallback: call appended verbatim original Terminal.print (5-byte padded LEB128)
+20 00                     # local.get $term
+20 01                     # local.get $cp
+10 8d 87 80 80 00         # call 909 (relocated in-place by apply-wasm-patch.py)
+0b                        # end func

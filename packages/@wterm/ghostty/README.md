@@ -290,7 +290,9 @@ The script checks the exact compiler version, fetches the upstream URL and
 content hash from `zig/build.zig.zon`, and applies the WASM patches inside a
 fresh temporary dependency cache. It verifies that applying the patches twice
 produces identical files, builds `wasm32-freestanding` with `ReleaseSmall`,
-and copies the completed binary to `wasm/ghostty-vt.wasm`. Temporary sources,
+runs `scripts/apply-wasm-patch.py` to splice the verified `Terminal.print`
+fast-path body from `patches/` after checking its structural fingerprint, and
+copies the completed binary to `wasm/ghostty-vt.wasm`. Temporary sources,
 caches, and build output live under `/tmp` and are removed when the build
 exits. Your shared Zig cache is never read or patched.
 
