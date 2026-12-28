@@ -1419,6 +1419,172 @@ describe("WTerm", () => {
     });
   });
 
+  describe("renderNow", () => {
+    let frames: Map<number, FrameRequestCallback>;
+
+    function flushFrames() {
+      const callbacks = Array.from(frames.values());
+      frames.clear();
+      for (const callback of callbacks) callback(performance.now());
+    }
+
+    beforeEach(() => {
+      frames = new Map();
+      let nextFrame = 0;
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(
+        (callback) => {
+          const id = ++nextFrame;
+          frames.set(id, callback);
+          return id;
+        },
+      );
+      vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+        frames.delete(id);
+      });
+    });
+
+    it("draws waiting output synchronously before requestAnimationFrame and cancels the queued frame", async () => {
+      let line = "";
+      vi.mocked(mockBridge.getCell).mockImplementation((row, col) => ({
+        char: row === 0 && col < line.length ? line.charCodeAt(col) : 0,
+        fg: 256,
+        bg: 256,
+        flags: 0,
+      }));
+      vi.mocked(mockBridge.writeString).mockImplementation((data) => {
+        line = data;
+      });
+
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      const render = vi.spyOn(
+        (term as unknown as { renderer: Renderer }).renderer,
+        "render",
+      );
+      vi.mocked(globalThis.cancelAnimationFrame).mockClear();
+
+      term.setRenderingPaused(true);
+      term.write("hello");
+      expect(render).not.toHaveBeenCalled();
+      expect(element.querySelector(".term-row")?.textContent).not.toContain(
+        "hello",
+      );
+      expect(frames.size).toBe(0);
+
+      term.setRenderingPaused(false);
+      expect(frames.size).toBe(1);
+      expect(render).not.toHaveBeenCalled();
+
+      term.renderNow();
+
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(element.querySelector(".term-row")?.textContent).toContain(
+        "hello",
+      );
+      expect(globalThis.cancelAnimationFrame).toHaveBeenCalledTimes(1);
+      expect(frames.size).toBe(0);
+
+      flushFrames();
+      expect(render).toHaveBeenCalledTimes(1);
+      term.destroy();
+    });
+
+    it("is a no-op before init, while paused, while hidden, during synchronized output, and after destroy", async () => {
+      const visibility = vi
+        .spyOn(document, "visibilityState", "get")
+        .mockReturnValue("visible");
+      const protoRender = vi.spyOn(Renderer.prototype, "render");
+
+      const term = new WTerm(element, { autoResize: false });
+      expect(() => term.renderNow()).not.toThrow();
+      expect(protoRender).not.toHaveBeenCalled();
+
+      await term.init();
+      protoRender.mockClear();
+
+      term.setRenderingPaused(true);
+      term.write("paused");
+      term.renderNow();
+      expect(protoRender).not.toHaveBeenCalled();
+
+      term.setRenderingPaused(false);
+      visibility.mockReturnValue("hidden");
+      term.renderNow();
+      expect(protoRender).not.toHaveBeenCalled();
+
+      visibility.mockReturnValue("visible");
+      vi.mocked(mockBridge.synchronizedOutput).mockReturnValue(true);
+      term.write("held");
+      term.renderNow();
+      expect(protoRender).not.toHaveBeenCalled();
+
+      vi.mocked(mockBridge.synchronizedOutput).mockReturnValue(false);
+      term.write("released");
+      term.renderNow();
+      expect(protoRender).toHaveBeenCalledTimes(1);
+
+      term.destroy();
+      expect(() => term.renderNow()).not.toThrow();
+      expect(protoRender).toHaveBeenCalledTimes(1);
+    });
+
+    it("applies pending renderer setup synchronously after unpausing", async () => {
+      const term = new WTerm(element, {
+        autoResize: false,
+        renderingPaused: true,
+      });
+      await term.init();
+      const renderer = (term as unknown as { renderer: Renderer }).renderer;
+      const requestSetup = vi.spyOn(renderer, "requestSetup");
+
+      // Resize while paused queues renderer setup without painting yet.
+      term.resize(100, 30);
+      expect(element.querySelectorAll(".term-row")).toHaveLength(24);
+
+      term.setRenderingPaused(false);
+      term.renderNow();
+      expect(element.querySelectorAll(".term-row")).toHaveLength(30);
+      expect(frames.size).toBe(0);
+
+      // Resize while synchronized output is held sets _rendererNeedsSetup.
+      requestSetup.mockClear();
+      term.setRenderingPaused(true);
+      vi.mocked(mockBridge.synchronizedOutput).mockReturnValue(true);
+      term.write("held");
+      term.resize(90, 20);
+      expect(
+        (term as unknown as { _rendererNeedsSetup: boolean })
+          ._rendererNeedsSetup,
+      ).toBe(true);
+      expect(requestSetup).not.toHaveBeenCalled();
+
+      // Still held: renderNow() must not consume _rendererNeedsSetup.
+      term.setRenderingPaused(false);
+      term.renderNow();
+      expect(
+        (term as unknown as { _rendererNeedsSetup: boolean })
+          ._rendererNeedsSetup,
+      ).toBe(true);
+      expect(requestSetup).not.toHaveBeenCalled();
+      expect(element.querySelectorAll(".term-row")).toHaveLength(30);
+
+      // Once eligible to render with _rendererNeedsSetup pending, renderNow()
+      // runs _setupRendererIfNeeded() before painting.
+      (
+        term as unknown as { _synchronizedOutputState: "idle" }
+      )._synchronizedOutputState = "idle";
+      term.renderNow();
+      expect(
+        (term as unknown as { _rendererNeedsSetup: boolean })
+          ._rendererNeedsSetup,
+      ).toBe(false);
+      expect(requestSetup).toHaveBeenCalledTimes(1);
+      expect(element.querySelectorAll(".term-row")).toHaveLength(20);
+      expect(frames.size).toBe(0);
+      term.destroy();
+    });
+  });
+
   describe("onBell callback", () => {
     it("delivers the pending count as output is written", async () => {
       const onBell = vi.fn();
