@@ -191,8 +191,8 @@ export class BashShell {
               write(`\x1b[31m${result.stderr.replace(/\n/g, "\r\n")}\x1b[0m`);
               if (!result.stderr.endsWith("\n")) write("\r\n");
             }
+            this._updateCwd(result.env);
           }
-          this._updateCwd(result.env);
         } catch (err) {
           if (!abort.signal.aborted) {
             const msg = err instanceof Error ? err.message : "Unknown error";
