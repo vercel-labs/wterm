@@ -71,6 +71,19 @@ visual DOM flow so prompts emitted after an image remain visible below it.
 
 Ghostty also exposes the cumulative number of rows discarded from the oldest end of scrollback. `@wterm/dom` uses that signal to keep retained history anchored when the page budget rolls over.
 
+`getRowId(row)` and `isRowContentDirty(row)` let `@wterm/dom` reuse unchanged
+live rows during scrolling instead of rebuilding the entire viewport. Live rows
+are zero-based: `getRowId(row)` returns a positive integer identity that follows
+an unchanged row across primary scrolling, `DECSTBM` scroll regions, and
+alternate-screen scrolls, and `isRowContentDirty(row)` reports whether the row's
+cells, grapheme clusters, or OSC 8 hyperlinks changed since the last
+`clearDirty()`. `isDirtyRow(row)` continues to report position dirtiness until
+`clearDirty()` commits the current viewport as the next baseline. `init()`,
+`resize()`, `setThemeColors()`, and primary/alternate screen switches reset row
+tracking and assign fresh identities. Invalid row indices, uninitialized cores,
+and disposed cores return `null` from `getRowId(row)` and `false` from
+`isRowContentDirty(row)`.
+
 `getRowMetadata(row)` and `getScrollbackRowMetadata(offset)` return
 `{ wrapsToNext, continuesPrevious }` from Ghostty's native row flags. Live rows
 start at zero; history offset zero is the newest retained row. They distinguish
