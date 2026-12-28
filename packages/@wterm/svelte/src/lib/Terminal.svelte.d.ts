@@ -1,5 +1,10 @@
 import type { SvelteComponentTyped } from "svelte";
-import type { WTerm, WTermOptions, ShellIntegrationState } from "@wterm/dom";
+import type {
+  WTerm,
+  WTermOptions,
+  SearchState,
+  ShellIntegrationState,
+} from "@wterm/dom";
 
 export interface TerminalProps extends Omit<
   WTermOptions,
@@ -10,6 +15,7 @@ export interface TerminalProps extends Omit<
   | "onBell"
   | "onClipboardWrite"
   | "onShellIntegration"
+  | "onSearchChange"
   | "onResize"
 > {
   theme?: string;
@@ -21,6 +27,7 @@ export interface TerminalProps extends Omit<
   onBell?: (count: number) => void;
   onClipboardWrite?: (text: string) => void;
   onShellIntegration?: (state: ShellIntegrationState) => void;
+  onSearchChange?: (state: SearchState) => void;
   onResize?: (cols: number, rows: number) => void;
   onReady?: (wt: WTerm) => void;
   onError?: (error: unknown) => void;
@@ -31,6 +38,7 @@ export interface TerminalProps extends Omit<
   onbell?: (count: number) => void;
   onclipboardwrite?: (text: string) => void;
   onshellintegration?: (state: ShellIntegrationState) => void;
+  onsearchchange?: (state: SearchState) => void;
   onresize?: (cols: number, rows: number) => void;
   onready?: (wt: WTerm) => void;
   onerror?: (error: unknown) => void;

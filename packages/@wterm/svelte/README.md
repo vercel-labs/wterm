@@ -54,6 +54,7 @@ The terminal accepts the shared `WTerm` options `cols`, `rows`, `core`,
 | `onClipboardWrite` | `(text: string) => void` | — | Application clipboard-write request; the host chooses whether to accept it |
 | `onShellIntegration` | `(state: ShellIntegrationState) => void` | — | Latest shell-reported command state; requires OSC 133 and a supporting core |
 | `onWorkingDirectory` | `(uri: string) => void` | — | Shell-reported OSC 7 URI; empty clears it. Requires a supporting core. Also accepts `onworkingdirectory`. |
+| `onSearchChange` | `(state: SearchState) => void` | — | Latest search state after query or match changes. Also accepts `onsearchchange`. |
 | `onResize` | `(cols: number, rows: number) => void` | —       | Called after the terminal is resized                                                      |
 | `onReady`  | `(wt: WTerm) => void`                  | —       | Called after initialization completes                                                     |
 | `onError`  | `(error: unknown) => void`             | —       | Called if WASM loading or initialization fails                                            |
@@ -139,7 +140,7 @@ Alt/Option-drag selects rectangular columns; Shift+Alt selects inside mouse-repo
 
 ## Terminal search
 
-Use the underlying `WTerm` instance to call `search(query, { caseSensitive })`, `findNext()`, `findPrevious()`, `getSearchState()`, and `clearSearch()`. Set its `onSearchChange` callback to update your Find controls. Access the instance through `onReady` or `bind:instance`. Search includes unmounted retained history; Ghostty also joins soft wraps. See the [search semantics and limits](../dom/README.md#terminal-search).
+Use the underlying `WTerm` instance to call `search(query, { caseSensitive })`, `findNext()`, `findPrevious()`, `getSearchState()`, and `clearSearch()`. Pass `onSearchChange` (or `onsearchchange`), or set the instance callback, to update your Find controls. Access the instance through `onReady` or `bind:instance`. Search includes unmounted retained history; Ghostty also joins soft wraps. See the [search semantics and limits](../dom/README.md#terminal-search).
 
 ## Output announcements
 

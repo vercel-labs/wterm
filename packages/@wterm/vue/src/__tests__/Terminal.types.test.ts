@@ -1,7 +1,7 @@
 import { describe, it, expectTypeOf } from "vitest";
 import { ref } from "vue";
 import { Terminal } from "../index.js";
-import type { WTerm } from "@wterm/dom";
+import type { SearchState, WTerm } from "@wterm/dom";
 
 describe("Terminal types", () => {
   it("template refs carry the imperative handle", () => {
@@ -66,6 +66,7 @@ describe("Terminal types", () => {
     expectTypeOf<Emit>().toBeCallableWith("binary", new Uint8Array());
     expectTypeOf<Emit>().toBeCallableWith("title", "new title");
     expectTypeOf<Emit>().toBeCallableWith("resize", 80, 24);
+    expectTypeOf<Emit>().toBeCallableWith("searchChange", {} as SearchState);
     expectTypeOf<Emit>().toBeCallableWith("ready", {} as WTerm);
     expectTypeOf<Emit>().toBeCallableWith("error", new Error("x"));
 

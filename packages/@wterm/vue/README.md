@@ -79,6 +79,7 @@ preserving their aspect ratio. Image canvases are decorative and
 | `clipboardWrite` | `(text: string)` | Application clipboard-write request; use `@clipboard-write` and apply a host policy. |
 | `shellIntegration` | `(state: ShellIntegrationState)` | Latest shell state; use `@shell-integration` with Ghostty and OSC 133 markers. |
 | `workingDirectory` | `(uri: string)` | Shell-reported OSC 7 URI; empty clears it. Use `@working-directory` with a supporting core. |
+| `searchChange` | `(state: SearchState)` | Latest search state after query or match changes; use `@search-change`. |
 | `resize` | `(cols: number, rows: number)` | Emitted after the terminal is resized. |
 | `ready` | `(wt: WTerm)` | Emitted once after `WTerm.init()` resolves, carrying the underlying `WTerm` instance. |
 | `error` | `(err: unknown)` | Emitted if WASM loading or initialization fails. |
@@ -152,7 +153,7 @@ Alt/Option-drag selects rectangular columns; Shift+Alt selects inside mouse-repo
 
 ## Terminal search
 
-Use the underlying `WTerm` instance to call `search(query, { caseSensitive })`, `findNext()`, `findPrevious()`, `getSearchState()`, and `clearSearch()`. Set its `onSearchChange` callback to update your Find controls. Access the instance through `ready` or the template ref’s `instance`. Search includes unmounted retained history; Ghostty also joins soft wraps. See the [search semantics and limits](../dom/README.md#terminal-search).
+Use the underlying `WTerm` instance to call `search(query, { caseSensitive })`, `findNext()`, `findPrevious()`, `getSearchState()`, and `clearSearch()`. Listen to `@search-change` or set the instance callback to update your Find controls. Access the instance through `ready` or the template ref’s `instance`. Search includes unmounted retained history; Ghostty also joins soft wraps. See the [search semantics and limits](../dom/README.md#terminal-search).
 
 ## Output announcements
 

@@ -8,6 +8,7 @@ import {
 import {
   WTerm,
   type TerminalCore,
+  type SearchState,
   type ShellIntegrationState,
   type WebMCPOptions,
 } from "@wterm/dom";
@@ -53,6 +54,7 @@ export interface TerminalProps extends Omit<
   onBell?: (count: number) => void;
   onClipboardWrite?: (text: string) => void;
   onShellIntegration?: (state: ShellIntegrationState) => void;
+  onSearchChange?: (state: SearchState) => void;
   onResize?: (cols: number, rows: number) => void;
   onReady?: (wt: WTerm) => void;
   onError?: (error: unknown) => void;
@@ -89,6 +91,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
     onBell,
     onClipboardWrite,
     onShellIntegration,
+    onSearchChange,
     onResize,
     onReady,
     onError,
@@ -107,6 +110,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
     onBell,
     onClipboardWrite,
     onShellIntegration,
+    onSearchChange,
     onResize,
     onReady,
     onError,
@@ -116,20 +120,23 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   const latestSizeRef = useRef({ cols, rows });
   const previousAutoResizeRef = useRef(autoResize);
 
-  callbacksRef.current = {
-    onData,
-    onBinary,
-    onTitle,
-    onWorkingDirectory,
-    onBell,
-    onClipboardWrite,
-    onShellIntegration,
-    onResize,
-    onReady,
-    onError,
-  };
-  autoResizeRef.current = autoResize;
-  latestSizeRef.current = { cols, rows };
+  useLayoutEffect(() => {
+    callbacksRef.current = {
+      onData,
+      onBinary,
+      onTitle,
+      onWorkingDirectory,
+      onBell,
+      onClipboardWrite,
+      onShellIntegration,
+      onSearchChange,
+      onResize,
+      onReady,
+      onError,
+    };
+    autoResizeRef.current = autoResize;
+    latestSizeRef.current = { cols, rows };
+  });
 
   // React 18 ignores cleanup functions returned by callback refs and calls the
   // ref with null, so the terminal lifecycle lives in a layout effect that both
@@ -176,6 +183,8 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
         callbacksRef.current.onClipboardWrite?.(text),
       onShellIntegration: (state: ShellIntegrationState) =>
         callbacksRef.current.onShellIntegration?.(state),
+      onSearchChange: (state: SearchState) =>
+        callbacksRef.current.onSearchChange?.(state),
       onResize: (c: number, r: number) => callbacksRef.current.onResize?.(c, r),
     });
 
@@ -230,30 +239,33 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
     },
   }));
 
-  // Sync props to the existing instance (render-time checks)
-  const wt = wtermRef.current;
-  if (wt?.bridge) {
-    if (
-      !autoResizeRef.current &&
-      (previousAutoResizeRef.current ||
-        requestedSizeRef.current.cols !== cols ||
-        requestedSizeRef.current.rows !== rows)
-    ) {
-      wt.resize(cols, rows);
-      requestedSizeRef.current = { cols, rows };
+  useLayoutEffect(() => {
+    const wt = wtermRef.current;
+    if (wt) {
+      if (
+        wt.bridge &&
+        !autoResize &&
+        (previousAutoResizeRef.current ||
+          requestedSizeRef.current.cols !== cols ||
+          requestedSizeRef.current.rows !== rows)
+      ) {
+        wt.resize(cols, rows);
+        requestedSizeRef.current = { cols, rows };
+      }
+      if (onData && !wt.onData) {
+        wt.onData = (data: string) => callbacksRef.current.onData?.(data);
+      } else if (!onData && wt.onData) {
+        wt.onData = null;
+      }
+      if (onBinary && !wt.onBinary) {
+        wt.onBinary = (data: Uint8Array) =>
+          callbacksRef.current.onBinary?.(data);
+      } else if (!onBinary && wt.onBinary) {
+        wt.onBinary = null;
+      }
     }
-    if (onData && !wt.onData) {
-      wt.onData = (data: string) => callbacksRef.current.onData?.(data);
-    } else if (!onData && wt.onData) {
-      wt.onData = null;
-    }
-    if (onBinary && !wt.onBinary) {
-      wt.onBinary = (data: Uint8Array) => callbacksRef.current.onBinary?.(data);
-    } else if (!onBinary && wt.onBinary) {
-      wt.onBinary = null;
-    }
-  }
-  previousAutoResizeRef.current = autoResize;
+    previousAutoResizeRef.current = autoResize;
+  });
 
   // Update individual classes after React commits so blink changes preserve
   // the focus and scrollback classes managed by WTerm.

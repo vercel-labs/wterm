@@ -22,6 +22,7 @@ vi.mock("@wterm/dom", () => {
     this.onBell = options?.onBell ?? null;
     this.onClipboardWrite = options?.onClipboardWrite ?? null;
     this.onShellIntegration = options?.onShellIntegration ?? null;
+    this.onSearchChange = options?.onSearchChange ?? null;
     this.onResize = options?.onResize ?? null;
     this.autoResize = options?.autoResize !== false;
     this.write = vi.fn();
@@ -342,6 +343,39 @@ describe("Terminal component", () => {
     lastWTermInstance.onShellIntegration(state);
     expect(onShellIntegration).toHaveBeenCalledExactlyOnceWith(state);
     expect(onshellintegration).toHaveBeenCalledExactlyOnceWith(state);
+  });
+
+  it("forwards search state through both callback styles", async () => {
+    const onSearchChange = vi.fn();
+    const onsearchchange = vi.fn();
+    const result = render(Terminal, {
+      props: { onSearchChange, onsearchchange },
+    });
+    await Promise.resolve();
+    expect(result.getByRole("group").hasAttribute("onSearchChange")).toBe(
+      false,
+    );
+    expect(result.getByRole("group").hasAttribute("onsearchchange")).toBe(
+      false,
+    );
+    const state = {
+      query: "needle",
+      caseSensitive: false,
+      count: 1,
+      activeIndex: 0,
+      searching: false,
+      limited: false,
+    };
+    expect(lastWTermInstance.onSearchChange).toBeTypeOf("function");
+    lastWTermInstance.onSearchChange(state);
+    expect(onSearchChange).toHaveBeenCalledExactlyOnceWith(state);
+    expect(onsearchchange).toHaveBeenCalledExactlyOnceWith(state);
+
+    const next = vi.fn();
+    await result.rerender({ onSearchChange: next });
+    const updated = { ...state, count: 2, activeIndex: 1 };
+    lastWTermInstance.onSearchChange(updated);
+    expect(next).toHaveBeenCalledExactlyOnceWith(updated);
   });
 
   it("forwards directory reports through both callback styles and updates without remounting", async () => {
