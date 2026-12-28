@@ -1357,7 +1357,12 @@ export class WTerm {
   }
 
   private _syncText(): void {
-    if (!this.renderer?.textStale || this._destroyed) return;
+    if (
+      !this.renderer?.textStale ||
+      !this._canRender() ||
+      this._synchronizedOutputState === "held"
+    )
+      return;
     this.renderer.requestText();
     this._doRender();
   }

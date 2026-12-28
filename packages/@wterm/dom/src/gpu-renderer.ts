@@ -51,7 +51,7 @@ void main() {
   vec2 pos = origin + corner * vec2(cellSize.x * w, cellSize.y);
   gl_Position = vec4(pos / viewSize * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
   vec2 slotOrigin = vec2(float(slot & 65535u), float(slot >> 16)) * slotSize;
-  vUv = (slotOrigin + corner * vec2(slotSize.x * w, slotSize.y)) / atlasSize;
+  vUv = (slotOrigin + corner * vec2(cellSize.x * w, cellSize.y)) / atlasSize;
   vLocal = corner * vec2(w, 1.0);
   vBg = unpack(bg);
   vFg = unpack(fg);
@@ -106,7 +106,7 @@ void main() {
   if ((deco & ${DECO_CURSOR_UNDERLINE}u) != 0u && py >= cellSize.y - cursorThick) c = cursorColor;
   if ((deco & ${DECO_CURSOR_HOLLOW}u) != 0u) {
     vec2 px = vLocal * cellSize;
-    float edge = min(min(px.x, cellSize.x - px.x), min(px.y, cellSize.y - px.y));
+    float edge = min(min(px.x, cellSize.x * vSpan - px.x), min(px.y, cellSize.y - px.y));
     if (edge < max(1.0, floor(cellSize.x / 10.0))) c = cursorColor;
   }
   color = c;
@@ -117,6 +117,7 @@ export interface GpuMetrics {
   rowHeight: number;
   fontFamily: string;
   fontSize: number;
+  fontWeight?: string;
 }
 
 export interface GpuPalette {
@@ -177,6 +178,8 @@ export type GpuCursor = {
 /** Glyph atlas for one font at one device pixel ratio, shared by terminals. */
 class GlyphAtlas {
   readonly texture: WebGLTexture;
+  readonly cellW: number;
+  readonly cellH: number;
   readonly slotW: number;
   readonly slotH: number;
   private canvas: OffscreenCanvas;
@@ -190,13 +193,15 @@ class GlyphAtlas {
 
   constructor(
     private gl: WebGL2RenderingContext,
-    private font: { family: string; size: number },
+    private font: { family: string; size: number; weight?: string },
     readonly dpr: number,
     charWidth: number,
     rowHeight: number,
   ) {
-    this.slotW = Math.ceil(charWidth * dpr);
-    this.slotH = Math.ceil(rowHeight * dpr);
+    this.cellW = charWidth * dpr;
+    this.cellH = rowHeight * dpr;
+    this.slotW = Math.ceil(this.cellW);
+    this.slotH = Math.ceil(this.cellH);
     // Wide glyphs take two adjacent slots, so rows hold an even number.
     this.slotsPerRow = Math.floor(ATLAS_SIZE / this.slotW) & ~1;
     this.canvas = new OffscreenCanvas(ATLAS_SIZE, ATLAS_SIZE);
@@ -246,16 +251,23 @@ class GlyphAtlas {
     const ctx = this.ctx;
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x, y, this.slotW * span, this.slotH);
+    ctx.rect(x, y, Math.ceil(this.cellW * span), this.slotH);
     ctx.clip();
-    ctx.font = `${italic ? "italic " : ""}${bold ? "bold " : ""}${this.font.size * this.dpr}px ${this.font.family}`;
+    const weight = bold
+      ? "bold "
+      : this.font.weight &&
+          this.font.weight !== "400" &&
+          this.font.weight !== "normal"
+        ? `${this.font.weight} `
+        : "";
+    ctx.font = `${italic ? "italic " : ""}${weight}${this.font.size * this.dpr}px ${this.font.family}`;
     // Center the font box in the row the way CSS line-height does.
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#fff";
     const fm = ctx.measureText("M");
     const ascent = fm.fontBoundingBoxAscent;
     const descent = fm.fontBoundingBoxDescent;
-    ctx.fillText(text, x, y + (this.slotH - (ascent + descent)) / 2 + ascent);
+    ctx.fillText(text, x, y + (this.cellH - (ascent + descent)) / 2 + ascent);
     ctx.restore();
     const color =
       /\p{Extended_Pictographic}/u.test(text) &&
@@ -435,12 +447,16 @@ class GpuContext {
   }
 
   atlas(metrics: GpuMetrics, dpr: number): GlyphAtlas {
-    const key = `${metrics.fontFamily}|${metrics.fontSize}|${metrics.charWidth}|${metrics.rowHeight}|${dpr}`;
+    const key = `${metrics.fontFamily}|${metrics.fontSize}|${metrics.fontWeight ?? ""}|${metrics.charWidth}|${metrics.rowHeight}|${dpr}`;
     let atlas = this.atlases.get(key);
     if (!atlas) {
       atlas = new GlyphAtlas(
         this.gl,
-        { family: metrics.fontFamily, size: metrics.fontSize },
+        {
+          family: metrics.fontFamily,
+          size: metrics.fontSize,
+          weight: metrics.fontWeight,
+        },
         dpr,
         metrics.charWidth,
         metrics.rowHeight,
@@ -569,10 +585,10 @@ export class GpuGrid {
       this.rows = rows;
       this.dpr = dpr;
       this.data = new Uint32Array(cols * rows * STRIDE);
-      const w = cols * metrics.charWidth;
-      const h = rows * metrics.rowHeight;
-      this.canvas.style.width = `${w}px`;
-      this.canvas.style.height = `${h}px`;
+      const width = Math.ceil(cols * metrics.charWidth * dpr);
+      const height = Math.ceil(rows * metrics.rowHeight * dpr);
+      this.canvas.style.width = `${width / dpr}px`;
+      this.canvas.style.height = `${height / dpr}px`;
       const gl = this.ctx.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
       gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
@@ -600,7 +616,11 @@ export class GpuGrid {
     for (let col = 0; col < this.cols; col++, o += STRIDE) {
       const cell: CellData = core.getCell(row, col);
       data[o] = col | (row << 16);
-      if (cell.width === 0) {
+      const continuesWide =
+        cell.width === 0 &&
+        col > 0 &&
+        (core.getCell(row, col - 1).width ?? 1) === 2;
+      if (continuesWide) {
         data[o + 5] = 0;
         continue;
       }
@@ -613,11 +633,13 @@ export class GpuGrid {
       const hidden = (flags & FLAG_INVISIBLE) !== 0;
       // Dim blends toward the background on the CPU so the shader keeps one mix.
       if (flags & FLAG_DIM) fg = blend(fg, bg, 0.5);
-      const wide = cell.width === 2 && col + 1 < this.cols;
-      const text = hidden
-        ? ""
-        : ((cell as CellData & { chars?: string }).chars ??
-          (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
+      const clippedWide = cell.width === 2 && col + 1 >= this.cols;
+      const wide = cell.width === 2 && !clippedWide;
+      const text =
+        hidden || clippedWide || cell.width === 0
+          ? ""
+          : ((cell as CellData & { chars?: string }).chars ??
+            (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
       const mask = text && text.length <= 2 ? blockMask(cell.char) : 0;
       let deco = 0;
       if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
@@ -662,8 +684,8 @@ export class GpuGrid {
   ): boolean {
     const dpr = window.devicePixelRatio || 1;
     return (
-      Math.round(cols * charWidth * dpr) <= TILE_SIZE &&
-      Math.round(rows * rowHeight * dpr) <= TILE_SIZE
+      Math.ceil(cols * charWidth * dpr) <= TILE_SIZE &&
+      Math.ceil(rows * rowHeight * dpr) <= TILE_SIZE
     );
   }
 
@@ -676,12 +698,24 @@ export class GpuGrid {
     if (ctx.contextLost || !this.metrics || !this.atlas) return;
     const gl = ctx.gl;
     const m = this.metrics;
-    const width = Math.round(this.cols * m.charWidth * this.dpr);
-    const height = Math.round(this.rows * m.rowHeight * this.dpr);
+    const width = Math.ceil(this.cols * m.charWidth * this.dpr);
+    const height = Math.ceil(this.rows * m.rowHeight * this.dpr);
     const tile = ctx.tile(width, height);
     if (!tile) return;
     // GL's origin is bottom-left; tiles are addressed from the top for drawImage.
-    gl.viewport(tile.x, TILE_SIZE - tile.y - height, width, height);
+    const tileY = TILE_SIZE - tile.y - height;
+    gl.viewport(tile.x, tileY, width, height);
+    const bg = this.palette!.bg;
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(tile.x, tileY, width, height);
+    gl.clearColor(
+      ((bg >> 16) & 255) / 255,
+      ((bg >> 8) & 255) / 255,
+      (bg & 255) / 255,
+      1,
+    );
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
     gl.useProgram(ctx.program);
     this.atlas.bind(0);
     gl.uniform1i(ctx.uniforms.atlas, 0);
@@ -704,10 +738,18 @@ export class GpuGrid {
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     const c = this.cursor;
-    const o =
+    let o =
       c?.visible && c.row < this.rows && c.col < this.cols
         ? (c.row * this.cols + c.col) * STRIDE
         : -1;
+    if (
+      o >= STRIDE &&
+      this.data[o + 5] === 0 &&
+      c!.col > 0 &&
+      this.data[o - STRIDE + 5] === 2
+    ) {
+      o -= STRIDE;
+    }
     if (o >= 0) {
       const saved = this.data.slice(o, o + STRIDE);
       if (!c!.focused) {
