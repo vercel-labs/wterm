@@ -2641,6 +2641,69 @@ describe("WTerm", () => {
 
       expect(element.scrollTop).toBe(289);
     });
+
+    it("releases a deep textarea position before measuring image-flow scrollHeight", async () => {
+      let scrollback = 600;
+      let cursor = { row: 23, col: 0, visible: true };
+      vi.mocked(mockBridge.getScrollbackCount).mockImplementation(
+        () => scrollback,
+      );
+      vi.mocked(mockBridge.getCursor).mockImplementation(() => cursor);
+      vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+        cb(performance.now());
+        return 1;
+      });
+      vi.spyOn(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+      ).mockImplementation(function (this: HTMLElement) {
+        if (
+          this.classList.contains("term-row") &&
+          !this.classList.contains("term-scrollback-row")
+        ) {
+          return {
+            left: 0,
+            top: scrollback * 17 - element.scrollTop,
+            width: 640,
+            height: 17,
+          } as DOMRect;
+        }
+        return { left: 0, top: 0, width: 8, height: 17 } as DOMRect;
+      });
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        value: 408,
+      });
+      Object.defineProperty(element, "scrollHeight", {
+        configurable: true,
+        get: () => {
+          const ta = element.querySelector("textarea");
+          const taBottom = ta ? (parseFloat(ta.style.top) || 0) + 1 : 0;
+          return Math.max((scrollback + 24) * 17 + 100, taBottom);
+        },
+      });
+      installScrollTop(0, (value) =>
+        Math.max(0, Math.min(value, element.scrollHeight - 408)),
+      );
+
+      const term = new WTerm(element, { autoResize: false });
+      await term.init();
+      vi.spyOn(Renderer.prototype, "hasImageFlow", "get").mockReturnValue(true);
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event("scroll"));
+      term.focus();
+      const ta = element.querySelector("textarea")!;
+      expect(parseFloat(ta.style.top)).toBe((600 + 23) * 17);
+
+      // Clear scrollback while an inline image remains on screen.
+      scrollback = 0;
+      cursor = { row: 0, col: 0, visible: true };
+      term.write("\x1b[3J\x1b[H\x1b[2J");
+
+      expect(parseFloat(ta.style.top)).toBe(0);
+      expect(element.scrollHeight).toBe(24 * 17 + 100);
+      expect(element.scrollTop).toBe(100);
+    });
   });
 
   describe("wheel reports", () => {
