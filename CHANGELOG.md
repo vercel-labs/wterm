@@ -1,8 +1,44 @@
 # Changelog
 
-## 0.6.1
+## 0.6.2
 
 <!-- release:start -->
+
+### New Features
+
+- **`hasSelection()`:** `@wterm/dom` reports whether the terminal holds a selection, including a Select All scan that has not finished yet and a browser selection inside the terminal.
+
+### Improvements
+
+- **SIMD128 in the built-in core:** the bundled `wterm.wasm` is built with wasm32 SIMD128 and a bounded ASCII fast path, so plain text parses faster. The binary is about 88 KB and needs a runtime with SIMD128, and a scalar build served with `wasmUrl` covers older ones.
+- **Ghostty `Terminal.print`:** `@wterm/ghostty` prints cells through the verified wasm32 fast path, so output-heavy sessions parse faster.
+- **Batched output in the built-in core:** REP runs are printed in batches and settled scroll laps collapse into one, which speeds up repeated characters and full-screen redraws.
+
+### Bug Fixes
+
+- **OSC 10, 11 and 12 in the built-in core:** colors an application sets now reach the renderer, queries answer with them, OSC 110 to 112 drop them, and `getColorOverrides()` exposes them from the WASM bridge and `WorkerCore`.
+- **REP, insert mode, DECOM and IL/DL:** the built-in core repeats the last printed grapheme for REP, shifts rows in insert mode, addresses rows from the top margin under DECOM, and resets the cursor column after IL and DL, so ncurses programs under `TERM=xterm-256color` land in the right cells.
+- **Fractional row heights:** the `@wterm/dom` cell canvas moves each live band from its own rounded row edges instead of a fixed stride, so rows are no longer shifted or clipped.
+- **Terminal-initiated resize:** `@wterm/ghostty` syncs the viewport dimensions after the terminal resizes itself.
+- **Wheel tracking:** `@wterm/dom` clears the sub-row wheel remainder when a mouse-tracking session ends, even when no pointer event arrives while tracking is off.
+- **Large scroll steps:** history is mounted ahead of a thumb drag or a fast wheel step, so the spacer no longer shows as a blank band.
+- **Find results:** results stay in place across writes, and Firefox no longer jitters while scrolling.
+- **Copying a selection:** virtualized history is filled before the copy, so a selection that reaches into history copies whole.
+- **Scroll position:** redundant `scrollTop` writes are skipped, the scroll position survives focus reports, and SGR wheel travel is normalized.
+- **macOS Control+V:** Control+V reaches the application as `0x16` while Command+V stays paste.
+- **Touch input:** the hidden textarea repositions when the buffer shrinks, and soft-keyboard edits no longer double words.
+- **Box drawing:** `--term-block-bg` gives translucent block elements a fallback color, quadrant fills use one full-cell gradient, and box strokes paint on an overlapped layer without seams.
+- **React 18 unmount:** `@wterm/react` creates and destroys the terminal in `useLayoutEffect`, so registered tools are cleaned up and a torn-down instance never calls `onReady` or `onError`.
+- **Worker source maps:** the published `@wterm/core` worker maps carry the TypeScript sources.
+
+### Contributors
+
+- @Railly
+- @ctate
+
+<!-- release:end -->
+
+## 0.6.1
 
 ### Bug Fixes
 
@@ -16,8 +52,6 @@
 
 - @Railly
 - @ctate
-
-<!-- release:end -->
 
 ## 0.6.0
 
