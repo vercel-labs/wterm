@@ -3,7 +3,8 @@ import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalCore } from "@wterm/core";
 import { GhosttyCore } from "../../../ghostty/src/ghostty-core.js";
-import { TextCapture } from "../text-capture.js";
+import { extractRowText } from "../buffer.js";
+import { scanText, TextCapture } from "../text-capture.js";
 import { WTerm } from "../wterm.js";
 
 const wasm = readFileSync(
@@ -153,5 +154,62 @@ describe("terminal text snapshots", () => {
   it("rejects reads after destruction", async () => {
     term.destroy();
     await expect(term.readText()).rejects.toThrow("not initialized");
+  });
+
+  it("uses bulk row text and skips cells", () => {
+    const getCell = vi.fn((_row: number, col: number) => ({ char: 65 + col }));
+    const readRowText = vi.fn(
+      (..._args: [boolean, number, number, number, boolean]) =>
+        "bulk" as string | null,
+    );
+    const core = {
+      getCols: () => 3,
+      getScrollbackLineLen: () => 4,
+      getCell,
+      getScrollbackCell: getCell,
+      readRowText,
+    } as unknown as TerminalCore;
+    expect(extractRowText(core, 0, 0, 0, 3, true)).toBe("bulk");
+    expect(readRowText).toHaveBeenCalledWith(false, 0, 0, 3, true);
+    expect(getCell).not.toHaveBeenCalled();
+    readRowText.mockReturnValue(null);
+    expect(extractRowText(core, 0, 0, 0, 3, false)).toBe("ABC");
+    expect(getCell).toHaveBeenCalledTimes(3);
+    getCell.mockClear();
+    readRowText.mockReturnValue("history");
+    expect(extractRowText(core, 1, 0, 0, 4, false)).toBe("history");
+    expect(readRowText).toHaveBeenLastCalledWith(true, 0, 0, 4, false);
+    expect(getCell).not.toHaveBeenCalled();
+  });
+
+  it("uses bulk row text for scanText and falls back on null", () => {
+    const rows = ["AB", "CD"];
+    const cell = (r: number, c: number) => ({
+      char: rows[r].charCodeAt(c),
+    });
+    const getCell = vi.fn(cell);
+    const readRowText = vi.fn(
+      (_h: boolean, i: number, s: number, e: number): string | null =>
+        rows[i].slice(s, e),
+    );
+    const core = {
+      getCell,
+      getScrollbackCount: () => 0,
+      getRows: () => 2,
+      getCols: () => 2,
+      readRowText,
+    } as unknown as TerminalCore;
+    const drain = () => {
+      const scan = scanText(core);
+      let next = scan.next();
+      while (!next.done) next = scan.next();
+      return next.value;
+    };
+    expect(drain()).toBe("AB\nCD");
+    expect(readRowText).toHaveBeenCalledTimes(2);
+    expect(getCell).not.toHaveBeenCalled();
+    readRowText.mockReturnValue(null);
+    expect(drain()).toBe("AB\nCD");
+    expect(getCell).toHaveBeenCalledTimes(4);
   });
 });

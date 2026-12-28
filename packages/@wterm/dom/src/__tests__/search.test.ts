@@ -735,3 +735,70 @@ describe("retained search results", () => {
     });
   });
 });
+
+describe("bulk row text search", () => {
+  const rows = ["skip", "target", "abcd", "efgh", "ΟΣ", "end  ", "other"];
+  const history = 2;
+  const cols = 6;
+  const meta = [
+    { continuesPrevious: false, wrapsToNext: true },
+    { continuesPrevious: true, wrapsToNext: false },
+  ];
+  function build(withBulk: boolean) {
+    const cell = (s: string, c: number) => ({ char: s.charCodeAt(c) || 32 });
+    const getCell = vi.fn((r: number, c: number) => cell(rows[history + r], c));
+    const getScrollbackCell = vi.fn((o: number, c: number) =>
+      cell(rows[history - 1 - o], c),
+    );
+    const readRowText = vi.fn(
+      (h: boolean, i: number, s: number, e: number, trim: boolean) => {
+        const source = rows[h ? history - 1 - i : history + i];
+        const text = source.padEnd(cols, " ").slice(s, e);
+        return trim ? text.replace(/ +$/, "") : text;
+      },
+    );
+    const core = {
+      getScrollbackCount: () => history,
+      getRows: () => rows.length - history,
+      getCols: () => cols,
+      getScrollbackLineLen: (o: number) => rows[history - 1 - o].length,
+      getCell,
+      getScrollbackCell,
+      getRowMetadata: (r: number) => meta[r] ?? null,
+      ...(withBulk ? { readRowText } : {}),
+    } as unknown as Parameters<typeof scanSearch>[0];
+    return { core, getCell, getScrollbackCell, readRowText };
+  }
+  const find = (
+    core: Parameters<typeof scanSearch>[0],
+    query: string,
+    sensitive = false,
+  ) =>
+    Array.from(scanSearch(core, query, sensitive)).filter(
+      (match) => match !== null,
+    );
+
+  it("skips non-matching standalone rows without reading cells", () => {
+    const m = build(true);
+    const cells = m.getCell.mock.calls;
+    const sb = m.getScrollbackCell.mock.calls;
+    const bulk = m.readRowText.mock.calls;
+    expect(find(m.core, "target")).toHaveLength(1);
+    expect(cells.every(([row]) => row < 2)).toBe(true);
+    expect(sb.every(([offset]) => offset === 0)).toBe(true);
+    expect(bulk.some(([h, i]) => !h && i < 2)).toBe(false);
+  });
+
+  it("matches with and without bulk text across wraps, spaces and case", () => {
+    const fast = build(true);
+    const slow = build(false);
+    for (const query of ["target", "cd  ef", "end   ", "οσ", "absent"]) {
+      const sensitive = query === "end   " || query === "absent";
+      expect(find(fast.core, query, sensitive)).toEqual(
+        find(slow.core, query, sensitive),
+      );
+    }
+    for (const query of ["cd  ef", "end   ", "οσ"])
+      expect(find(fast.core, query)).toHaveLength(1);
+  });
+});
