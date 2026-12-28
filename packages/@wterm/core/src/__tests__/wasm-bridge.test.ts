@@ -824,4 +824,97 @@ describe("WasmBridge", () => {
       expect(bridge.getScrollbackDiscardedCount()).toBeGreaterThan(0);
     });
   });
+
+  describe("readRow", () => {
+    it("packs the same cells getCell reports", () => {
+      bridge.writeString(
+        "\x1b[1;1H\x1b[31;44;1mA\x1b[0m\x1b[1;3H\x1b[38;2;10;20;30mB",
+      );
+      bridge.writeString("\x1b[2;1H\x1b[38;5;196mC");
+      const view = bridge.readRow(0)!;
+      expect(view).not.toBeNull();
+      expect(view.cols).toBe(80);
+      for (const col of [0, 1, 2]) {
+        const cell = bridge.getCell(0, col);
+        const packed = view.words[view.offset + col * 3];
+        const colors = view.words[view.offset + col * 3 + 1];
+        const meta = view.words[view.offset + col * 3 + 2];
+        expect(packed).toBe(cell.char);
+        expect(colors & 0xffff).toBe(cell.fg);
+        expect(colors >>> 16).toBe(cell.bg);
+        expect(meta & 0xff).toBe(cell.flags);
+        expect((meta >>> 8) & 0xff).toBe(cell.width ?? 1);
+      }
+      const b = bridge.getCell(0, 2);
+      expect(b.fgRgb).toBe(0x0a141e);
+      expect(view.rgb!(view.words[view.offset + 2 * 3 + 1] & 0xffff)).toBe(
+        0x0a141e,
+      );
+    });
+
+    it("resolves grapheme clusters through the view", () => {
+      bridge.writeString("e\u0301x");
+      const view = bridge.readRow(0)!;
+      const packed = view.words[view.offset];
+      expect(packed).toBeGreaterThanOrEqual(0x80000000);
+      expect(view.cluster!(packed)).toBe("e\u0301");
+      const next = view.words[view.offset + 3];
+      expect(next).toBe(120);
+      expect(view.cluster!(next)).toBeUndefined();
+    });
+
+    it("returns one reused view and rejects rows outside the grid", () => {
+      const first = bridge.readRow(0);
+      const second = bridge.readRow(1);
+      expect(second).toBe(first);
+      expect(first!.offset).toBeGreaterThan(0);
+      for (const row of [
+        -1,
+        bridge.getRows(),
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ])
+        expect(bridge.readRow(row)).toBeNull();
+    });
+
+    it("declines rows when the cell layout is not the packed one", () => {
+      const mutable = bridge as unknown as { cellSize: number };
+      const cellSize = mutable.cellSize;
+      try {
+        mutable.cellSize = cellSize + 4;
+        expect(bridge.readRow(0)).toBeNull();
+      } finally {
+        mutable.cellSize = cellSize;
+      }
+      expect(bridge.readRow(0)).not.toBeNull();
+    });
+
+    it("re-points a borrowed view after the linear memory grows", () => {
+      bridge.writeString("borrowed");
+      const memory = (bridge as unknown as { memory: WebAssembly.Memory })
+        .memory;
+      const before = bridge.readRow(0)!;
+      const stale = before.words;
+      expect(stale.buffer).toBe(memory.buffer);
+      expect(stale[before.offset]).toBe("b".charCodeAt(0));
+      const buffer = memory.buffer;
+      for (let i = 0; i < 40 && memory.buffer === buffer; i++)
+        bridge.writeString(
+          Array.from({ length: 100 }, () => "x".repeat(80)).join("\r\n"),
+        );
+      expect(memory.buffer).not.toBe(buffer);
+      // The borrowed words belonged to the old memory and are now detached.
+      expect(stale.buffer).toBe(buffer);
+      expect(stale.byteLength).toBe(0);
+
+      const row = bridge.getRows() - 1;
+      const after = bridge.readRow(row)!;
+      expect(after).toBe(before);
+      expect(after.words === stale).toBe(false);
+      expect(after.words.buffer).toBe(memory.buffer);
+      expect(after.words[after.offset]).toBe(bridge.getCell(row, 0).char);
+    });
+  });
 });

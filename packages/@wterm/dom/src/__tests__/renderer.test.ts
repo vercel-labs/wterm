@@ -137,6 +137,28 @@ describe("Renderer", () => {
     renderer.destroy();
   });
 
+  it("keeps one row node per row when a core repeats an id", () => {
+    const cells = ["a", "b"].map((text) => [makeCell(text)]);
+    let ids = [1, 2];
+    const bridge = {
+      ...createMockBridge(1, 2, cells),
+      getRowId: (row: number) => ids[row],
+      isDirtyRow: () => true,
+      isRowContentDirty: () => true,
+    };
+    const renderer = new Renderer(container);
+    renderer.render(bridge);
+    cells[0][0] = makeCell("c");
+    cells[1][0] = makeCell("d");
+    ids = [1, 1];
+    renderer.render(bridge);
+    const rows = Array.from(container.querySelectorAll(".term-row"));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).not.toBe(rows[1]);
+    expect(rows.map((row) => row.textContent)).toEqual(["c", "d"]);
+    renderer.destroy();
+  });
+
   describe("cell canvas", () => {
     const viewport = {
       scrollTop: 0,

@@ -13,41 +13,67 @@ const FLAG_STRIKETHROUGH = 0x80;
 const DECO_UNDERLINE = 1;
 const DECO_STRIKE = 2;
 const DECO_COLOR_GLYPH = 4;
-const DECO_CURSOR_BAR = 8;
-const DECO_CURSOR_UNDERLINE = 16;
-const DECO_CURSOR_HOLLOW = 32;
 
-// Words per instance: cell (col | row << 16), bg rgba, fg rgba, glyph slot,
-// block element mask and decorations (mask | deco << 16), span in cells.
-const STRIDE = 6;
+// Cursor modes the shader applies over the cell it covers.
+const CURSOR_NONE = 0;
+const CURSOR_BLOCK = 1;
+const CURSOR_BAR = 2;
+const CURSOR_UNDERLINE = 3;
+const CURSOR_HOLLOW = 4;
+
+/** Words per cell in a borrowed row view: see TerminalRowView in @wterm/core. */
+const CELL_WORDS = 3;
+
+// Words per instance: bg rgba, fg rgba, glyph slot, block element mask and
+// decorations (mask | deco << 16), span in cells. The row and column of an
+// instance come from its slot and the row map, so scrolling rewrites nothing.
+const STRIDE = 5;
 const ATLAS_SIZE = 2048;
 // Shared render target; one browser frame of terminals packs into it.
 const TILE_SIZE = 4096;
+// One byte of the row map addresses one instance slot, so 16 uvec4 hold 256 rows.
+const ROW_MAP_UNIFORMS = 16;
+const ROW_MAP_WORDS = ROW_MAP_UNIFORMS * 4;
+const MAX_ROWS = ROW_MAP_WORDS * 4;
+// Past this many disjoint dirty ranges one full upload is cheaper.
+const MAX_UPLOAD_RANGES = 8;
 
 const VERTEX = `#version 300 es
 layout(location = 0) in vec2 corner;
-layout(location = 1) in uint cell;
-layout(location = 2) in uint bg;
-layout(location = 3) in uint fg;
-layout(location = 4) in uint slot;
-layout(location = 5) in uint misc;
-layout(location = 6) in uint span;
+layout(location = 1) in uint bg;
+layout(location = 2) in uint fg;
+layout(location = 3) in uint slot;
+layout(location = 4) in uint misc;
+layout(location = 5) in uint span;
 uniform vec2 cellSize;
 uniform vec2 viewSize;
 uniform vec2 slotSize;
 uniform float atlasSize;
+uniform uint cols;
+uniform uvec4 rowMap[${ROW_MAP_UNIFORMS}];
+uniform uvec2 cursorCell;
+uniform uint cursorMode;
 out vec2 vLocal;
 out vec2 vUv;
 flat out vec4 vBg;
 flat out vec4 vFg;
 flat out uint vMisc;
-flat out float vSpan;
+flat out uint vCursor;
 vec4 unpack(uint c) {
   return vec4(float((c >> 24) & 255u), float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0;
 }
 void main() {
+  // Instances live in fixed slots; the row map says which display row each slot
+  // paints, so a full-screen scroll rotates the map instead of every row.
+  uint index = uint(gl_InstanceID);
+  uint place = index / cols;
+  uint col = index - place * cols;
+  uvec4 pack = rowMap[place >> 4u];
+  uint part = (place >> 2u) & 3u;
+  uint word = part == 0u ? pack.x : part == 1u ? pack.y : part == 2u ? pack.z : pack.w;
+  uint row = (word >> ((place & 3u) * 8u)) & 255u;
   float w = float(span);
-  vec2 origin = vec2(float(cell & 65535u), float(cell >> 16)) * cellSize;
+  vec2 origin = vec2(float(col), float(row)) * cellSize;
   vec2 pos = origin + corner * vec2(cellSize.x * w, cellSize.y);
   gl_Position = vec4(pos / viewSize * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
   vec2 slotOrigin = vec2(float(slot & 65535u), float(slot >> 16)) * slotSize;
@@ -56,7 +82,7 @@ void main() {
   vBg = unpack(bg);
   vFg = unpack(fg);
   vMisc = misc;
-  vSpan = w;
+  vCursor = (col == cursorCell.x && row == cursorCell.y) ? cursorMode : 0u;
 }`;
 
 const FRAGMENT = `#version 300 es
@@ -66,7 +92,7 @@ in vec2 vUv;
 flat in vec4 vBg;
 flat in vec4 vFg;
 flat in uint vMisc;
-flat in float vSpan;
+flat in uint vCursor;
 uniform sampler2D atlas;
 uniform vec2 cellSize;
 uniform vec4 cursorColor;
@@ -89,22 +115,26 @@ float block(uint mask, vec2 p) {
 void main() {
   uint mask = vMisc & 65535u;
   uint deco = vMisc >> 16;
-  vec4 c = vBg;
+  // A block cursor swaps the cell's own colors, like inverting selected text.
+  bool inverted = vCursor == ${CURSOR_BLOCK}u;
+  vec4 base = inverted ? cursorColor : vBg;
+  vec4 ink = inverted ? vBg : vFg;
+  vec4 c;
   if (mask != 0u) {
-    c = mix(vBg, vFg, block(mask, vec2(vLocal.x, vLocal.y)));
+    c = mix(base, ink, block(mask, vec2(vLocal.x, vLocal.y)));
   } else {
     vec4 t = texture(atlas, vUv);
-    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(mix(vBg.rgb, t.rgb / max(t.a, 0.001), t.a), 1.0);
-    else c = mix(vBg, vFg, t.a);
+    if ((deco & ${DECO_COLOR_GLYPH}u) != 0u) c = vec4(mix(base.rgb, t.rgb / max(t.a, 0.001), t.a), 1.0);
+    else c = mix(base, ink, t.a);
   }
   float py = vLocal.y * cellSize.y;
   float thick = max(1.0, floor(cellSize.y / 16.0));
-  if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = vFg;
-  if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = vFg;
+  if ((deco & ${DECO_UNDERLINE}u) != 0u && py >= cellSize.y - 2.0 * thick && py < cellSize.y - thick) c = ink;
+  if ((deco & ${DECO_STRIKE}u) != 0u && abs(py - cellSize.y * 0.5) < thick * 0.5 + 0.5) c = ink;
   float cursorThick = max(2.0, floor(cellSize.x / 8.0));
-  if ((deco & ${DECO_CURSOR_BAR}u) != 0u && vLocal.x * cellSize.x < cursorThick) c = cursorColor;
-  if ((deco & ${DECO_CURSOR_UNDERLINE}u) != 0u && py >= cellSize.y - cursorThick) c = cursorColor;
-  if ((deco & ${DECO_CURSOR_HOLLOW}u) != 0u) {
+  if (vCursor == ${CURSOR_BAR}u && vLocal.x * cellSize.x < cursorThick) c = cursorColor;
+  if (vCursor == ${CURSOR_UNDERLINE}u && py >= cellSize.y - cursorThick) c = cursorColor;
+  if (vCursor == ${CURSOR_HOLLOW}u) {
     vec2 px = vLocal * cellSize;
     float edge = min(min(px.x, cellSize.x - px.x), min(px.y, cellSize.y - px.y));
     if (edge < max(1.0, floor(cellSize.x / 10.0))) c = cursorColor;
@@ -174,6 +204,22 @@ export type GpuCursor = {
   focused: boolean;
 };
 
+/**
+ * Atlas cache key: an integer for a single code point, text for a grapheme
+ * cluster. Style bits are bold 1, italic 2, wide 4.
+ */
+export function glyphKey(
+  cp: number,
+  chars: string | undefined,
+  bold: boolean,
+  italic: boolean,
+  wide: boolean,
+): number | string {
+  const style = (bold ? 1 : 0) | (italic ? 2 : 0) | (wide ? 4 : 0);
+  if (chars === undefined) return (cp << 3) | style;
+  return `${style}\u0000${chars}`;
+}
+
 /** Glyph atlas for one font at one device pixel ratio, shared by terminals. */
 class GlyphAtlas {
   readonly texture: WebGLTexture;
@@ -181,7 +227,9 @@ class GlyphAtlas {
   readonly slotH: number;
   private canvas: OffscreenCanvas;
   private ctx: OffscreenCanvasRenderingContext2D;
-  private slots = new Map<string, number>();
+  // Scalar glyphs key by code point, clusters by text: no per-cell strings.
+  private scalarSlots = new Map<number, number>();
+  private clusterSlots = new Map<string, number>();
   private nextSlot = 2;
   private slotsPerRow: number;
   private dirty = true;
@@ -222,7 +270,8 @@ class GlyphAtlas {
 
   private clear(): void {
     // Slots 0 and 1 stay empty: blank cells sample nothing.
-    this.slots.clear();
+    this.scalarSlots.clear();
+    this.clusterSlots.clear();
     this.nextSlot = 2;
     this.ctx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
     this.dirty = true;
@@ -230,10 +279,33 @@ class GlyphAtlas {
   }
 
   /** Packed slot coordinate, with bit 31 set for color (emoji) glyphs. */
-  slot(text: string, bold: boolean, italic: boolean, wide: boolean): number {
-    const key = `${bold ? "b" : ""}${italic ? "i" : ""}${wide ? "w" : ""}${text}`;
-    const known = this.slots.get(key);
+  slot(
+    cp: number,
+    chars: string | undefined,
+    bold: boolean,
+    italic: boolean,
+    wide: boolean,
+  ): number {
+    const scalar = chars === undefined;
+    const key = glyphKey(cp, chars, bold, italic, wide);
+    const known = scalar
+      ? this.scalarSlots.get(key as number)
+      : this.clusterSlots.get(key as string);
     if (known !== undefined) return known;
+    const packed = this.render(cp, chars, bold, italic, wide);
+    if (scalar) this.scalarSlots.set(key as number, packed);
+    else this.clusterSlots.set(key as string, packed);
+    return packed;
+  }
+
+  private render(
+    cp: number,
+    chars: string | undefined,
+    bold: boolean,
+    italic: boolean,
+    wide: boolean,
+  ): number {
+    const text = chars ?? String.fromCodePoint(cp);
     const span = wide ? 2 : 1;
     if (span === 2 && this.nextSlot % this.slotsPerRow === this.slotsPerRow - 1)
       this.nextSlot++;
@@ -263,7 +335,6 @@ class GlyphAtlas {
     const coord =
       (index % this.slotsPerRow) | (Math.floor(index / this.slotsPerRow) << 16);
     const packed = color ? (coord | 0x80000000) >>> 0 : coord;
-    this.slots.set(key, packed);
     this.dirty = true;
     return packed;
   }
@@ -313,6 +384,13 @@ class GpuContext {
   private probeObserver: ResizeObserver | null = null;
   private flushScheduled = false;
   lost = false;
+  /**
+   * The program holds one row map, so the context remembers which grid wrote it
+   * and at which revision. A grid whose revision moved on re-uploads its own
+   * map before drawing, even when another pane wrote the uniform in between.
+   */
+  rowMapGrid: GpuGrid | null = null;
+  rowMapRevision = -1;
 
   static get(): GpuContext | null {
     if (GpuContext.shared === undefined) {
@@ -355,6 +433,10 @@ class GpuContext {
       "atlasSize",
       "atlas",
       "cursorColor",
+      "cols",
+      "rowMap[0]",
+      "cursorCell",
+      "cursorMode",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     this.quad = gl.createBuffer()!;
@@ -476,6 +558,10 @@ function link(
 /**
  * One terminal's cells on the shared context. Each frame is one instanced
  * draw, handed to this terminal's canvas as an ImageBitmap without a copy.
+ *
+ * Rows live in fixed instance slots. When the core exposes row identities, the
+ * slot holding a row's content is found again after a scroll, and only the
+ * display-row map and the newly exposed rows are written.
  */
 export class GpuGrid {
   readonly canvas: HTMLCanvasElement;
@@ -492,6 +578,26 @@ export class GpuGrid {
   private metrics: GpuMetrics | null = null;
   private palette: GpuPalette | null = null;
   private cursor: GpuCursor | null = null;
+  /** Instance slot -> display row, byte packed for the shader's row map. */
+  private rowMapWords = new Uint32Array(ROW_MAP_WORDS);
+  private rowMap = new Uint8Array(this.rowMapWords.buffer);
+  /** Bumped whenever the row map bytes change, so the context re-uploads them. */
+  private mapRevision = 0;
+  /** Content identity each slot held after the last frame; -1 when unknown. */
+  private slotIds = new Float64Array(0);
+  /** This frame's content identity per display row; -1 when the row has none. */
+  private rowIds = new Float64Array(0);
+  /** Row ids seen while counting, and those that appeared at least twice. */
+  private seenIds = new Set<number>();
+  private duplicateIds = new Set<number>();
+  /** Slot showing each display row this frame. */
+  private displaySlots = new Int32Array(0);
+  private slotUsed = new Uint8Array(0);
+  private slotDirty = new Uint8Array(0);
+  private freeSlots = new Int32Array(0);
+  private slotsById = new Map<number, number>();
+  private uploadRanges = new Int32Array(MAX_UPLOAD_RANGES * 2);
+  private fullUpload = true;
 
   static create(): GpuGrid | null {
     const ctx = GpuContext.get();
@@ -569,6 +675,18 @@ export class GpuGrid {
       this.rows = rows;
       this.dpr = dpr;
       this.data = new Uint32Array(cols * rows * STRIDE);
+      this.slotIds = new Float64Array(rows).fill(-1);
+      this.rowIds = new Float64Array(rows);
+      this.displaySlots = new Int32Array(rows);
+      this.slotUsed = new Uint8Array(rows);
+      this.slotDirty = new Uint8Array(rows);
+      this.freeSlots = new Int32Array(rows);
+      for (let row = 0; row < rows; row++) {
+        this.rowMap[row] = row;
+        this.displaySlots[row] = row;
+      }
+      this.mapRevision++;
+      this.slotsById.clear();
       const w = cols * metrics.charWidth;
       const h = rows * metrics.rowHeight;
       this.canvas.style.width = `${w}px`;
@@ -576,6 +694,7 @@ export class GpuGrid {
       const gl = this.ctx.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
       gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
+      this.fullUpload = true;
     }
     return sizeChanged || paletteChanged || atlasChanged;
   }
@@ -591,54 +710,254 @@ export class GpuGrid {
     return cubeColor(index);
   }
 
-  /** Rewrites one row's instances from the core. */
-  updateRow(core: TerminalCore, row: number): void {
+  /**
+   * Resolves the slot holding each display row and rewrites the rows that
+   * changed. Returns how many rows were read from the core.
+   */
+  syncRows(core: TerminalCore, all: boolean): number {
+    const rows = this.rows;
+    if (!rows || !this.palette || !this.atlas) return 0;
+    if (all) this.markAllDirty();
+    const getRowId = core.getRowId;
+    if (!getRowId) {
+      let rewritten = 0;
+      for (let row = 0; row < rows; row++) {
+        if (this.rowMap[row] !== row) {
+          this.rowMap[row] = row;
+          this.mapRevision++;
+        }
+        if (all || core.isDirtyRow(row)) {
+          this.writeRow(core, row, row);
+          rewritten++;
+        }
+      }
+      return rewritten;
+    }
+    return this.mappedRows(core, all, getRowId.bind(core));
+  }
+
+  /**
+   * Keeps each row's content in the slot that already holds it, so scrolling
+   * rotates the row map and only the exposed rows are rewritten.
+   */
+  private mappedRows(
+    core: TerminalCore,
+    all: boolean,
+    getRowId: (row: number) => number | null,
+  ): number {
+    const rows = this.rows;
+    const slotIds = this.slotIds;
+    const ids = this.rowIds;
+    const used = this.slotUsed;
+    const byId = this.slotsById;
+    byId.clear();
+    used.fill(0);
+    // Custom cores can report one id for two live rows. An id that is not
+    // unique within the previous or the current frame cannot address a slot,
+    // because two rows would resolve to it and paint each other's content.
+    // Such rows keep no identity claim and are rewritten from the core.
+    const seen = this.seenIds;
+    const dupes = this.duplicateIds;
+    seen.clear();
+    dupes.clear();
+    for (let slot = 0; slot < rows; slot++) {
+      const id = slotIds[slot];
+      if (id < 0) continue;
+      if (seen.has(id)) dupes.add(id);
+      else seen.add(id);
+    }
+    seen.clear();
+    for (let row = 0; row < rows; row++) {
+      const id = getRowId(row);
+      ids[row] = id === null ? -1 : id;
+      if (id === null) continue;
+      if (seen.has(id)) dupes.add(id);
+      else seen.add(id);
+    }
+    for (let row = 0; row < rows; row++)
+      if (ids[row] >= 0 && dupes.has(ids[row])) ids[row] = -1;
+    for (let slot = 0; slot < rows; slot++) {
+      const id = slotIds[slot];
+      if (id >= 0 && !dupes.has(id)) byId.set(id, slot);
+    }
+    // Rows whose content still lives in a slot keep that slot.
+    for (let row = 0; row < rows; row++) {
+      const id = ids[row];
+      const slot = id < 0 ? undefined : byId.get(id);
+      if (slot === undefined) {
+        this.displaySlots[row] = -1;
+        continue;
+      }
+      byId.delete(id);
+      used[slot] = 1;
+      this.displaySlots[row] = slot;
+    }
+    // Everything else takes a free slot, lowest first, so a fresh grid keeps
+    // the identity map.
+    let free = 0;
+    for (let slot = 0; slot < rows; slot++)
+      if (!used[slot]) this.freeSlots[free++] = slot;
+    let next = 0;
+    let rewritten = 0;
+    for (let row = 0; row < rows; row++) {
+      if (this.displaySlots[row] >= 0) continue;
+      const slot = this.freeSlots[next++];
+      this.displaySlots[row] = slot;
+      used[slot] = 1;
+      slotIds[slot] = -1;
+    }
+    let mapped = false;
+    for (let row = 0; row < rows; row++) {
+      const slot = this.displaySlots[row];
+      const id = ids[row];
+      // Movement alone needs no rewrite; new content in a slot does. A row
+      // without identity cannot prove its slot still holds it, so it is read
+      // again every frame.
+      const moved = id < 0 || slotIds[slot] !== id;
+      const dirty =
+        all || moved || (core.isRowContentDirty?.(row) ?? core.isDirtyRow(row));
+      if (dirty) {
+        this.writeRow(core, row, slot);
+        slotIds[slot] = id;
+        rewritten++;
+      }
+      if (this.rowMap[slot] !== row) {
+        this.rowMap[slot] = row;
+        mapped = true;
+      }
+    }
+    if (mapped) this.mapRevision++;
+    return rewritten;
+  }
+
+  /** Re-reads every row into the slot it already occupies. */
+  rebuildRows(core: TerminalCore): void {
+    for (let row = 0; row < this.rows; row++)
+      this.writeRow(
+        core,
+        row,
+        this.displaySlots[row] < 0 ? row : this.displaySlots[row],
+      );
+  }
+
+  /** Rewrites one row's instances from the core into an instance slot. */
+  private writeRow(core: TerminalCore, row: number, slot: number): void {
     const p = this.palette!;
     const atlas = this.atlas!;
     const data = this.data;
-    let o = row * this.cols * STRIDE;
-    for (let col = 0; col < this.cols; col++, o += STRIDE) {
-      const cell: CellData = core.getCell(row, col);
-      data[o] = col | (row << 16);
-      if (cell.width === 0) {
-        data[o + 5] = 0;
+    const cols = this.cols;
+    const view = core.readRow?.(row) ?? null;
+    let words = view?.words;
+    const available = view ? Math.min(view.cols, cols) : cols;
+    let w = view ? view.offset : 0;
+    let o = slot * cols * STRIDE;
+    for (let col = 0; col < cols; col++, o += STRIDE) {
+      let cp: number;
+      let chars: string | undefined;
+      let fgIndex: number;
+      let fgRgb: number | undefined;
+      let bgIndex: number;
+      let bgRgb: number | undefined;
+      let flags: number;
+      let width: number;
+      // Set when the packed view cannot serve this column and the cell is read
+      // one object at a time instead.
+      let cell: CellData | null = null;
+      let packed = 0;
+      let colors = 0;
+      let meta = 0;
+      if (words) {
+        if (col >= available) {
+          // A short row leaves the remaining slots with zero-span cells.
+          data[o + STRIDE - 1] = 0;
+          continue;
+        }
+        packed = words[w];
+        colors = words[w + 1];
+        meta = words[w + 2];
+        w += CELL_WORDS;
+        if (packed >= 0x80000000) {
+          chars = view!.cluster?.(packed);
+          // The word is a cluster index rather than a code point, so a view
+          // that cannot resolve it falls back to getCell for the rest of the
+          // row (the borrowed view is only valid until the next core call).
+          if (chars === undefined) {
+            words = undefined;
+            cell = core.getCell(row, col);
+          }
+        }
+      } else {
+        cell = core.getCell(row, col);
+      }
+      if (cell) {
+        cp = cell.char;
+        chars = cell.chars;
+        fgIndex = cell.fg;
+        bgIndex = cell.bg;
+        fgRgb = cell.fgRgb;
+        bgRgb = cell.bgRgb;
+        flags = cell.flags;
+        width = cell.width ?? 1;
+      } else {
+        cp = chars === undefined ? packed : (chars.codePointAt(0) ?? 32);
+        fgIndex = colors & 0xffff;
+        bgIndex = colors >>> 16;
+        fgRgb = fgIndex > DEFAULT_COLOR ? view!.rgb?.(fgIndex) : undefined;
+        bgRgb = bgIndex > DEFAULT_COLOR ? view!.rgb?.(bgIndex) : undefined;
+        flags = meta & 0xff;
+        width = (meta >>> 8) & 0xff;
+      }
+      if (width === 0) {
+        // A wide glyph's continuation cell paints nothing.
+        data[o + STRIDE - 1] = 0;
         continue;
       }
-      const flags = cell.flags;
-      let fg = this.rgb(cell.fg, cell.fgRgb, p.fg);
-      let bg = this.rgb(cell.bg, cell.bgRgb, p.bg);
-      if (flags & FLAG_REVERSE) [fg, bg] = [bg, fg];
+      let fg = this.rgb(fgIndex, fgRgb, p.fg);
+      let bg = this.rgb(bgIndex, bgRgb, p.bg);
+      if (flags & FLAG_REVERSE) {
+        const swap = fg;
+        fg = bg;
+        bg = swap;
+      }
       // Concealed cells paint only their background, like visibility:hidden
       // text in the DOM path. Color glyphs ignore fg, so drop the glyph itself.
       const hidden = (flags & FLAG_INVISIBLE) !== 0;
       // Dim blends toward the background on the CPU so the shader keeps one mix.
       if (flags & FLAG_DIM) fg = blend(fg, bg, 0.5);
-      const wide = cell.width === 2 && col + 1 < this.cols;
-      const text = hidden
-        ? ""
-        : ((cell as CellData & { chars?: string }).chars ??
-          (cell.char > 32 ? String.fromCodePoint(cell.char) : ""));
-      const mask = text && text.length <= 2 ? blockMask(cell.char) : 0;
+      const wide = width === 2 && col + 1 < cols;
       let deco = 0;
-      if (!hidden && flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
-      if (!hidden && flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
-      let slot = 0;
-      if (!mask && text) {
-        const packed = atlas.slot(
-          text,
-          (flags & FLAG_BOLD) !== 0,
-          (flags & FLAG_ITALIC) !== 0,
-          wide,
-        );
-        slot = packed & 0x7fffffff;
-        if (packed & 0x80000000) deco |= DECO_COLOR_GLYPH;
+      let mask = 0;
+      let slotWord = 0;
+      if (!hidden) {
+        const text = chars === undefined ? cp > 32 : chars.length > 0;
+        if (text && (chars === undefined || chars.length <= 2))
+          mask = blockMask(cp);
+        if (mask === 0 && text) {
+          const packed = atlas.slot(
+            cp,
+            chars,
+            (flags & FLAG_BOLD) !== 0,
+            (flags & FLAG_ITALIC) !== 0,
+            wide,
+          );
+          slotWord = packed & 0x7fffffff;
+          if (packed & 0x80000000) deco |= DECO_COLOR_GLYPH;
+        }
+        if (flags & FLAG_UNDERLINE) deco |= DECO_UNDERLINE;
+        if (flags & FLAG_STRIKETHROUGH) deco |= DECO_STRIKE;
       }
-      data[o + 1] = ((bg << 8) | 0xff) >>> 0;
-      data[o + 2] = ((fg << 8) | 0xff) >>> 0;
-      data[o + 3] = slot;
-      data[o + 4] = (mask | (deco << 16)) >>> 0;
-      data[o + 5] = wide ? 2 : 1;
+      data[o] = ((bg << 8) | 0xff) >>> 0;
+      data[o + 1] = ((fg << 8) | 0xff) >>> 0;
+      data[o + 2] = slotWord;
+      data[o + 3] = (mask | (deco << 16)) >>> 0;
+      data[o + 4] = wide ? 2 : 1;
     }
+    if (slot < this.rows) this.slotDirty[slot] = 1;
+  }
+
+  private markAllDirty(): void {
+    this.slotDirty.fill(1, 0, this.rows);
+    this.fullUpload = true;
   }
 
   /** The atlas was cleared for space since these rows were written. */
@@ -662,6 +981,7 @@ export class GpuGrid {
   ): boolean {
     const dpr = window.devicePixelRatio || 1;
     return (
+      rows <= MAX_ROWS &&
       Math.round(cols * charWidth * dpr) <= TILE_SIZE &&
       Math.round(rows * rowHeight * dpr) <= TILE_SIZE
     );
@@ -669,6 +989,49 @@ export class GpuGrid {
 
   setCursor(cursor: GpuCursor | null): void {
     this.cursor = cursor;
+  }
+
+  /** Uploads the dirty row ranges only, or the whole buffer when fragmented. */
+  private upload(): void {
+    const gl = this.ctx.gl;
+    const rows = this.rows;
+    if (this.fullUpload) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data);
+      this.slotDirty.fill(0, 0, rows);
+      this.fullUpload = false;
+      return;
+    }
+    const rowWords = this.cols * STRIDE;
+    const ranges = this.uploadRanges;
+    let open = -1;
+    let used = 0;
+    for (let slot = 0; slot <= rows; slot++) {
+      const dirty = slot < rows && this.slotDirty[slot] !== 0;
+      if (dirty && open < 0) open = slot;
+      else if (!dirty && open >= 0) {
+        if (used === MAX_UPLOAD_RANGES) {
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data);
+          this.slotDirty.fill(0, 0, rows);
+          return;
+        }
+        ranges[used * 2] = open;
+        ranges[used * 2 + 1] = slot;
+        used++;
+        open = -1;
+      }
+    }
+    for (let i = 0; i < used; i++) {
+      const start = ranges[i * 2];
+      const end = ranges[i * 2 + 1];
+      gl.bufferSubData(
+        gl.ARRAY_BUFFER,
+        start * rowWords * 4,
+        this.data,
+        start * rowWords,
+        (end - start) * rowWords,
+      );
+    }
+    this.slotDirty.fill(0, 0, rows);
   }
 
   draw(): void {
@@ -693,6 +1056,14 @@ export class GpuGrid {
     gl.uniform2f(ctx.uniforms.viewSize, width, height);
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
+    gl.uniform1ui(ctx.uniforms.cols, this.cols);
+    // One row map uniform serves every pane, so it is uploaded whenever another
+    // grid wrote it last or this grid's own map changed since its last draw.
+    if (ctx.rowMapGrid !== this || ctx.rowMapRevision !== this.mapRevision) {
+      gl.uniform4uiv(ctx.uniforms["rowMap[0]"], this.rowMapWords);
+      ctx.rowMapGrid = this;
+      ctx.rowMapRevision = this.mapRevision;
+    }
     const cur = this.palette!.cursor;
     gl.uniform4f(
       ctx.uniforms.cursorColor,
@@ -701,32 +1072,24 @@ export class GpuGrid {
       (cur & 255) / 255,
       1,
     );
+    // The cursor is a uniform overlay: blinking uploads nothing.
+    const c = this.cursor;
+    const on =
+      c !== null && c.visible && c.row < this.rows && c.col < this.cols;
+    const mode = !on
+      ? CURSOR_NONE
+      : !c!.focused
+        ? CURSOR_HOLLOW
+        : c!.shape === "block"
+          ? CURSOR_BLOCK
+          : c!.shape === "bar"
+            ? CURSOR_BAR
+            : CURSOR_UNDERLINE;
+    gl.uniform2ui(ctx.uniforms.cursorCell, on ? c!.col : 0, on ? c!.row : 0);
+    gl.uniform1ui(ctx.uniforms.cursorMode, mode);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-    const c = this.cursor;
-    const o =
-      c?.visible && c.row < this.rows && c.col < this.cols
-        ? (c.row * this.cols + c.col) * STRIDE
-        : -1;
-    if (o >= 0) {
-      const saved = this.data.slice(o, o + STRIDE);
-      if (!c!.focused) {
-        this.data[o + 4] =
-          (this.data[o + 4] | (DECO_CURSOR_HOLLOW << 16)) >>> 0;
-      } else if (c!.shape === "block") {
-        // Inverted cell: the glyph takes the background over the cursor color.
-        this.data[o + 2] = this.data[o + 1];
-        this.data[o + 1] = ((cur << 8) | 0xff) >>> 0;
-      } else {
-        const bit =
-          c!.shape === "bar" ? DECO_CURSOR_BAR : DECO_CURSOR_UNDERLINE;
-        this.data[o + 4] = (this.data[o + 4] | (bit << 16)) >>> 0;
-      }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data);
-      this.data.set(saved, o);
-    } else {
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data);
-    }
+    this.upload();
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.cols * this.rows);
     gl.bindVertexArray(null);
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -740,6 +1103,10 @@ export class GpuGrid {
     const gl = this.ctx.gl;
     gl.deleteBuffer(this.instances);
     gl.deleteVertexArray(this.vao);
+    if (this.ctx.rowMapGrid === this) {
+      this.ctx.rowMapGrid = null;
+      this.ctx.rowMapRevision = -1;
+    }
     this.canvas.remove();
   }
 }

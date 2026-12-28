@@ -30,6 +30,27 @@ export interface CellData {
 
 export type CursorShape = "block" | "underline" | "bar";
 
+/** Words per cell in a borrowed row: char, fg | bg << 16, flags | width << 8 | link << 16. */
+export const ROW_CELL_WORDS = 3;
+
+/**
+ * Borrowed view of one grid row for cores that expose their cell storage.
+ * Renderers read it instead of allocating a `CellData` per cell. The view and
+ * its `words` stay valid only until the next core call, so copy anything kept.
+ */
+export interface TerminalRowView {
+  /** Packed cells: the row starts at `offset`, each cell takes `ROW_CELL_WORDS`. */
+  readonly words: Uint32Array;
+  /** Word offset of the row's first cell. */
+  readonly offset: number;
+  /** Columns readable from `offset`. */
+  readonly cols: number;
+  /** Full text of a cell whose packed char carries a cluster index, else undefined. */
+  cluster?(packedChar: number): string | undefined;
+  /** Resolved 24-bit color for a palette index above 256, else undefined. */
+  rgb?(index: number): number | undefined;
+}
+
 /** Application overrides of host theme defaults, as 24-bit RGB (0xRRGGBB). */
 export interface TerminalColorOverrides {
   /** Omitted after reset or when unset, allowing the host theme to supply it. */
@@ -187,9 +208,19 @@ export interface TerminalCore {
 
   // -- Grid --
   getCell(row: number, col: number): CellData;
+  /**
+   * Borrowed packed row for cores that expose their cell storage, so a renderer
+   * reads a row without allocating per cell. Null when unavailable or out of
+   * range; callers fall back to `getCell`.
+   */
+  readRow?(row: number): TerminalRowView | null;
   /** Zero-based live row. Null means unavailable or out of range. */
   getRowMetadata?(row: number): TerminalRowMetadata | null;
-  /** Live row identity that follows content across scrolls; null when unavailable. */
+  /**
+   * Live row identity that follows content across scrolls; null when
+   * unavailable. Ids must be unique among live rows: a renderer keeps one slot
+   * per id, and an id shared by two rows cannot address either of them.
+   */
   getRowId?(row: number): number | null;
   /** Whether a row's content changed since clearDirty(), ignoring movement. */
   isRowContentDirty?(row: number): boolean;
