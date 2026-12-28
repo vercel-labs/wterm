@@ -104,7 +104,10 @@ behavior is automatic for both cores and all framework bindings.
 With vanilla `WTerm` and `autoResize: true`, omitted `cols` and `rows` are
 measured from the container before the core is initialized. This avoids allocating
 an 80×24 grid and immediately resizing it. Explicit dimensions are respected at
-initialization; subsequent container changes still auto-resize. Hidden or
+initialization; subsequent container changes still auto-resize. When the
+container shrinks while the terminal is at the bottom, it stays at the bottom
+and keeps following new output. Rows that no longer fit move into history, and
+a terminal scrolled into history keeps its position. Hidden or
 unmeasurable containers use the 80×24 defaults until they can be measured.
 With `autoResize: false`, dimensions retain their explicit values or defaults.
 
