@@ -331,3 +331,308 @@ describe("GhosttyCore Kitty graphics", () => {
     }
   }, 30_000);
 });
+
+// The first row/column diacritics: the index is the value they encode.
+const DIACRITICS = [..."\u0305\u030d\u030e\u0310\u0312\u033d\u033e\u033f"];
+
+function virtualImage(imageId: number, columns: number, rows: number): string {
+  return `\x1b_Ga=T,U=1,q=2,f=24,s=1,v=1,i=${imageId},c=${columns},r=${rows};/wAg\x1b\\`;
+}
+
+/** One row of placeholder cells, with the row and column spelled out. */
+function placeholders(row: number, columns: number, from = 0): string {
+  return Array.from(
+    { length: columns },
+    (_, i) => `\u{10eeee}${DIACRITICS[row]}${DIACRITICS[from + i]}`,
+  ).join("");
+}
+
+describe("GhosttyCore Kitty Unicode placeholders", () => {
+  const slices = (core: Awaited<ReturnType<typeof newCore>>) =>
+    core
+      .getGraphicsState()!
+      .placements.map(({ imageId, row, col, columns, rows, grid }) => ({
+        imageId,
+        row,
+        col,
+        columns,
+        rows,
+        grid,
+      }));
+
+  it("shows nothing until placeholder cells are printed", async () => {
+    const core = await newCore();
+    core.writeString(virtualImage(42, 3, 2));
+    expect(core.getGraphicsState()?.images).toHaveLength(1);
+    expect(slices(core)).toEqual([]);
+  });
+
+  it("merges placeholder rows into one slice and blanks their cells", async () => {
+    const core = await newCore();
+    core.writeString(virtualImage(42, 3, 2));
+    const before = core.getGraphicsState()!.generation;
+    core.writeString(
+      `ab\x1b[38;5;42m${placeholders(0, 3)}\x1b[39mc\r\n` +
+        `ab\x1b[38;5;42m${placeholders(1, 3)}\x1b[39mc`,
+    );
+    const state = core.getGraphicsState()!;
+    expect(state.generation).not.toBe(before);
+    expect(state.placements).toEqual([
+      {
+        placementKey: "42:0:virtual:0:2",
+        imageId: 42,
+        imageVersion: state.images[0].version,
+        row: 0,
+        col: 2,
+        offsetX: 0,
+        offsetY: 0,
+        sourceX: 0,
+        sourceY: 0,
+        sourceWidth: 0,
+        sourceHeight: 0,
+        columns: 3,
+        rows: 2,
+        z: -1,
+        grid: { col: 0, row: 0, columns: 3, rows: 2 },
+      },
+    ]);
+    expect(core.getCell(0, 1).char).toBe("b".charCodeAt(0));
+    for (const col of [2, 3, 4]) {
+      expect(core.getCell(1, col).char).toBe(32);
+      expect(core.getCell(1, col).chars).toBeUndefined();
+    }
+    expect(core.getCell(1, 5).char).toBe("c".charCodeAt(0));
+  });
+
+  it("keeps the generation while placeholder cells stay in place", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 3, 1)}\x1b[38;5;42m${placeholders(0, 3)}\x1b[39m`,
+    );
+    const before = core.getGraphicsState()!.generation;
+    core.writeString("text");
+    expect(core.getGraphicsState()!.generation).toBe(before);
+  });
+
+  it("infers missing diacritics from the cell to the left", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 3, 2)}\x1b[38;5;42m\u{10eeee}${DIACRITICS[1]}\u{10eeee}\u{10eeee}`,
+    );
+    expect(slices(core)).toMatchObject([
+      { columns: 3, rows: 1, grid: { col: 0, row: 1 } },
+    ]);
+  });
+
+  it("reads 24-bit and 32-bit image IDs", async () => {
+    const core = await newCore();
+    const low = 0x010203;
+    const high = low + 2 * 2 ** 24;
+    core.writeString(virtualImage(low, 1, 1) + virtualImage(high, 1, 1));
+    core.writeString(
+      `\x1b[38;2;1;2;3m\u{10eeee}${DIACRITICS[0]}${DIACRITICS[0]}` +
+        ` \u{10eeee}${DIACRITICS[0]}${DIACRITICS[0]}${DIACRITICS[2]}`,
+    );
+    expect(slices(core).map(({ imageId, col }) => [imageId, col])).toEqual([
+      [low, 0],
+      [high, 2],
+    ]);
+  });
+
+  it("selects a placement ID from the underline color", async () => {
+    const core = await newCore();
+    core.writeString(
+      "\x1b_Ga=t,q=2,f=24,s=1,v=1,i=42;/wAg\x1b\\" +
+        "\x1b_Ga=p,U=1,q=2,i=42,p=5,c=2,r=1\x1b\\" +
+        "\x1b_Ga=p,U=1,q=2,i=42,p=6,c=4,r=3\x1b\\" +
+        `\x1b[38;5;42;58;5;5m${placeholders(0, 1)}` +
+        `\x1b[58;5;6m${placeholders(0, 1)}` +
+        // No such placement.
+        `\x1b[58;5;7m${placeholders(0, 1)}`,
+    );
+    expect(slices(core)).toMatchObject([
+      { col: 0, grid: { columns: 2, rows: 1 } },
+      { col: 1, grid: { columns: 4, rows: 3 } },
+    ]);
+  });
+
+  it("splits a slice where text overwrites it", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 4, 1)}\x1b[38;5;42m${placeholders(0, 4)}\x1b[39m\x1b[1;2HX`,
+    );
+    expect(slices(core)).toMatchObject([
+      { col: 0, columns: 1, grid: { col: 0 } },
+      { col: 2, columns: 2, grid: { col: 2 } },
+    ]);
+    core.writeString("\x1b[2J");
+    expect(slices(core)).toEqual([]);
+  });
+
+  it("keeps separate copies of an image apart", async () => {
+    const core = await newCore();
+    const row = (y: number) => `${placeholders(y, 2)} ${placeholders(y, 2)}`;
+    core.writeString(
+      `${virtualImage(42, 2, 2)}\x1b[38;5;42m${row(0)}\r\n${row(1)}\r\n${row(0)}\r\n${row(1)}`,
+    );
+    expect(slices(core).map(({ row, col, rows }) => [row, col, rows])).toEqual([
+      [0, 0, 2],
+      [0, 3, 2],
+      [2, 0, 2],
+      [2, 3, 2],
+    ]);
+  });
+
+  it("follows cells through scrollback, the line limit, and resize", async () => {
+    const core = await newCore({ scrollbackLines: 3 });
+    core.writeString(
+      `${virtualImage(42, 2, 2)}top\r\n\x1b[38;5;42m${placeholders(0, 2)}\r\n${placeholders(1, 2)}\x1b[39m`,
+    );
+    expect(slices(core)).toMatchObject([{ row: 1, rows: 2 }]);
+    core.writeString("\r\n".repeat(4));
+    expect(core.getScrollbackCount()).toBe(3);
+    expect(slices(core)).toMatchObject([{ row: 1, rows: 2 }]);
+    expect(core.getScrollbackCell(1, 0).char).toBe(32);
+    expect(core.getScrollbackCell(1, 0).chars).toBeUndefined();
+    // One more row than the limit cuts the top of the image off.
+    core.writeString("\r\n\r\n");
+    expect(slices(core)).toMatchObject([{ row: 0, rows: 1, grid: { row: 1 } }]);
+    core.resize(30, 4);
+    expect(slices(core)).toMatchObject([{ rows: 1, grid: { row: 1 } }]);
+    core.writeString("\r\n");
+    expect(slices(core)).toEqual([]);
+  });
+
+  it("isolates screens and drops slices with their image", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 2, 1)}\x1b[38;5;42m${placeholders(0, 2)}`,
+    );
+    core.writeString("\x1b[?1049h");
+    expect(slices(core)).toEqual([]);
+    core.writeString("\x1b[?1049l");
+    expect(slices(core)).toHaveLength(1);
+    core.writeString("\x1b_Ga=d,d=I,i=42\x1b\\");
+    expect(slices(core)).toEqual([]);
+  });
+
+  it("limits slices to the screen height", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 1, 6)}\x1b[38;5;42m` +
+        Array.from({ length: 6 }, (_, y) => placeholders(y, 1)).join("\r\n"),
+    );
+    expect(slices(core)).toMatchObject([
+      { row: 0, rows: 4, grid: { row: 0 } },
+      { row: 4, rows: 2, grid: { row: 4 } },
+    ]);
+  });
+
+  it("bounds the slice list and keeps the newest rows", async () => {
+    const core = await GhosttyCore.load({ wasmPath: WASM_URL });
+    core.init(80, 24);
+    core.writeString(virtualImage(42, 1, 1) + "\x1b[38;5;42m");
+    // Repeating column 0 stops cells from joining, so each is a slice.
+    core.writeString(
+      `${`\u{10eeee}${DIACRITICS[0]}${DIACRITICS[0]}`.repeat(80)}\r\n`.repeat(
+        200,
+      ),
+    );
+    const state = core.getGraphicsState()!;
+    expect(state.placements.length).toBeGreaterThan(2048);
+    expect(state.placements.length).toBeLessThanOrEqual(4096);
+    expect(state.placements.at(-1)).toMatchObject({ row: 199, col: 79 });
+  });
+
+  it("keeps only the background of placeholder cells", async () => {
+    const core = await newCore();
+    core.writeString(
+      `\x1b[1;4;7;9;38;5;42;48;2;1;2;3;58;5;5m${placeholders(0, 1)}\r\n\n\n\n\n`,
+    );
+    const history = core.getScrollbackCell(core.getScrollbackCount() - 1, 0);
+    core.writeString(`\x1b[H${placeholders(0, 1)}`);
+    for (const cell of [history, core.getCell(0, 0)]) {
+      expect(cell).toMatchObject({ char: 32, flags: 0, bgRgb: 0x010203 });
+      expect(cell.underlineStyle).toBe("none");
+      expect(cell.fgRgb).toBeUndefined();
+      expect(cell.underlineRgb).toBeUndefined();
+    }
+  });
+
+  it("ignores cells outside the grid and grids no screen can hold", async () => {
+    const core = await newCore();
+    core.writeString(
+      virtualImage(42, 2, 1) +
+        virtualImage(43, 2 ** 32 - 1, 2 ** 32 - 1) +
+        `\x1b[38;5;42m${placeholders(0, 1, 2)} ${placeholders(1, 1)} ${placeholders(0, 1)}` +
+        `\x1b[38;5;43m${placeholders(0, 1)}`,
+    );
+    expect(slices(core)).toMatchObject([{ imageId: 42, col: 4 }]);
+  });
+
+  it("ends a run at the last column of the grid", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 3, 1)}\x1b[38;5;42m${placeholders(0, 5, 1)}`,
+    );
+    expect(slices(core)).toMatchObject([
+      { col: 0, columns: 2, grid: { col: 1 } },
+    ]);
+  });
+
+  it("searches only the requested rows", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 1, 1)}\x1b[38;5;42m` +
+        `${placeholders(0, 1)}\r\n`.repeat(10),
+    );
+    const rows = (range?: { start: number; end: number }) =>
+      core.getGraphicsState(range)!.placements.map(({ row }) => row);
+    expect(rows({ start: 3, end: 5 })).toEqual([3, 4]);
+    expect(rows({ start: 8, end: 100 })).toEqual([8, 9]);
+    expect(rows({ start: 5, end: 5 })).toEqual([]);
+    expect(rows({ start: 2 ** 32, end: 2 ** 40 })).toEqual([]);
+    expect(rows({ start: NaN, end: 1 })).toEqual([0]);
+    expect(rows()).toHaveLength(10);
+  });
+
+  it("keeps the generation and keys while history is pruned above", async () => {
+    const core = await newCore({ scrollbackLines: 6 });
+    core.writeString("line\r\n".repeat(9));
+    core.writeString(
+      `${virtualImage(42, 2, 1)}\x1b[38;5;42m${placeholders(0, 2)}\x1b[39m\r\n`,
+    );
+    const before = core.getGraphicsState()!;
+    core.writeString("line\r\n");
+    const after = core.getGraphicsState()!;
+    expect(after.placements[0].row).toBe(before.placements[0].row - 1);
+    expect(after.placements[0].placementKey).toBe(
+      before.placements[0].placementKey,
+    );
+    expect(after.generation).toBe(before.generation);
+  });
+
+  it("reads resources without searching or changing the graphics state", async () => {
+    const core = await newCore();
+    core.writeString(
+      `${virtualImage(42, 2, 1)}\x1b[38;5;42m${placeholders(0, 2)}`,
+    );
+    const before = core.getGraphicsState()!;
+    const { exports } = (
+      core as unknown as {
+        wasm: { exports: { graphics_generation(ptr: number): number } };
+        termPtr: number;
+      }
+    ).wasm;
+    const { termPtr } = core as unknown as { termPtr: number };
+    core.writeString("\x1b[2J");
+    expect(core.getResourceState().graphics).toMatchObject({
+      imageCount: 1,
+      placementCount: 0,
+    });
+    const { version } = before.images[0];
+    expect(core.getGraphicsImage(42, version)).not.toBeNull();
+    expect(exports.graphics_generation(termPtr)).toBe(before.generation);
+    expect(core.getGraphicsState()!.generation).not.toBe(before.generation);
+  });
+});

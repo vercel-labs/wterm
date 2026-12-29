@@ -56,10 +56,15 @@ Ghostty-backed terminals also render direct Kitty Graphics Protocol PNG, RGB,
 and RGBA data through the optional graphics contract. The DOM layer draws
 bounded, transient canvas overlays for pinned placements and follows scrollback,
 resize, and primary/alternate screen changes. Non-direct media is rejected
-before file, shared-memory, or URL access; Sixel, iTerm2/OSC 1337, animation, virtual
-Unicode placements, and persistence are outside the supported boundary. The
+before file, shared-memory, or URL access; Sixel, iTerm2/OSC 1337, animation,
+and persistence are outside the supported boundary. The
 common auto-sized Kitty placement also reserves its rendered height in the
 visual DOM flow, keeping a following shell prompt below the image.
+
+Images can also be placed with Unicode placeholders (`U=1` and `U+10EEEE`),
+which programs use to show images inside tmux. The image appears wherever the
+placeholder cells are and moves with them. Those cells read as blanks in
+`getCell()`, selection, and copied text.
 
 ## Install
 
@@ -268,7 +273,8 @@ The exported `MAX_IMAGE_BYTES` constant documents the hard per-image decoded
 byte cap. A larger `imageStorageLimit` is still useful for storing several
 smaller images. Each screen also retains at most 4,096 image descriptors and
 4,096 placements; additional unique records fail closed so tiny-image churn
-cannot grow WASM metadata without bound.
+cannot grow WASM metadata without bound. Placeholder cells join into
+rectangles, and at most 4,096 of them, the newest, are returned per read.
 The DOM overlay independently caps visible canvas backing stores at 32 MiB and
 bounds each destination canvas to the terminal pixel area; placements that
 exceed those browser limits are skipped.
@@ -442,7 +448,7 @@ the source changes. Consumers do not need Zig or Docker.
     <tr>
       <td>WASM binary size</td>
       <td>~88 KB WASM (inlined)</td>
-      <td>~580 KB WASM (fetched)</td>
+      <td>~600 KB WASM (fetched)</td>
     </tr>
     <tr>
       <td>VT compliance</td>

@@ -90,6 +90,13 @@ export interface GhosttyExports {
     buf_ptr: number,
     max_records: number,
   ): number;
+  /** Finds placeholder slices in a row range and returns how many. */
+  graphics_virtual_scan?(ptr: number, start: number, end: number): number;
+  graphics_virtual_placements?(
+    ptr: number,
+    buf_ptr: number,
+    max_records: number,
+  ): number;
   graphics_image_size?(ptr: number, image_id: number, version: number): number;
   graphics_image_copy?(
     ptr: number,
@@ -395,6 +402,7 @@ export function freeBuffer(wasm: GhosttyWasm, ptr: number, size: number): void {
 
 export const GRAPHICS_IMAGE_BYTES = 16;
 export const GRAPHICS_PLACEMENT_BYTES = 60;
+export const GRAPHICS_VIRTUAL_BYTES = 52;
 
 export interface WasmGraphicsImage {
   imageId: number;
@@ -418,6 +426,7 @@ export interface WasmGraphicsPlacement {
   columns: number;
   rows: number;
   z: number;
+  grid?: { col: number; row: number; columns: number; rows: number };
 }
 
 export function readGraphicsImages(
@@ -500,6 +509,57 @@ export function readGraphicsPlacements(
       columns: view.getUint32(offset + 44, true),
       rows: view.getUint32(offset + 48, true),
       z: view.getInt32(offset + 52, true),
+    });
+  }
+  return result;
+}
+
+/** Read the slices of images shown by Kitty Unicode placeholder cells. */
+export function readGraphicsVirtualPlacements(
+  wasm: GhosttyWasm,
+  termPtr: number,
+  bufPtr: number,
+  capacity: number,
+): WasmGraphicsPlacement[] {
+  const read = wasm.exports.graphics_virtual_placements;
+  if (!read || capacity === 0) return [];
+  const count = read(termPtr, bufPtr, capacity);
+  if (!Number.isSafeInteger(count) || count < 0 || count > capacity) return [];
+  const view = new DataView(
+    wasm.exports.memory.buffer,
+    bufPtr,
+    count * GRAPHICS_VIRTUAL_BYTES,
+  );
+  const result: WasmGraphicsPlacement[] = [];
+  for (let i = 0; i < count; i++) {
+    const offset = i * GRAPHICS_VIRTUAL_BYTES;
+    const imageId = view.getUint32(offset, true);
+    const placementId = view.getUint32(offset + 4, true);
+    const col = view.getUint32(offset + 16, true);
+    // Unlike the retained row, this does not change as history is discarded.
+    const absoluteRow = view.getUint32(offset + 48, true);
+    result.push({
+      // One image can appear many times, but each cell is in one slice.
+      placementKey: `${imageId}:${placementId}:virtual:${absoluteRow}:${col}`,
+      imageId,
+      imageVersion: view.getUint32(offset + 8, true),
+      row: view.getUint32(offset + 12, true),
+      col,
+      offsetX: 0,
+      offsetY: 0,
+      sourceX: 0,
+      sourceY: 0,
+      sourceWidth: 0,
+      sourceHeight: 0,
+      columns: view.getUint32(offset + 20, true),
+      rows: view.getUint32(offset + 24, true),
+      z: view.getInt32(offset + 44, true),
+      grid: {
+        col: view.getUint32(offset + 28, true),
+        row: view.getUint32(offset + 32, true),
+        columns: view.getUint32(offset + 36, true),
+        rows: view.getUint32(offset + 40, true),
+      },
     });
   }
   return result;

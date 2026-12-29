@@ -13,6 +13,7 @@ const KittyHandler = vt.apc.Handler;
 const KittyCommand = vt.kitty.graphics.Command;
 const KittyImage = vt.kitty.graphics.Image;
 const KittyStorage = vt.kitty.graphics.ImageStorage;
+const kitty_unicode = vt.kitty.graphics.unicode;
 
 const Allocator = std.mem.Allocator;
 const allocator = std.heap.wasm_allocator;
@@ -20,6 +21,10 @@ const allocator = std.heap.wasm_allocator;
 const GRAPHICS_IMAGE_RECORD_BYTES = 16;
 const GRAPHICS_PLACEMENT_RECORD_BYTES = 60;
 const GRAPHICS_MAX_RECORDS = 16 * 1024;
+const GRAPHICS_VIRTUAL_RECORD_BYTES = 52;
+// Matches the limit on stored placements, so both lists together stay under
+// GRAPHICS_MAX_RECORDS.
+const GRAPHICS_MAX_VIRTUAL_RECORDS = 4 * 1024;
 // Kitty payloads are base64 encoded before the upstream parser sees them.
 // Keep the encoded command bounded as well as the decoded image storage.
 const GRAPHICS_MAX_APC_BYTES = 48 * 1024 * 1024;
@@ -525,6 +530,7 @@ const State = struct {
     graphics_generation: u32,
     graphics_fingerprint: u64,
     graphics_screen: u32,
+    virtual_images: VirtualImages,
     rejected_images: u32,
     evicted_images: u32,
     positions: PositionTracker,
@@ -637,6 +643,200 @@ fn refreshGraphicsGeneration(state: *State) void {
     // makes it a useful change hint for this adapter without affecting the
     // terminal's image storage or compositor behavior.
     storage.dirty = false;
+}
+
+/// A rectangle of U+10EEEE placeholder cells that shows part of an image.
+const VirtualSlice = struct {
+    image_id: u32,
+    placement_id: u32,
+    /// Top-left cell. The row counts discarded rows, so it stays the same as
+    /// history is pruned above it.
+    row: usize,
+    col: u32,
+    columns: u32,
+    rows: u32,
+    /// Top-left cell of the image grid shown here.
+    grid_col: u32,
+    grid_row: u32,
+    /// Requested image grid. Zero means that dimension was not specified.
+    grid_columns: u32,
+    grid_rows: u32,
+};
+
+/// Placeholder slices in the rows of the active screen that the host last read.
+const VirtualImages = struct {
+    slices: std.ArrayListUnmanaged(VirtualSlice) = .empty,
+    /// The previous scan, kept to detect changes and reuse its memory.
+    previous: std.ArrayListUnmanaged(VirtualSlice) = .empty,
+    /// The last slice to start in each column, as an index into `slices`.
+    by_col: std.ArrayListUnmanaged(?u32) = .empty,
+    /// The virtual placement that cells naming no placement ID refer to.
+    defaults: std.AutoHashMapUnmanaged(u32, KittyStorage.PlacementKey) = .empty,
+    /// The host rows scanned, as a half-open range.
+    start: u32 = 0,
+    end: u32 = 0,
+    /// The first row the host can see, counting discarded rows.
+    first_row: usize = 0,
+    /// Any cell change can move an image, so every write sets this.
+    stale: bool = false,
+
+    fn deinit(self: *VirtualImages) void {
+        self.slices.deinit(allocator);
+        self.previous.deinit(allocator);
+        self.by_col.deinit(allocator);
+        self.defaults.deinit(allocator);
+    }
+};
+
+/// Rescan host rows `start` to `end` for placeholder cells and advance the
+/// graphics generation if the result changed. Every cell of a flagged row has
+/// to be decoded, so hosts ask for the rows they draw, once per frame.
+fn refreshVirtualImages(state: *State, start: u32, end: u32) void {
+    const virtual = &state.virtual_images;
+    if (!virtual.stale and virtual.start == start and virtual.end == end) return;
+    virtual.stale = false;
+    virtual.start = start;
+    virtual.end = end;
+    std.mem.swap(
+        std.ArrayListUnmanaged(VirtualSlice),
+        &virtual.slices,
+        &virtual.previous,
+    );
+    virtual.slices.clearRetainingCapacity();
+    // Out of memory keeps the slices found so far.
+    scanVirtualImages(state) catch {};
+
+    const changed = virtual.slices.items.len != virtual.previous.items.len or
+        for (virtual.slices.items, virtual.previous.items) |a, b| {
+            if (!std.meta.eql(a, b)) break true;
+        } else false;
+    if (changed) state.graphics_generation +%= 1;
+}
+
+fn scanVirtualImages(state: *State) Allocator.Error!void {
+    const virtual = &state.virtual_images;
+    const storage = activeStorage(state);
+
+    // Without a virtual placement no placeholder can show an image, which
+    // skips the row scan for ordinary terminals.
+    virtual.defaults.clearRetainingCapacity();
+    var placements = storage.placements.iterator();
+    while (placements.next()) |entry| {
+        if (entry.value_ptr.location != .virtual) continue;
+        const key = entry.key_ptr.*;
+        const slot = try virtual.defaults.getOrPut(allocator, key.image_id);
+        // Kitty allows any choice. Prefer placements sent without an ID, the
+        // latest first, so that sending one again replaces its size.
+        if (slot.found_existing) {
+            const current = slot.value_ptr.placement_id;
+            if (current.tag == .internal and key.placement_id.tag == .external) continue;
+            if (current.tag == key.placement_id.tag and current.id > key.placement_id.id) continue;
+        }
+        slot.value_ptr.* = key;
+    }
+    if (virtual.defaults.count() == 0) return;
+
+    try virtual.by_col.resize(allocator, state.terminal.cols);
+    @memset(virtual.by_col.items, null);
+
+    const pages = &state.terminal.screens.active.pages;
+    const hidden = hiddenRows(state);
+    virtual.first_row = pages.discardedRows() +% hidden;
+    if (virtual.start >= virtual.end) return;
+    const start = pages.pin(.{ .screen = .{ .y = hidden +| virtual.start } }) orelse return;
+    // Past the last row there is no pin, and no limit is needed.
+    const limit = pages.pin(.{ .screen = .{ .y = hidden +| (virtual.end - 1) } });
+    // Runs arrive in row order, so one walk over the pages numbers them all.
+    var node = pages.pages.first orelse return;
+    var node_row: usize = 0;
+    var runs = kitty_unicode.placementIterator(start, limit);
+    while (runs.next()) |run| {
+        while (node != run.pin.node) {
+            node_row += node.data.size.rows;
+            node = node.next orelse return;
+        }
+        const key: KittyStorage.PlacementKey = if (run.placement_id > 0) .{
+            .image_id = run.image_id,
+            .placement_id = .{ .tag = .external, .id = run.placement_id },
+        } else virtual.defaults.get(run.image_id) orelse continue;
+        const placement = storage.placements.get(key) orelse continue;
+        if (placement.location != .virtual) continue;
+        if (storage.imageById(run.image_id) == null) continue;
+        // As upstream, reject grids no screen can hold. Cells outside the grid
+        // show nothing.
+        const max_cells = std.math.maxInt(vt.size.CellCountInt);
+        if (placement.columns > max_cells or placement.rows > max_cells) continue;
+        if (placement.columns > 0 and run.col >= placement.columns) continue;
+        if (placement.rows > 0 and run.row >= placement.rows) continue;
+
+        const slice: VirtualSlice = .{
+            .image_id = run.image_id,
+            .placement_id = run.placement_id,
+            .row = pages.discardedRows() +% node_row +% run.pin.y,
+            .col = run.pin.x,
+            // A run can continue past the last column of the grid.
+            .columns = if (placement.columns > 0)
+                @min(run.width, placement.columns - run.col)
+            else
+                run.width,
+            .rows = run.height,
+            .grid_col = run.col,
+            .grid_row = run.row,
+            .grid_columns = placement.columns,
+            .grid_rows = placement.rows,
+        };
+        if (slice.col >= virtual.by_col.items.len) continue;
+        const above = &virtual.by_col.items[slice.col];
+        if (above.*) |index| {
+            if (extendSlice(&virtual.slices.items[index], slice, state.terminal.rows)) continue;
+        }
+        if (virtual.slices.items.len == GRAPHICS_MAX_VIRTUAL_RECORDS) {
+            // Keep the newest rows.
+            const half = GRAPHICS_MAX_VIRTUAL_RECORDS / 2;
+            const items = virtual.slices.items;
+            std.mem.copyForwards(VirtualSlice, items[0..half], items[half..]);
+            virtual.slices.shrinkRetainingCapacity(half);
+            @memset(virtual.by_col.items, null);
+        }
+        try virtual.slices.append(allocator, slice);
+        above.* = @intCast(virtual.slices.items.len - 1);
+    }
+}
+
+/// Grow `above` by `next` when it continues the same image directly below.
+/// Slices stop at the screen height so hosts can bound the canvas for each.
+fn extendSlice(above: *VirtualSlice, next: VirtualSlice, max_rows: u32) bool {
+    if (above.rows >= max_rows) return false;
+    var expected = above.*;
+    expected.row +%= above.rows;
+    expected.grid_row += above.rows;
+    expected.rows = next.rows;
+    if (!std.meta.eql(expected, next)) return false;
+    above.rows += next.rows;
+    return true;
+}
+
+fn graphicsVirtualPlacements(state: *State, buf: [*]u8, max_records: u32) u32 {
+    const slices = state.virtual_images.slices.items;
+    const count = @min(slices.len, max_records);
+    for (slices[0..count], 0..) |slice, i| {
+        const offset = i * GRAPHICS_VIRTUAL_RECORD_BYTES;
+        writeU32(buf, offset, slice.image_id);
+        writeU32(buf, offset + 4, slice.placement_id);
+        writeU32(buf, offset + 8, imageVersionFor(state, slice.image_id));
+        writeU32(buf, offset + 12, @intCast(slice.row -% state.virtual_images.first_row));
+        writeU32(buf, offset + 16, slice.col);
+        writeU32(buf, offset + 20, slice.columns);
+        writeU32(buf, offset + 24, slice.rows);
+        writeU32(buf, offset + 28, slice.grid_col);
+        writeU32(buf, offset + 32, slice.grid_row);
+        writeU32(buf, offset + 36, slice.grid_columns);
+        writeU32(buf, offset + 40, slice.grid_rows);
+        // Kitty and Ghostty ignore the placement's z for placeholders.
+        writeI32(buf, offset + 44, -1);
+        writeU32(buf, offset + 48, @intCast(slice.row));
+    }
+    return @intCast(count);
 }
 
 fn writeU32(buf: [*]u8, offset: usize, value: u32) void {
@@ -800,6 +1000,7 @@ export fn init(
     state.bell_count = 0;
     state.synchronized_output_generation = 0;
     state.graphics_generation = 0;
+    state.virtual_images = .{};
     state.rejected_images = 0;
     state.evicted_images = 0;
     state.positions = .{};
@@ -829,6 +1030,7 @@ export fn init(
 export fn deinit(ptr: usize) void {
     const state = stateFromPtr(ptr);
     state.positions.clear();
+    state.virtual_images.deinit();
     state.render.deinit(allocator);
     state.stream.deinit();
     state.terminal.deinit(allocator);
@@ -843,6 +1045,7 @@ export fn resize(ptr: usize, cols: u16, rows: u16) void {
     // Reflow can leave whole pages past the line limit.
     dropPagesPastLimit(state);
     refreshGraphicsGeneration(state);
+    state.virtual_images.stale = true;
 }
 
 /// Keep `lines` rows of history. Ghostty budgets scrollback in bytes, but a
@@ -858,6 +1061,7 @@ export fn set_scrollback_lines(ptr: usize, lines: u32) void {
     state.scrollback_lines = lines;
     applyScrollbackLines(state, lines);
     dropHiddenHistory(state);
+    state.virtual_images.stale = true;
 }
 
 /// Erase primary history rows past the line limit and count them as
@@ -968,6 +1172,7 @@ export fn write(ptr: usize, data_ptr: [*]const u8, data_len: u32) void {
         rem = rem[1..];
     }
     refreshGraphicsGeneration(state);
+    state.virtual_images.stale = true;
 }
 
 const modify_keys_query = "\x1b[?4m";
@@ -1192,15 +1397,24 @@ fn cellWidth(cell: vt.Cell) u8 {
     };
 }
 
+/// Kitty image placeholders carry image coordinates, not text, so hosts read
+/// them as blank cells that keep only their background.
+fn isPlaceholder(cell: *const vt.Cell) bool {
+    return cell.codepoint() == kitty_unicode.placeholder;
+}
+
 /// Encode a viewport or history cell in the requested versioned layout.
 fn encodeCell(
     comptime cell_bytes: usize,
     raw: *const vt.Cell,
-    style: Style,
+    cell_style: Style,
     palette: *const color.Palette,
     out: *[cell_bytes]u8,
 ) void {
-    const cp: u32 = switch (raw.content_tag) {
+    const placeholder = isPlaceholder(raw);
+    // The foreground and underline colors of a placeholder are IDs.
+    const style: Style = if (placeholder) .{ .bg_color = cell_style.bg_color } else cell_style;
+    const cp: u32 = if (placeholder) 0 else switch (raw.content_tag) {
         .codepoint, .codepoint_grapheme => raw.content.codepoint,
         else => 0,
     };
@@ -1230,7 +1444,7 @@ fn encodeCell(
     out[10] = packFlags(style);
     out[11] = cellWidth(raw.*);
     out[12] = (if (has_fg) @as(u8, 1) else 0) | (if (has_bg) @as(u8, 2) else 0);
-    out[13] = (if (raw.content_tag == .codepoint_grapheme) @as(u8, 1) else 0) |
+    out[13] = (if (raw.content_tag == .codepoint_grapheme and !placeholder) @as(u8, 1) else 0) |
         (if (raw.hyperlink) @as(u8, 2) else 0) |
         (if (raw.wide == .spacer_head) @as(u8, 4) else 0);
     out[14] = 0;
@@ -1346,6 +1560,7 @@ export fn get_viewport_grapheme(
     const cells = row_cells[row];
     const raw = cells.items(.raw);
     if (col >= raw.len or raw[col].content_tag != .codepoint_grapheme) return 0;
+    if (isPlaceholder(&raw[col])) return 0;
     return encodeGrapheme(
         raw[col].content.codepoint,
         cells.items(.grapheme)[col],
@@ -1561,6 +1776,19 @@ export fn graphics_images(ptr: usize, buf_ptr: usize, max_records: u32) u32 {
 export fn graphics_placements(ptr: usize, buf_ptr: usize, max_records: u32) u32 {
     if (buf_ptr == 0) return 0;
     return graphicsPlacements(stateFromPtr(ptr), @ptrFromInt(buf_ptr), max_records);
+}
+
+/// Find placeholder slices in host rows `start` to `end`, for the next
+/// graphics_virtual_placements() call. This can advance the generation.
+export fn graphics_virtual_scan(ptr: usize, start: u32, end: u32) u32 {
+    const state = stateFromPtr(ptr);
+    refreshVirtualImages(state, start, end);
+    return @intCast(state.virtual_images.slices.items.len);
+}
+
+export fn graphics_virtual_placements(ptr: usize, buf_ptr: usize, max_records: u32) u32 {
+    if (buf_ptr == 0) return 0;
+    return graphicsVirtualPlacements(stateFromPtr(ptr), @ptrFromInt(buf_ptr), max_records);
 }
 
 fn findImage(state: *State, image_id: u32, version: u32) ?KittyImage {
@@ -1829,6 +2057,7 @@ export fn get_scrollback_grapheme(
     const pin = screen.pages.getTopLeft(.active).up(rows_up) orelse return 0;
     const cells = pin.cells(.all);
     if (col >= cells.len or cells[col].content_tag != .codepoint_grapheme) return 0;
+    if (isPlaceholder(&cells[col])) return 0;
     return encodeGrapheme(
         cells[col].content.codepoint,
         pin.grapheme(&cells[col]) orelse return 0,

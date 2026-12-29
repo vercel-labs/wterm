@@ -134,7 +134,7 @@ the active primary or alternate screen and copied image data:
     <tr>
       <td><code>TerminalImagePlacement</code></td>
       <td><code>row</code>, <code>col</code>, offsets, source rectangle, cell size, <code>z</code></td>
-      <td>Pinned placement in the retained active screen. Row zero is the oldest retained row; coordinates are top-left based.</td>
+      <td>Placement in the retained active screen. Row zero is the oldest retained row; coordinates are top-left based. An optional <code>grid</code> marks a placement that shows part of an image.</td>
     </tr>
     <tr>
       <td><code>TerminalImageData</code></td>
@@ -144,15 +144,30 @@ the active primary or alternate screen and copied image data:
   </tbody>
 </table>
 
-`getGraphicsState()` and `getGraphicsImage(imageId, version)` are optional and
+`getGraphicsState(rows?)` and `getGraphicsImage(imageId, version)` are optional and
 must not be assumed by custom renderers. Returned snapshots and byte arrays
 are caller-owned copies. A state generation changes when image content,
-placements, screen, scrollback, or size changes.
+placement size, or a placement's position in the output changes, or when the
+screen switches. Read the state again before each draw even if the generation
+is the same, because discarded history lowers every `row` without changing it.
+
+Pass `rows: { start, end }` to name the retained rows you are about to draw,
+with `end` excluded. A core may leave out placements outside that range. Without
+it, `@wterm/ghostty` searches all of its history for placeholder cells. Asking
+for a different range can also change the generation.
+
+A placement has `grid: { col, row, columns, rows }` when it comes from Kitty
+Unicode placeholders. Its `columns` and `rows` are the cells it covers. The
+whole image is `grid.columns` by `grid.rows` cells, and the placement shows the
+part that starts at `grid.col` and `grid.row`. Scale the image to fit that grid,
+keep its aspect ratio, and center it. A grid dimension of zero was not
+specified, so divide the image size by the whole-pixel cell size reported to
+programs and round up.
 
 The built-in core consumes unsupported 7-bit Kitty APC strings safely but does
 not provide graphics. The Ghostty implementation currently supports direct
 Kitty PNG/RGB/RGBA with a 32 MiB decoded per-screen default; non-direct media,
-Sixel, iTerm2, animation, virtual placements, and persistence are unsupported.
+Sixel, iTerm2, animation, and persistence are unsupported.
 The DOM overlay also bounds each destination canvas to the terminal pixel area
 and limits all visible canvas backing stores to 32 MiB; placements that exceed
 those browser limits are skipped.
