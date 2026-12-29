@@ -5,7 +5,11 @@ import type {
   TerminalPosition,
   TerminalColorOverrides,
 } from "@wterm/core";
-import { GraphicsLayer, type GraphicsLayerOptions } from "./graphics-layer.js";
+import {
+  GraphicsLayer,
+  type GraphicsLayerOptions,
+  type GraphicsViewport,
+} from "./graphics-layer.js";
 import { GpuGrid, type GpuCursor, type GpuPalette } from "./gpu-renderer.js";
 import {
   getSelectionText,
@@ -1537,14 +1541,7 @@ export class Renderer {
       },
     );
 
-    this.graphics.reconcile(core, {
-      scrollTop: viewport?.scrollTop ?? 0,
-      clientHeight: viewport?.clientHeight ?? 0,
-      rowHeight: viewport?.rowHeight ?? 0,
-      charWidth: viewport?.charWidth ?? 0,
-      overscanRows: viewport?.overscanRows ?? DEFAULT_SCROLLBACK_OVERSCAN_ROWS,
-      scrollbackCount: core.getScrollbackCount(),
-    });
+    this.graphics.reconcile(core, this._graphicsViewport(core, viewport));
     const canvasChanged = this.syncCellCanvas(viewport);
     const freshRows = this.syncLiveRows(core);
     this.cellCanvas.style.top = `${core.getScrollbackCount() * (viewport?.rowHeight ?? 0)}px`;
@@ -1815,9 +1812,24 @@ export class Renderer {
       ) &&
       !this.hasImageFlow &&
       // Image positions follow the DOM scrollback, which the GPU path defers.
-      ((core.getGraphicsState?.()?.placements.length ?? 0) === 0 ||
+      ((this.graphics.readState(core, this._graphicsViewport(core, viewport))
+        ?.placements.length ?? 0) === 0 ||
         core.getScrollbackCount() === this._renderedScrollbackCount)
     );
+  }
+
+  private _graphicsViewport(
+    core: TerminalCore,
+    viewport: RenderViewport | undefined,
+  ): GraphicsViewport {
+    return {
+      scrollTop: viewport?.scrollTop ?? 0,
+      clientHeight: viewport?.clientHeight ?? 0,
+      rowHeight: viewport?.rowHeight ?? 0,
+      charWidth: viewport?.charWidth ?? 0,
+      overscanRows: viewport?.overscanRows ?? DEFAULT_SCROLLBACK_OVERSCAN_ROWS,
+      scrollbackCount: core.getScrollbackCount(),
+    };
   }
 
   private _gpuFrame(
@@ -1888,14 +1900,7 @@ export class Renderer {
     this.colorsChanged = false;
     this.prevCursorRow = -1;
     this.gpu.draw();
-    this.graphics.reconcile(core, {
-      scrollTop: viewport.scrollTop,
-      clientHeight: viewport.clientHeight,
-      rowHeight: viewport.rowHeight,
-      charWidth: viewport.charWidth ?? 0,
-      overscanRows: viewport.overscanRows ?? DEFAULT_SCROLLBACK_OVERSCAN_ROWS,
-      scrollbackCount: core.getScrollbackCount(),
-    });
+    this.graphics.reconcile(core, this._graphicsViewport(core, viewport));
     this._placeGpuCanvas();
 
     if (!this.gpuShown) {

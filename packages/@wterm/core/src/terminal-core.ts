@@ -100,7 +100,20 @@ export interface TerminalImageDescriptor {
   height: number;
 }
 
-/** A pinned, non-virtual image placement in the retained active screen. */
+/** The part of an image shown by a placement that covers only some of its cells. */
+export interface TerminalImageGrid {
+  /** Image grid cell shown at the placement's top-left corner. */
+  col: number;
+  row: number;
+  /**
+   * Cell dimensions of the whole image, which is scaled to fit and centered.
+   * Zero means that dimension was not specified and follows the image size.
+   */
+  columns: number;
+  rows: number;
+}
+
+/** An image placement in the retained active screen. */
 export interface TerminalImagePlacement {
   placementKey: string;
   imageId: number;
@@ -118,6 +131,17 @@ export interface TerminalImagePlacement {
   columns: number;
   rows: number;
   z: number;
+  /**
+   * Set for Kitty Unicode placeholders. `columns` and `rows` are then the cells
+   * this placement covers, and the offset and source fields are zero.
+   */
+  grid?: TerminalImageGrid;
+}
+
+/** Retained rows from `start` up to, but not including, `end`. */
+export interface TerminalRowRange {
+  start: number;
+  end: number;
 }
 
 export interface TerminalGraphicsState {
@@ -236,8 +260,12 @@ export interface TerminalCore {
   getResourceState?(): TerminalResourceState;
 
   // -- Optional terminal graphics --
-  /** Returns a caller-owned snapshot for the active screen, or no state. */
-  getGraphicsState?(): TerminalGraphicsState | null;
+  /**
+   * Returns a caller-owned snapshot for the active screen, or no state.
+   * `rows` are the rows about to be drawn. Placements outside them may be
+   * missing, which spares a core from searching all of its history.
+   */
+  getGraphicsState?(rows?: TerminalRowRange): TerminalGraphicsState | null;
   /** Returns caller-owned RGBA pixels, or null when unavailable/invalid. */
   getGraphicsImage?(imageId: number, version: number): TerminalImageData | null;
 

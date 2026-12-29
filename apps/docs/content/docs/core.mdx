@@ -92,7 +92,7 @@ Character-set state is preserved by cursor save/restore and restored when return
 
 The `TerminalCore` contract has optional `getGraphicsState()` and
 `getGraphicsImage()` methods. A graphics provider returns copied metadata and
-tightly packed RGBA pixels for direct terminal images, along with pinned
+tightly packed RGBA pixels for direct terminal images, along with
 placements in retained-row coordinates. Existing cores remain compatible when
 these methods are absent. The built-in `WasmBridge` consumes unsupported 7-bit
 Kitty APC payloads safely but does not decode or advertise image data; use the

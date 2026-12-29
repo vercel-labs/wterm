@@ -12,6 +12,7 @@ import type {
   TerminalResourceState,
   TerminalRowMetadata,
   TerminalPosition,
+  TerminalRowRange,
   TrackedTerminalPosition,
 } from "@wterm/core";
 import {
@@ -27,8 +28,10 @@ import {
   CELL_BYTES_V2,
   GRAPHICS_IMAGE_BYTES,
   GRAPHICS_PLACEMENT_BYTES,
+  GRAPHICS_VIRTUAL_BYTES,
   readGraphicsImages,
   readGraphicsPlacements,
+  readGraphicsVirtualPlacements,
 } from "./wasm-bindings.js";
 
 const DEFAULT_COLOR = 256;
@@ -121,13 +124,22 @@ function imageStorageLimit(options: GhosttyOptions): number {
   return value;
 }
 
+/** A row as the WASM's u32; NaN becomes zero. */
+function clampRow(row: number): number {
+  return Math.min(Math.max(Math.trunc(row) || 0, 0), MAX_WASM_U32);
+}
+
 function cloneGraphicsState(
   state: TerminalGraphicsState,
 ): TerminalGraphicsState {
   return {
     generation: state.generation,
     images: state.images.map((image) => ({ ...image })),
-    placements: state.placements.map((placement) => ({ ...placement })),
+    placements: state.placements.map((placement) =>
+      placement.grid
+        ? { ...placement, grid: { ...placement.grid } }
+        : { ...placement },
+    ),
   };
 }
 
@@ -182,6 +194,8 @@ export class GhosttyCore implements TerminalCore {
   private _graphicsBufPtr = 0;
   private _graphicsBufSize = 0;
   private _graphicsState: TerminalGraphicsState | null = null;
+  /** Rows searched for image placeholders by the last graphics read. */
+  private _graphicsRows: TerminalRowRange = { start: 0, end: 0 };
   private _disposed = false;
   private _positionOwner = {};
   // Bumped by init() and dispose(), so a write in progress can tell that the
@@ -539,8 +553,28 @@ export class GhosttyCore implements TerminalCore {
     return this.wasm.exports.kitty_keyboard_flags?.(this.termPtr) ?? 0;
   }
 
-  getGraphicsState(): TerminalGraphicsState | null {
+  getGraphicsState(rows?: TerminalRowRange): TerminalGraphicsState | null {
     if (this._disposed || this.termPtr === 0) return null;
+    const start = clampRow(rows?.start ?? 0);
+    const end = clampRow(rows?.end ?? MAX_WASM_U32);
+    if (
+      this._graphicsState &&
+      this._graphicsRows.start === start &&
+      this._graphicsRows.end === end
+    )
+      return cloneGraphicsState(this._graphicsState);
+    // This can advance the generation, so it comes first.
+    const virtualCount =
+      this.wasm.exports.graphics_virtual_scan?.(this.termPtr, start, end) ?? 0;
+    this._graphicsState = this._readGraphicsState(virtualCount);
+    this._graphicsRows = { start, end };
+    return this._graphicsState && cloneGraphicsState(this._graphicsState);
+  }
+
+  /** Read stored images and placements, and slices from the last scan. */
+  private _readGraphicsState(
+    virtualCount: number,
+  ): TerminalGraphicsState | null {
     const generation = this.wasm.exports.graphics_generation?.(this.termPtr);
     const imageCount =
       this.wasm.exports.graphics_image_count?.(this.termPtr) ?? 0;
@@ -551,14 +585,17 @@ export class GhosttyCore implements TerminalCore {
     if (
       !Number.isSafeInteger(imageCount) ||
       !Number.isSafeInteger(placementCount) ||
+      !Number.isSafeInteger(virtualCount) ||
       imageCount < 0 ||
-      placementCount < 0
+      placementCount < 0 ||
+      virtualCount < 0
     )
       return null;
     // The WASM record exports are intentionally bounded. Do not expose a
     // silently truncated snapshot when a malformed or unexpectedly large
     // backend reports more records than the adapter can copy.
-    if (imageCount > 16384 || placementCount > 16384) return null;
+    if (imageCount > 16384 || placementCount + virtualCount > 16384)
+      return null;
     const imageCapacity = imageCount;
     const placementCapacity = placementCount;
     if (
@@ -568,20 +605,15 @@ export class GhosttyCore implements TerminalCore {
       return null;
     const size =
       imageCapacity * GRAPHICS_IMAGE_BYTES +
-      placementCapacity * GRAPHICS_PLACEMENT_BYTES;
+      placementCapacity * GRAPHICS_PLACEMENT_BYTES +
+      virtualCount * GRAPHICS_VIRTUAL_BYTES;
     if (!Number.isSafeInteger(size)) return null;
     if (size === 0) {
       if (this._graphicsBufPtr !== 0)
         freeBuffer(this.wasm, this._graphicsBufPtr, this._graphicsBufSize);
       this._graphicsBufPtr = 0;
       this._graphicsBufSize = 0;
-      const result: TerminalGraphicsState = {
-        generation,
-        images: [],
-        placements: [],
-      };
-      this._graphicsState = result;
-      return cloneGraphicsState(result);
+      return { generation, images: [], placements: [] };
     }
     if (size !== this._graphicsBufSize || this._graphicsBufPtr === 0) {
       if (this._graphicsBufPtr !== 0)
@@ -603,13 +635,15 @@ export class GhosttyCore implements TerminalCore {
         this._graphicsBufPtr + imageCapacity * GRAPHICS_IMAGE_BYTES,
         placementCapacity,
       );
-      const result = {
-        generation,
-        images: images.map((image) => ({ ...image })),
-        placements: placements.map((placement) => ({ ...placement })),
-      };
-      this._graphicsState = result;
-      return cloneGraphicsState(result);
+      const virtual = readGraphicsVirtualPlacements(
+        this.wasm,
+        this.termPtr,
+        this._graphicsBufPtr +
+          imageCapacity * GRAPHICS_IMAGE_BYTES +
+          placementCapacity * GRAPHICS_PLACEMENT_BYTES,
+        virtualCount,
+      );
+      return { generation, images, placements: [...placements, ...virtual] };
     } catch {
       return null;
     }
@@ -617,7 +651,7 @@ export class GhosttyCore implements TerminalCore {
 
   getGraphicsImage(imageId: number, version: number): TerminalImageData | null {
     if (this._disposed || this.termPtr === 0) return null;
-    const state = this._graphicsState ?? this.getGraphicsState();
+    const state = this._graphicsState ?? this._readGraphicsState(0);
     const image = state?.images.find(
       (value) => value.imageId === imageId && value.version === version,
     );
@@ -683,7 +717,8 @@ export class GhosttyCore implements TerminalCore {
       !this.wasm.exports.graphics_image_count
     )
       return {};
-    const state = this.getGraphicsState();
+    // Leave out placeholder slices, which take a scan to find.
+    const state = this._graphicsState ?? this._readGraphicsState(0);
     const used = this.wasm.exports.graphics_bytes_used?.(this.termPtr) ?? 0;
     const capacity =
       this.wasm.exports.graphics_capacity?.(this.termPtr) ?? limit;
@@ -694,7 +729,9 @@ export class GhosttyCore implements TerminalCore {
         capacity: Number.isSafeInteger(capacity) ? capacity : limit,
         used: Number.isSafeInteger(used) ? used : 0,
         imageCount: state?.images.length ?? 0,
-        placementCount: state?.placements.length ?? 0,
+        // Slices are derived from cells and are not stored placements.
+        placementCount:
+          state?.placements.filter((placement) => !placement.grid).length ?? 0,
         rejected: Number.isSafeInteger(rejected) ? rejected : 0,
         evicted: Number.isSafeInteger(evicted) ? evicted : 0,
         saturated: limit > 0 && used >= limit,
@@ -929,6 +966,8 @@ export class GhosttyCore implements TerminalCore {
     if (this._disposed) return;
     this._scrollbackLines = lines;
     if (this.termPtr) apply(this.termPtr, lines);
+    // Dropped rows take their images with them.
+    this._graphicsState = null;
   }
 
   /** Update host defaults while preserving application overrides and parser state. */

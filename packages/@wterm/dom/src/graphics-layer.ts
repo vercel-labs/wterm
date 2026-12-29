@@ -2,10 +2,12 @@ import type {
   TerminalCore,
   TerminalGraphicsState,
   TerminalImageData,
+  TerminalImageGrid,
   TerminalImagePlacement,
+  TerminalRowRange,
 } from "@wterm/core";
 
-interface GraphicsViewport {
+export interface GraphicsViewport {
   scrollTop: number;
   clientHeight: number;
   rowHeight: number;
@@ -64,10 +66,14 @@ export class GraphicsLayer {
   private flowSpacer: HTMLDivElement | null = null;
   private canvases = new Map<string, HTMLCanvasElement>();
   private scratch: HTMLCanvasElement | null = null;
+  /** Pixels in `scratch`, so slices of one image share a single upload. */
+  private scratchImage: TerminalImageData | null = null;
   private canvasAllocations = new Map<string, number>();
   private canvasBytes = 0;
   private cache = new Map<string, CachedImage>();
   private generation = -1;
+  private charWidth = 0;
+  private rowHeight = 0;
   private maxImageWidth: number | undefined;
   private maxImageHeight: number | undefined;
   private flowRows = new Map<number, number>();
@@ -99,29 +105,59 @@ export class GraphicsLayer {
     this.generation = -1;
   }
 
-  reconcile(core: TerminalCore, viewport: GraphicsViewport): void {
-    const getState = core.getGraphicsState;
-    const getImage = core.getGraphicsImage;
-    if (!getState || !getImage || !this.layer) {
-      this.clearCanvases();
-      this.clearFlowReservations();
-      return;
-    }
-
-    let state: TerminalGraphicsState | null;
+  /** Read the images and placements near the viewport. */
+  readState(
+    core: TerminalCore,
+    viewport: GraphicsViewport,
+  ): TerminalGraphicsState | null {
+    let state: TerminalGraphicsState | null | undefined;
     try {
-      state = getState.call(core);
+      state = core.getGraphicsState?.(this.rowRange(core, viewport));
     } catch {
-      this.clearCanvases();
-      this.clearFlowReservations();
-      return;
+      return null;
     }
-    if (
-      !state ||
-      !Number.isSafeInteger(state.generation) ||
-      !Array.isArray(state.images) ||
-      !Array.isArray(state.placements)
-    ) {
+    return state &&
+      Number.isSafeInteger(state.generation) &&
+      Array.isArray(state.images) &&
+      Array.isArray(state.placements)
+      ? state
+      : null;
+  }
+
+  /**
+   * The rows that may be drawn, rounded out to whole screens so that scrolling
+   * does not change the range, and with it the placements, on every frame.
+   */
+  private rowRange(
+    core: TerminalCore,
+    viewport: GraphicsViewport,
+  ): TerminalRowRange {
+    const { scrollTop, clientHeight, rowHeight, overscanRows } = viewport;
+    const screenRows = core.getRows();
+    if (!finitePositive(rowHeight) || !finitePositive(screenRows))
+      return { start: 0, end: 0 };
+    let first = Math.floor(scrollTop / rowHeight) - overscanRows;
+    const last =
+      Math.ceil((scrollTop + Math.max(clientHeight, rowHeight)) / rowHeight) +
+      overscanRows;
+    // Auto-sized images push the rows after them down, so any row of the
+    // active screen can appear there.
+    if (last > viewport.scrollbackCount)
+      first = Math.min(first, viewport.scrollbackCount);
+    // Count discarded rows, or the boundaries would move as history is pruned.
+    const discarded = core.getScrollbackDiscardedCount?.() ?? 0;
+    const screen = (row: number) => Math.floor((row + discarded) / screenRows);
+    return {
+      start: Math.max(0, screen(first) * screenRows - discarded),
+      end: Math.max(0, (screen(last - 1) + 1) * screenRows - discarded),
+    };
+  }
+
+  reconcile(core: TerminalCore, viewport: GraphicsViewport): void {
+    const getImage = core.getGraphicsImage;
+    const state =
+      getImage && this.layer ? this.readState(core, viewport) : null;
+    if (!getImage || !state) {
       this.clearCanvases();
       this.clearFlowReservations();
       return;
@@ -173,8 +209,13 @@ export class GraphicsLayer {
       refs.set(imageKey, (refs.get(imageKey) ?? 0) + 1);
     }
 
-    const changed = state.generation !== this.generation;
+    const changed =
+      state.generation !== this.generation ||
+      viewport.charWidth !== this.charWidth ||
+      viewport.rowHeight !== this.rowHeight;
     this.generation = state.generation;
+    this.charWidth = viewport.charWidth;
+    this.rowHeight = viewport.rowHeight;
 
     for (const [key, canvas] of this.canvases) {
       if (!wanted.has(key)) {
@@ -187,6 +228,9 @@ export class GraphicsLayer {
       else cached.refs = refs.get(key)!;
     }
 
+    // Canvases are created in placement order, which decides how they stack,
+    // but painted image by image so that each is uploaded only once.
+    const repaints = new Map<string, TerminalImagePlacement[]>();
     for (const placement of visible) {
       const key = placementKey(placement);
       const imageKey = `${placement.imageId}:${placement.imageVersion}`;
@@ -194,8 +238,7 @@ export class GraphicsLayer {
       const descriptor = descriptors.get(imageKey);
       if (!descriptor) continue;
 
-      let cached = this.cache.get(imageKey);
-      if (!cached) {
+      if (!this.cache.has(imageKey)) {
         let data: TerminalImageData | null;
         try {
           data = getImage.call(core, placement.imageId, placement.imageVersion);
@@ -207,40 +250,48 @@ export class GraphicsLayer {
           !this.validImage(data, descriptor.width, descriptor.height)
         )
           continue;
-        cached = { data, refs: refs.get(imageKey) ?? 0 };
-        this.cache.set(imageKey, cached);
+        this.cache.set(imageKey, { data, refs: refs.get(imageKey) ?? 0 });
       }
 
       const existingCanvas = this.canvases.get(key);
       const canvas = existingCanvas ?? this.createCanvas(key);
       if (!canvas) continue;
       if (changed || !existingCanvas) {
-        let painted = false;
-        try {
-          painted = this.paint(
-            canvas,
-            key,
-            cached.data,
-            placement,
-            viewport,
-            bounds,
-            flowOffsets.get(placement.row) ?? 0,
-          );
-        } catch {
-          painted = false;
-        }
-        if (!painted) {
-          this.removeCanvas(key);
-        }
+        const group = repaints.get(imageKey);
+        if (group) group.push(placement);
+        else repaints.set(imageKey, [placement]);
       } else {
         this.position(
           canvas,
           placement,
           viewport,
-          flowOffsets.get(placement.row) ?? 0,
+          this.flowOffset(placement, flowOffsets),
         );
       }
     }
+    for (const [imageKey, placements] of repaints) {
+      const data = this.cache.get(imageKey)!.data;
+      for (const placement of placements) {
+        const key = placementKey(placement);
+        let painted = false;
+        try {
+          painted = this.paint(
+            this.canvases.get(key)!,
+            key,
+            data,
+            placement,
+            viewport,
+            bounds,
+            this.flowOffset(placement, flowOffsets),
+          );
+        } catch {
+          painted = false;
+        }
+        if (!painted) this.removeCanvas(key);
+      }
+    }
+    this.scratchImage = null;
+    if (this.canvases.size === 0) this.scratch = null;
   }
 
   destroy(): void {
@@ -271,6 +322,7 @@ export class GraphicsLayer {
     this.canvasAllocations.clear();
     this.canvasBytes = 0;
     this.cache.clear();
+    this.scratch = null;
   }
 
   private removeCanvas(key: string): void {
@@ -385,6 +437,47 @@ export class GraphicsLayer {
     return flowOffsets;
   }
 
+  /**
+   * Pixels that auto-sized images move a placement down. An auto-sized image
+   * stays above the text of its own row, but placeholders move with that text.
+   */
+  private flowOffset(
+    placement: TerminalImagePlacement,
+    flowOffsets: Map<number, number>,
+  ): number {
+    const offset = flowOffsets.get(placement.row) ?? 0;
+    return placement.grid
+      ? offset + (this.flowRows.get(placement.row) ?? 0)
+      : offset;
+  }
+
+  /** Cut a slice at each row that an auto-sized image moves further down. */
+  private splitAtFlow(
+    placement: TerminalImagePlacement,
+  ): TerminalImagePlacement[] {
+    const { grid, row, rows, placementKey } = placement;
+    if (!grid || this.flowRows.size === 0) return [placement];
+    const starts = [
+      row,
+      ...[...this.flowRows.keys()]
+        .filter((start) => start > row && start < row + rows)
+        .sort((a, b) => a - b),
+    ];
+    if (starts.length === 1) return [placement];
+    return starts.map((start, i) => {
+      const end = starts[i + 1] ?? row + rows;
+      return {
+        ...placement,
+        // The cuts can move without a new generation, so a piece of another
+        // size needs another canvas.
+        placementKey: `${placementKey}:${start - row}-${end - row}`,
+        row: start,
+        rows: end - start,
+        grid: { ...grid, row: grid.row + start - row },
+      };
+    });
+  }
+
   private clearFlowReservations(): void {
     if (this.flowRows.size === 0) {
       this.flowSpacer?.style.setProperty("height", "0px");
@@ -446,8 +539,10 @@ export class GraphicsLayer {
       viewport.scrollTop +
       Math.max(viewport.clientHeight, viewport.rowHeight) +
       viewport.overscanRows * viewport.rowHeight;
-    return state.placements.filter((placement) => {
-      if (!this.validPlacement(placement, totalRows)) return false;
+    const placements = state.placements
+      .filter((placement) => this.validPlacement(placement, totalRows))
+      .flatMap((placement) => this.splitAtFlow(placement));
+    return placements.filter((placement) => {
       const image = descriptors.get(
         `${placement.imageId}:${placement.imageVersion}`,
       );
@@ -460,10 +555,22 @@ export class GraphicsLayer {
         bounds,
       );
       if (!size) return false;
+      if (placement.grid) {
+        // Skip cells the image does not reach, which would stay empty.
+        const box = this.gridImageBox(placement.grid, image, viewport);
+        if (
+          !box ||
+          box.x >= size.width ||
+          box.y >= size.height ||
+          box.x + box.width <= 0 ||
+          box.y + box.height <= 0
+        )
+          return false;
+      }
       const placementTop =
         placement.row * viewport.rowHeight +
         placement.offsetY +
-        (flowOffsets.get(placement.row) ?? 0);
+        this.flowOffset(placement, flowOffsets);
       const placementEnd = placementTop + size.height;
       return (
         Number.isFinite(placementTop) &&
@@ -497,7 +604,14 @@ export class GraphicsLayer {
       safeNonNegativeInteger(placement.columns) &&
       safeNonNegativeInteger(placement.rows) &&
       Number.isSafeInteger(placement.z) &&
-      Number.isSafeInteger(placement.row + (placement.rows || 1))
+      Number.isSafeInteger(placement.row + (placement.rows || 1)) &&
+      (placement.grid == null ||
+        (placement.columns > 0 &&
+          placement.rows > 0 &&
+          safeNonNegativeInteger(placement.grid.col) &&
+          safeNonNegativeInteger(placement.grid.row) &&
+          safeNonNegativeInteger(placement.grid.columns) &&
+          safeNonNegativeInteger(placement.grid.rows)))
     );
   }
 
@@ -589,6 +703,7 @@ export class GraphicsLayer {
       image.rgba.byteLength,
     );
     const unscaled =
+      !placement.grid &&
       sourceX === 0 &&
       sourceY === 0 &&
       sourceWidth === image.width &&
@@ -605,20 +720,42 @@ export class GraphicsLayer {
       return true;
     }
     const source = this.scratchCanvas(image.width, image.height);
-    const sourceContext = source?.getContext("2d");
-    if (!sourceContext) return false;
-    const imageData =
-      typeof ImageData !== "undefined"
-        ? new ImageData(rgba, image.width, image.height)
-        : (sourceContext.createImageData?.(image.width, image.height) ?? {
-            data: rgba,
-            width: image.width,
-            height: image.height,
-          });
-    if ("data" in imageData && imageData.data !== rgba)
-      imageData.data.set(rgba);
-    sourceContext.putImageData(imageData as ImageData, 0, 0);
+    if (this.scratchImage !== image) {
+      const sourceContext = source?.getContext("2d");
+      if (!sourceContext) return false;
+      const imageData =
+        typeof ImageData !== "undefined"
+          ? new ImageData(rgba, image.width, image.height)
+          : (sourceContext.createImageData?.(image.width, image.height) ?? {
+              data: rgba,
+              width: image.width,
+              height: image.height,
+            });
+      if ("data" in imageData && imageData.data !== rgba)
+        imageData.data.set(rgba);
+      sourceContext.putImageData(imageData as ImageData, 0, 0);
+      this.scratchImage = image;
+    }
     context.clearRect(0, 0, pixelWidth, pixelHeight);
+    if (placement.grid) {
+      const box = this.gridImageBox(placement.grid, image, viewport);
+      if (!box) return false;
+      // The canvas clips the image to the cells of this slice.
+      const scaleX = pixelWidth / destinationWidth;
+      const scaleY = pixelHeight / destinationHeight;
+      context.drawImage(
+        source!,
+        0,
+        0,
+        image.width,
+        image.height,
+        box.x * scaleX,
+        box.y * scaleY,
+        box.width * scaleX,
+        box.height * scaleY,
+      );
+      return true;
+    }
     context.drawImage(
       source!,
       sourceX,
@@ -631,6 +768,42 @@ export class GraphicsLayer {
       pixelHeight,
     );
     return true;
+  }
+
+  /**
+   * Where the whole image lies relative to the slice at `grid`, in CSS pixels.
+   * As in Kitty, the image keeps its aspect ratio and is centered in its grid.
+   */
+  private gridImageBox(
+    grid: TerminalImageGrid,
+    image: { width: number; height: number },
+    viewport: GraphicsViewport,
+  ): { x: number; y: number; width: number; height: number } | null {
+    const { charWidth, rowHeight } = viewport;
+    // A program that leaves a dimension out has counted cells of the whole-pixel
+    // size that CSI 16 t reports, so count the same way.
+    const columns =
+      grid.columns ||
+      Math.ceil(image.width / Math.max(1, Math.round(charWidth)));
+    const rows =
+      grid.rows || Math.ceil(image.height / Math.max(1, Math.round(rowHeight)));
+    const gridWidth = columns * charWidth;
+    const gridHeight = rows * rowHeight;
+    const scale = Math.min(
+      gridWidth / image.width,
+      gridHeight / image.height,
+      (this.maxImageWidth ?? Infinity) / image.width,
+      (this.maxImageHeight ?? Infinity) / image.height,
+    );
+    if (!finitePositive(scale)) return null;
+    const width = image.width * scale;
+    const height = image.height * scale;
+    return {
+      x: (gridWidth - width) / 2 - grid.col * charWidth,
+      y: (gridHeight - height) / 2 - grid.row * rowHeight,
+      width,
+      height,
+    };
   }
 
   /** One reusable canvas for scaling and cropping; images paint one at a time. */
@@ -681,6 +854,13 @@ export class GraphicsLayer {
       return null;
 
     if (!bounds) return null;
+    if (placement.grid) {
+      // Slices line up with their cells, so an oversized one cannot be scaled.
+      // Allow a pixel for fractional cell sizes.
+      return width <= bounds.width + 1 && height <= bounds.height + 1
+        ? { width, height }
+        : null;
+    }
     const scale = Math.min(
       1,
       bounds.width / destinationWidth,

@@ -438,7 +438,7 @@ Queries are limited to 1,024 UTF-16 code units (`RangeError` otherwise). Up to 1
 
 The DOM renderer consumes the optional `TerminalCore.getGraphicsState()` and
 `getGraphicsImage()` methods when both are present. It creates a separate,
-absolute canvas overlay for visible pinned placements, using copied RGBA bytes
+absolute canvas overlay for visible placements, using copied RGBA bytes
 and the same retained-row coordinates as text and scrollback. Images are
 pointer-transparent, non-focusable, and `aria-hidden`; terminal rows remain the
 semantic surface for selection, copy, keyboard input, and screen readers.
@@ -451,7 +451,9 @@ off-screen placements are not materialized, and canvases do not add scroll
 height. Implicit Kitty placements (the common auto-sized form) align with the
 terminal content origin and reserve their rendered height in the visual text
 flow, so a prompt produced after an image appears under the image instead of
-behind it.
+behind it. Images placed with Kitty Unicode placeholders cover only the
+placeholder cells, so text drawn over part of an image replaces that part. The
+whole image is scaled to fit its requested cells and centered in them.
 
 Set `maxImageWidth` and/or `maxImageHeight` on `WTerm` to constrain rendered
 image dimensions in CSS pixels; the image keeps its aspect ratio and is never

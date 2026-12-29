@@ -63,11 +63,13 @@ Native OSC 8 hyperlinks are resolved from Ghostty's page-owned metadata and expo
 The Ghostty core also provides the optional terminal graphics API. The DOM
 renderer displays direct Kitty Graphics Protocol PNG/RGB/RGBA images as
 transient, bounded canvas overlays. Pinned placements follow scrollback,
-scrolling, resize, and primary/alternate screen changes. Sixel, iTerm2/OSC
-1337, animation, virtual Unicode placements, file/shared-memory/URL media, and
-image persistence are not supported. Auto-sized (implicit) placements align
-with the terminal content origin and reserve their rendered height in the
-visual DOM flow so prompts emitted after an image remain visible below it.
+scrolling, resize, and primary/alternate screen changes. Images placed with
+Unicode placeholders (`U=1` and `U+10EEEE`) appear wherever the placeholder
+cells are, and those cells read as blanks. Sixel, iTerm2/OSC 1337, animation,
+file/shared-memory/URL media, and image persistence are not supported.
+Auto-sized (implicit) placements align with the terminal content origin and
+reserve their rendered height in the visual DOM flow so prompts emitted after
+an image remain visible below it.
 
 Ghostty also exposes the cumulative number of rows discarded from the oldest end of scrollback. `@wterm/dom` uses that signal to keep retained history anchored when the page budget rolls over.
 
@@ -184,6 +186,9 @@ larger `imageStorageLimit` is configured; the larger budget can hold multiple
 smaller images. Each screen also retains at most 4,096 image descriptors and
 4,096 placements, so unique tiny-image churn cannot grow WASM metadata without
 bound; additional records fail closed until existing records are removed.
+Placeholder cells join into rectangles, and at most 4,096 of them, the newest,
+are returned per read. Reads search every retained row by default, so pass
+`getGraphicsState({ start, end })` the rows you draw.
 The DOM overlay independently caps visible canvas backing stores at 32 MiB and
 bounds each destination canvas to the terminal pixel area; placements that do
 not fit those browser limits are skipped.
@@ -345,7 +350,7 @@ verified behavior and remaining compatibility gaps.
 
 | | Built-in (default) | `@wterm/ghostty` |
 |---|---|---|
-| WASM binary size | ~88 KB | ~580 KB |
+| WASM binary size | ~88 KB | ~600 KB |
 | VT compliance | Basic VT100/VT220/xterm | Comprehensive |
 | Unicode | Single codepoints | Full grapheme clusters |
 | Dependencies | None | None (WASM built from source) |

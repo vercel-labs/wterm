@@ -447,4 +447,305 @@ describe("GraphicsLayer", () => {
     expect(canvases.length).toBeLessThan(placements.length);
     expect(backingStoreBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
   });
+
+  describe("image grids", () => {
+    const viewport = {
+      scrollTop: 0,
+      clientHeight: 80,
+      rowHeight: 20,
+      charWidth: 10,
+      overscanRows: 0,
+      scrollbackCount: 0,
+    };
+    const slice = (overrides: object, key = "slice") => ({
+      ...state.placements[0],
+      placementKey: key,
+      row: 1,
+      col: 1,
+      offsetX: 0,
+      offsetY: 0,
+      sourceWidth: 0,
+      sourceHeight: 0,
+      ...overrides,
+    });
+    const setup = (options = {}) => {
+      const context = {
+        putImageData: vi.fn(),
+        clearRect: vi.fn(),
+        drawImage: vi.fn(),
+      };
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+        context as unknown as CanvasRenderingContext2D,
+      );
+      const layer = new GraphicsLayer(container, options);
+      layer.setup();
+      return { layer, context };
+    };
+    const graphics = (
+      placements: TerminalGraphicsState["placements"],
+    ): TerminalGraphicsState => ({ ...state, placements });
+
+    it("covers its cells and centers the whole image in the grid", () => {
+      const { layer, context } = setup();
+      layer.reconcile(
+        coreWith(
+          graphics([
+            slice({
+              columns: 2,
+              rows: 1,
+              grid: { col: 1, row: 1, columns: 3, rows: 3 },
+            }),
+          ]),
+        ),
+        viewport,
+      );
+      const canvas = container.querySelector("canvas")!;
+      expect(canvas.style.cssText).toContain("left: 10px");
+      expect(canvas.style.top).toBe("20px");
+      expect(canvas.style.width).toBe("20px");
+      expect(canvas.style.height).toBe("20px");
+      // The square image fits a 30x60 grid at 30x30, 15px from its top. This
+      // slice starts one 10x20 cell in.
+      expect(context.drawImage.mock.calls[0].slice(1)).toEqual([
+        0, 0, 1, 1, -10, -5, 30, 30,
+      ]);
+    });
+
+    it("sizes unspecified grid dimensions from the image", () => {
+      const { layer, context } = setup();
+      layer.reconcile(
+        coreWith(
+          graphics([
+            slice({
+              columns: 1,
+              rows: 1,
+              grid: { col: 0, row: 0, columns: 0, rows: 0 },
+            }),
+          ]),
+        ),
+        viewport,
+      );
+      expect(context.drawImage.mock.calls[0].slice(5)).toEqual([0, 5, 10, 10]);
+    });
+
+    it("counts unspecified dimensions in reported whole-pixel cells", () => {
+      const { layer, context } = setup();
+      const core = coreWith(
+        {
+          generation: 1,
+          images: [{ imageId: 7, version: 1, width: 232, height: 145 }],
+          placements: [
+            slice({
+              columns: 29,
+              rows: 9,
+              grid: { col: 0, row: 0, columns: 0, rows: 0 },
+            }),
+          ],
+        },
+        { cols: 80, rows: 24 },
+      );
+      core.getGraphicsImage.mockReturnValue({
+        imageId: 7,
+        version: 1,
+        width: 232,
+        height: 145,
+        rgba: new Uint8Array(232 * 145 * 4),
+      });
+      layer.reconcile(core, { ...viewport, charWidth: 7.7, rowHeight: 17 });
+      // 29 reported 8px columns, not the 31 that 7.7px columns would make.
+      const [x, , width] = context.drawImage.mock.calls[0].slice(5);
+      expect(x).toBeCloseTo(0);
+      expect(width).toBeCloseTo(container.querySelector("canvas")!.width);
+    });
+
+    it("applies the size limits to the whole image", () => {
+      const { layer, context } = setup({ maxImageWidth: 20 });
+      layer.reconcile(
+        coreWith(
+          graphics([
+            slice({
+              columns: 3,
+              rows: 3,
+              grid: { col: 0, row: 0, columns: 3, rows: 3 },
+            }),
+          ]),
+        ),
+        viewport,
+      );
+      expect(container.querySelector("canvas")!.style.width).toBe("30px");
+      expect(context.drawImage.mock.calls[0].slice(5)).toEqual([5, 20, 20, 20]);
+    });
+
+    it("uploads an image once for all its slices and repaints on cell resize", () => {
+      const { layer, context } = setup();
+      const grid = { col: 0, row: 0, columns: 1, rows: 2 };
+      const core = coreWith(
+        graphics([
+          slice({ columns: 1, rows: 1, grid }, "a"),
+          slice(
+            { columns: 1, rows: 1, row: 3, grid: { ...grid, row: 1 } },
+            "b",
+          ),
+        ]),
+      );
+      layer.reconcile(core, viewport);
+      expect(context.putImageData).toHaveBeenCalledTimes(1);
+      expect(context.drawImage).toHaveBeenCalledTimes(2);
+      layer.reconcile(core, viewport);
+      expect(context.drawImage).toHaveBeenCalledTimes(2);
+      layer.reconcile(core, { ...viewport, charWidth: 12 });
+      expect(context.drawImage).toHaveBeenCalledTimes(4);
+      expect(container.querySelector("canvas")!.style.width).toBe("12px");
+    });
+
+    it("skips slices larger than the terminal", () => {
+      const { layer } = setup();
+      layer.reconcile(
+        coreWith(
+          graphics([
+            slice({
+              columns: 9,
+              rows: 1,
+              grid: { col: 0, row: 0, columns: 9, rows: 1 },
+            }),
+          ]),
+        ),
+        viewport,
+      );
+      expect(container.querySelectorAll("canvas")).toHaveLength(0);
+    });
+
+    it("uploads interleaved images once each, in placement order", () => {
+      const { layer, context } = setup();
+      const grid = { col: 0, row: 0, columns: 1, rows: 1 };
+      const placements = Array.from({ length: 4 }, (_, i) =>
+        slice(
+          { imageId: 7 + (i % 2), columns: 1, rows: 1, col: i, grid },
+          `${i}`,
+        ),
+      );
+      const core = coreWith({
+        generation: 1,
+        images: [state.images[0], { ...state.images[0], imageId: 8 }],
+        placements,
+      });
+      core.getGraphicsImage.mockImplementation((imageId: number) => ({
+        imageId,
+        version: 1,
+        width: 1,
+        height: 1,
+        rgba: new Uint8Array(4),
+      }));
+      layer.reconcile(core, viewport);
+      expect(context.putImageData).toHaveBeenCalledTimes(2);
+      expect(context.drawImage).toHaveBeenCalledTimes(4);
+      expect(
+        [...container.querySelectorAll("canvas")].map((c) => c.style.left),
+      ).toEqual(["0px", "10px", "20px", "30px"]);
+    });
+
+    it("moves with its text when an auto-sized image reserves space", () => {
+      const { layer } = setup();
+      // The 1x1 auto-sized image on row 2 moves rows 2 and 3 down by 1px.
+      layer.reconcile(
+        coreWith(
+          graphics([
+            { ...state.placements[0], offsetY: 0, columns: 0, rows: 0 },
+            slice({
+              columns: 1,
+              rows: 3,
+              grid: { col: 0, row: 0, columns: 3, rows: 3 },
+            }),
+          ]),
+        ),
+        viewport,
+      );
+      const slices = [...container.querySelectorAll("canvas")].slice(1);
+      expect(slices.map((c) => [c.style.top, c.style.height])).toEqual([
+        ["20px", "20px"],
+        ["41px", "40px"],
+      ]);
+    });
+
+    it("repaints a piece that grows when an auto-sized image leaves the screen", () => {
+      const { layer } = setup();
+      const auto = (row: number) => ({
+        ...state.placements[0],
+        placementKey: `auto-${row}`,
+        row,
+        offsetY: 0,
+        columns: 0,
+        rows: 0,
+      });
+      const core = coreWith(
+        graphics([
+          auto(1),
+          auto(2),
+          slice({
+            row: 0,
+            columns: 1,
+            rows: 3,
+            grid: { col: 0, row: 0, columns: 6, rows: 3 },
+          }),
+        ]),
+      );
+      const heights = () =>
+        [...container.querySelectorAll("canvas")]
+          .slice(2)
+          .map((canvas) => canvas.style.height);
+      layer.reconcile(core, viewport);
+      expect(heights()).toEqual(["20px", "20px", "20px"]);
+      // Row 1 is now history, which reserves no space, in the same generation.
+      layer.reconcile(core, { ...viewport, scrollbackCount: 2 });
+      expect(heights().sort()).toEqual(["20px", "40px"]);
+    });
+
+    it("skips cells the image does not reach and malformed grids", () => {
+      const { layer } = setup();
+      const cell = { columns: 1, rows: 1 };
+      layer.reconcile(
+        coreWith(
+          graphics([
+            // A 10x10 image in the middle of 100px has nothing on its first row.
+            slice({ ...cell, grid: { col: 0, row: 0, columns: 1, rows: 5 } }),
+            slice(
+              { ...cell, grid: { col: -1, row: 0, columns: 1, rows: 1 } },
+              "bad",
+            ),
+            slice({ ...cell, grid: null, row: 3 }, "plain"),
+          ]),
+        ),
+        viewport,
+      );
+      const canvases = container.querySelectorAll("canvas");
+      expect(canvases).toHaveLength(1);
+      expect(canvases[0].style.top).toBe("60px");
+    });
+
+    it("asks for whole screens of rows that hold still as history moves", () => {
+      const { layer } = setup();
+      const getGraphicsState = vi.fn(() => state);
+      const range = (
+        scrollTop: number,
+        scrollbackCount: number,
+        dropped = 0,
+      ) => {
+        layer.reconcile(
+          {
+            ...coreWith(state),
+            getGraphicsState,
+            getScrollbackDiscardedCount: () => dropped,
+          } as unknown as TerminalCore,
+          { ...viewport, scrollTop, scrollbackCount, overscanRows: 1 },
+        );
+        return (getGraphicsState.mock.lastCall as unknown[])[0];
+      };
+      expect(range(20 * 20, 100)).toEqual({ start: 16, end: 28 });
+      expect(range(21 * 20, 100)).toEqual({ start: 20, end: 28 });
+      // One more discarded row moves every row, and the range with them.
+      expect(range(20 * 20, 100, 1)).toEqual({ start: 19, end: 27 });
+      // All of the active screen is included when any of it is in view.
+      expect(range(8 * 20, 8)).toEqual({ start: 4, end: 16 });
+    });
+  });
 });
