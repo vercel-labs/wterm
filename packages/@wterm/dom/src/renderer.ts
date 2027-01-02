@@ -467,6 +467,7 @@ export class Renderer {
   private viewport: RenderViewport | undefined;
   private gpu: GpuGrid | null = null;
   private gpuWanted = false;
+  private readonly requestRender?: () => void;
   private gpuShown = false;
   /** Every GPU row must be rebuilt: the DOM path painted frames the GPU missed. */
   private gpuAllDirty = true;
@@ -506,10 +507,12 @@ export class Renderer {
     options: GraphicsLayerOptions & {
       colorHost?: HTMLElement;
       renderer?: "dom" | "webgl";
+      requestRender?: () => void;
     } = {},
   ) {
     this.container = container;
     this.gpuWanted = options.renderer === "webgl";
+    this.requestRender = options.requestRender;
     this.colorHost = options.colorHost ?? container;
     this.graphics = new GraphicsLayer(container, options);
     this.searchLayer = document.createElement("div");
@@ -1826,7 +1829,10 @@ export class Renderer {
     resized: boolean,
   ): boolean {
     if (!this.gpu) {
-      this.gpu = GpuGrid.create();
+      this.gpu = GpuGrid.create(() => {
+        this._disableGpu();
+        this.requestRender?.();
+      });
       if (!this.gpu) {
         this.gpuWanted = false;
         return false;
@@ -1837,25 +1843,30 @@ export class Renderer {
       this._observeHost();
     }
     if (this.gpu.contextLost) {
-      this.gpu.destroy();
-      this.gpu = null;
-      this.gpuWanted = false;
+      this._disableGpu();
       return false;
     }
     if (this.colorsChanged || !this.gpuPalette)
       this.gpuPalette = this._readPalette();
     const style = getComputedStyle(this.container);
-    const reconfigured = this.gpu.configure(
-      this.cols,
-      this.rows,
-      {
-        charWidth: viewport.charWidth ?? 0,
-        rowHeight: viewport.rowHeight,
-        fontFamily: style.fontFamily,
-        fontSize: parseFloat(style.fontSize),
-      },
-      this.gpuPalette,
-    );
+    let reconfigured: boolean;
+    try {
+      reconfigured = this.gpu.configure(
+        this.cols,
+        this.rows,
+        {
+          charWidth: viewport.charWidth ?? 0,
+          rowHeight: viewport.rowHeight,
+          fontFamily: style.fontFamily,
+          fontSize: parseFloat(style.fontSize),
+        },
+        this.gpuPalette,
+      );
+    } catch {
+      // The graphics context can exist even when its glyph atlas cannot.
+      this._disableGpu();
+      return false;
+    }
     const all =
       this.gpuAllDirty || reconfigured || resized || this.colorsChanged;
     for (let r = 0; r < this.rows; r++) {
@@ -2007,12 +2018,24 @@ export class Renderer {
     return palette;
   }
 
-  destroy(): void {
+  private _disableGpu(): void {
+    this.gpuWanted = false;
+    this.releaseGpu();
+  }
+
+  /** Release a hidden terminal's context without giving up WebGL on resume. */
+  releaseGpu(): void {
+    this._hideGpu();
     this.hostObserver?.disconnect();
     this.hostObserver = null;
-    this._syncBlink(false);
     this.gpu?.destroy();
     this.gpu = null;
+    this.gpuAllDirty = true;
+    this.gpuPalette = null;
+  }
+
+  destroy(): void {
+    this.releaseGpu();
     this.syncColorOverrides();
     this.painted = false;
     this.selection?.dispose();

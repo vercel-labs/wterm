@@ -373,6 +373,11 @@ export class WTerm {
       else {
         this._rectangleDrag.cancel();
         this._cancelScheduledRender();
+        if (this._textSyncTimer !== null) {
+          clearTimeout(this._textSyncTimer);
+          this._textSyncTimer = null;
+        }
+        this.renderer?.releaseGpu();
         this._outputAnnouncements.invalidate();
       }
     };
@@ -555,6 +560,7 @@ export class WTerm {
         maxImageWidth: this.maxImageWidth,
         maxImageHeight: this.maxImageHeight,
         renderer: this._rendererOption,
+        requestRender: () => this._scheduleRender(),
       });
       this.renderer.setup(this.cols, this.rows);
 

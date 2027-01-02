@@ -21,8 +21,8 @@ const DECO_CURSOR_HOLLOW = 32;
 // block element mask and decorations (mask | deco << 16), span in cells.
 const STRIDE = 6;
 const ATLAS_SIZE = 2048;
-// Shared render target; one browser frame of terminals packs into it.
-const TILE_SIZE = 4096;
+// Bound the backing buffer at high DPR or extreme terminal sizes.
+const MAX_GRID_SIZE = 4096;
 
 const VERTEX = `#version 300 es
 layout(location = 0) in vec2 corner;
@@ -174,7 +174,7 @@ export type GpuCursor = {
   focused: boolean;
 };
 
-/** Glyph atlas for one font at one device pixel ratio, shared by terminals. */
+/** Glyph atlas for one terminal font at one device pixel ratio. */
 class GlyphAtlas {
   readonly texture: WebGLTexture;
   readonly slotW: number;
@@ -200,8 +200,11 @@ class GlyphAtlas {
     // Wide glyphs take two adjacent slots, so rows hold an even number.
     this.slotsPerRow = Math.floor(ATLAS_SIZE / this.slotW) & ~1;
     this.canvas = new OffscreenCanvas(ATLAS_SIZE, ATLAS_SIZE);
-    this.ctx = this.canvas.getContext("2d")!;
-    this.texture = gl.createTexture()!;
+    const ctx = this.canvas.getContext("2d");
+    const texture = ctx && gl.createTexture();
+    if (!ctx || !texture) throw new Error("Could not create the glyph atlas");
+    this.ctx = ctx;
+    this.texture = texture;
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texImage2D(
       gl.TEXTURE_2D,
@@ -287,66 +290,16 @@ class GlyphAtlas {
   }
 }
 
-/**
- * One WebGL2 context for every terminal on the page. Browsers keep only about
- * sixteen live contexts, so per-terminal contexts fail on large pane grids.
- */
 class GpuContext {
-  private static shared: GpuContext | null | undefined;
-  readonly gl: WebGL2RenderingContext;
-  readonly canvas: OffscreenCanvas;
   readonly program: WebGLProgram;
   readonly quad: WebGLBuffer;
   readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
-  private atlases = new Map<string, GlyphAtlas>();
-  private batch: {
-    target: CanvasRenderingContext2D;
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }[] = [];
-  private shelfX = 0;
-  private shelfY = 0;
-  private shelfH = 0;
-  private probe: HTMLDivElement | null = null;
-  private probeObserver: ResizeObserver | null = null;
-  private flushScheduled = false;
-  lost = false;
+  private glyphs: { key: string; atlas: GlyphAtlas } | null = null;
 
-  static get(): GpuContext | null {
-    if (GpuContext.shared === undefined) {
-      try {
-        GpuContext.shared = GpuContext.create();
-      } catch {
-        GpuContext.shared = null;
-      }
-    }
-    if (GpuContext.shared?.lost) GpuContext.shared = null;
-    return GpuContext.shared;
-  }
-
-  private static create(): GpuContext | null {
-    if (typeof OffscreenCanvas === "undefined") return null;
-    const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
-    if (typeof canvas.transferToImageBitmap !== "function") return null;
-    const gl = canvas.getContext("webgl2", {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      premultipliedAlpha: false,
-      preserveDrawingBuffer: false,
-    });
-    return gl ? new GpuContext(canvas, gl) : null;
-  }
-
-  private constructor(canvas: OffscreenCanvas, gl: WebGL2RenderingContext) {
-    this.canvas = canvas;
-    this.gl = gl;
-    canvas.addEventListener("webglcontextlost", (e) => {
-      e.preventDefault();
-      this.lost = true;
-    });
+  constructor(readonly gl: WebGL2RenderingContext) {
+    const quad = gl.createBuffer();
+    if (!quad) throw new Error("Could not create the quad buffer");
+    this.quad = quad;
     this.program = link(gl, VERTEX, FRAGMENT);
     for (const name of [
       "cellSize",
@@ -357,7 +310,6 @@ class GpuContext {
       "cursorColor",
     ])
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
-    this.quad = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
     gl.bufferData(
       gl.ARRAY_BUFFER,
@@ -366,88 +318,25 @@ class GpuContext {
     );
   }
 
-  get contextLost(): boolean {
-    return this.lost || this.gl.isContextLost();
-  }
-
-  /**
-   * Reserves a tile for one terminal's frame. Frames drawn in the same browser
-   * frame share one snapshot of the tile canvas, copied out in `flush`.
-   */
-  tile(w: number, h: number): { x: number; y: number } | null {
-    if (w > TILE_SIZE || h > TILE_SIZE) return null;
-    if (this.shelfX + w > TILE_SIZE) {
-      this.shelfX = 0;
-      this.shelfY += this.shelfH;
-      this.shelfH = 0;
-    }
-    if (this.shelfY + h > TILE_SIZE) {
-      this.flush();
-      return this.tile(w, h);
-    }
-    const at = { x: this.shelfX, y: this.shelfY };
-    this.shelfX += w;
-    this.shelfH = Math.max(this.shelfH, h);
-    return at;
-  }
-
-  present(
-    target: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-  ): void {
-    this.batch.push({ target, x, y, w, h });
-    this.scheduleFlush();
-  }
-
-  /** Copies every queued tile to its terminal canvas. */
-  flush(): void {
-    this.flushScheduled = false;
-    for (const t of this.batch)
-      t.target.drawImage(this.canvas, t.x, t.y, t.w, t.h, 0, 0, t.w, t.h);
-    this.batch.length = 0;
-    this.shelfX = 0;
-    this.shelfY = 0;
-    this.shelfH = 0;
-  }
-
-  // Resize observers run after this frame's animation callbacks and before
-  // paint, so every terminal that rendered this frame lands in one flush.
-  private scheduleFlush(): void {
-    if (this.flushScheduled) return;
-    this.flushScheduled = true;
-    if (!this.probe) {
-      this.probe = document.createElement("div");
-      this.probe.style.cssText =
-        "position:fixed;left:0;top:0;height:0;width:0;visibility:hidden;pointer-events:none";
-      this.probe.setAttribute("aria-hidden", "true");
-      this.probeObserver = new ResizeObserver(() => {
-        if (this.flushScheduled) this.flush();
-      });
-    }
-    if (!this.probe.isConnected) {
-      document.body.appendChild(this.probe);
-      this.probeObserver!.observe(this.probe);
-    }
-    this.probe.style.width = this.probe.style.width === "1px" ? "2px" : "1px";
-  }
-
   atlas(metrics: GpuMetrics, dpr: number): GlyphAtlas {
     const key = `${metrics.fontFamily}|${metrics.fontSize}|${metrics.charWidth}|${metrics.rowHeight}|${dpr}`;
-    let atlas = this.atlases.get(key);
-    if (!atlas) {
-      atlas = new GlyphAtlas(
-        this.gl,
-        { family: metrics.fontFamily, size: metrics.fontSize },
-        dpr,
-        metrics.charWidth,
-        metrics.rowHeight,
-      );
-      this.atlases.set(key, atlas);
-    }
+    if (this.glyphs?.key === key) return this.glyphs.atlas;
+    const atlas = new GlyphAtlas(
+      this.gl,
+      { family: metrics.fontFamily, size: metrics.fontSize },
+      dpr,
+      metrics.charWidth,
+      metrics.rowHeight,
+    );
+    if (this.glyphs) this.gl.deleteTexture(this.glyphs.atlas.texture);
+    this.glyphs = { key, atlas };
     return atlas;
+  }
+
+  destroy(): void {
+    if (this.glyphs) this.gl.deleteTexture(this.glyphs.atlas.texture);
+    this.gl.deleteBuffer(this.quad);
+    this.gl.deleteProgram(this.program);
   }
 }
 
@@ -456,30 +345,41 @@ function link(
   vs: string,
   fs: string,
 ): WebGLProgram {
-  const compile = (type: number, src: string) => {
-    const s = gl.createShader(type)!;
-    gl.shaderSource(s, src);
-    gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
-      throw new Error(gl.getShaderInfoLog(s) ?? "shader");
-    return s;
-  };
-  const p = gl.createProgram()!;
-  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
-  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
-    throw new Error(gl.getProgramInfoLog(p) ?? "link");
-  return p;
+  const program = gl.createProgram();
+  if (!program) throw new Error("Could not create the shader program");
+  try {
+    for (const [type, source] of [
+      [gl.VERTEX_SHADER, vs],
+      [gl.FRAGMENT_SHADER, fs],
+    ] as const) {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("Could not create the shader");
+      try {
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+          throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
+        gl.attachShader(program, shader);
+      } finally {
+        gl.deleteShader(shader);
+      }
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+      throw new Error(gl.getProgramInfoLog(program) ?? "link");
+    return program;
+  } catch (error) {
+    gl.deleteProgram(program);
+    throw error;
+  }
 }
 
 /**
- * One terminal's cells on the shared context. Each frame is one instanced
- * draw, handed to this terminal's canvas as an ImageBitmap without a copy.
+ * Draw directly into the terminal's displayed WebGL canvas. Copying a tile
+ * from a shared offscreen framebuffer to a 2D canvas can force a readback.
  */
 export class GpuGrid {
   readonly canvas: HTMLCanvasElement;
-  private output: CanvasRenderingContext2D;
   private ctx: GpuContext;
   private vao: WebGLVertexArrayObject;
   private instances: WebGLBuffer;
@@ -493,15 +393,23 @@ export class GpuGrid {
   private palette: GpuPalette | null = null;
   private cursor: GpuCursor | null = null;
 
-  static create(): GpuGrid | null {
-    const ctx = GpuContext.get();
-    if (!ctx) return null;
+  static create(onContextLost: () => void): GpuGrid | null {
+    // Glyphs are still rasterized into an offscreen 2D atlas.
+    if (typeof OffscreenCanvas === "undefined") return null;
     const canvas = document.createElement("canvas");
-    const output = canvas.getContext("2d", { alpha: false });
-    if (!output) return null;
+    canvas.width = canvas.height = 1;
+    let gl: WebGL2RenderingContext | null = null;
     try {
-      return new GpuGrid(ctx, canvas, output);
+      gl = canvas.getContext("webgl2", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: false,
+      });
+      return gl ? new GpuGrid(new GpuContext(gl), canvas, onContextLost) : null;
     } catch {
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
       return null;
     }
   }
@@ -509,20 +417,23 @@ export class GpuGrid {
   private constructor(
     ctx: GpuContext,
     canvas: HTMLCanvasElement,
-    output: CanvasRenderingContext2D,
+    private onContextLost: () => void,
   ) {
     this.ctx = ctx;
     this.canvas = canvas;
-    this.output = output;
     canvas.className = "term-gpu-canvas";
     canvas.setAttribute("aria-hidden", "true");
     const gl = ctx.gl;
-    this.vao = gl.createVertexArray()!;
+    const vao = gl.createVertexArray();
+    const instances = gl.createBuffer();
+    if (!vao || !instances)
+      throw new Error("Could not create the grid buffers");
+    this.vao = vao;
+    this.instances = instances;
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, ctx.quad);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    this.instances = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     for (let i = 0; i < STRIDE; i++) {
       gl.enableVertexAttribArray(1 + i);
@@ -530,10 +441,11 @@ export class GpuGrid {
       gl.vertexAttribDivisor(1 + i, 1);
     }
     gl.bindVertexArray(null);
+    canvas.addEventListener("webglcontextlost", onContextLost);
   }
 
   get contextLost(): boolean {
-    return this.ctx.contextLost;
+    return this.ctx.gl.isContextLost();
   }
 
   /** Sizes the canvas and picks the atlas; true when every row must be rebuilt. */
@@ -573,6 +485,10 @@ export class GpuGrid {
       const h = rows * metrics.rowHeight;
       this.canvas.style.width = `${w}px`;
       this.canvas.style.height = `${h}px`;
+      const width = Math.round(w * dpr);
+      const height = Math.round(h * dpr);
+      if (this.canvas.width !== width) this.canvas.width = width;
+      if (this.canvas.height !== height) this.canvas.height = height;
       const gl = this.ctx.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
       gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
@@ -653,7 +569,7 @@ export class GpuGrid {
     if (this.atlas) this.atlasGeneration = this.atlas.generation;
   }
 
-  /** Whether a grid of this size fits the shared render target. */
+  /** Whether a grid of this size fits the backing-buffer budget. */
   static fits(
     cols: number,
     rows: number,
@@ -662,8 +578,8 @@ export class GpuGrid {
   ): boolean {
     const dpr = window.devicePixelRatio || 1;
     return (
-      Math.round(cols * charWidth * dpr) <= TILE_SIZE &&
-      Math.round(rows * rowHeight * dpr) <= TILE_SIZE
+      Math.round(cols * charWidth * dpr) <= MAX_GRID_SIZE &&
+      Math.round(rows * rowHeight * dpr) <= MAX_GRID_SIZE
     );
   }
 
@@ -673,15 +589,10 @@ export class GpuGrid {
 
   draw(): void {
     const ctx = this.ctx;
-    if (ctx.contextLost || !this.metrics || !this.atlas) return;
+    if (this.contextLost || !this.metrics || !this.atlas) return;
     const gl = ctx.gl;
     const m = this.metrics;
-    const width = Math.round(this.cols * m.charWidth * this.dpr);
-    const height = Math.round(this.rows * m.rowHeight * this.dpr);
-    const tile = ctx.tile(width, height);
-    if (!tile) return;
-    // GL's origin is bottom-left; tiles are addressed from the top for drawImage.
-    gl.viewport(tile.x, TILE_SIZE - tile.y - height, width, height);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.useProgram(ctx.program);
     this.atlas.bind(0);
     gl.uniform1i(ctx.uniforms.atlas, 0);
@@ -690,7 +601,7 @@ export class GpuGrid {
       m.charWidth * this.dpr,
       m.rowHeight * this.dpr,
     );
-    gl.uniform2f(ctx.uniforms.viewSize, width, height);
+    gl.uniform2f(ctx.uniforms.viewSize, this.canvas.width, this.canvas.height);
     gl.uniform2f(ctx.uniforms.slotSize, this.atlas.slotW, this.atlas.slotH);
     gl.uniform1f(ctx.uniforms.atlasSize, ATLAS_SIZE);
     const cur = this.palette!.cursor;
@@ -729,18 +640,18 @@ export class GpuGrid {
     }
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.cols * this.rows);
     gl.bindVertexArray(null);
-    if (this.canvas.width !== width || this.canvas.height !== height) {
-      this.canvas.width = width;
-      this.canvas.height = height;
-    }
-    ctx.present(this.output, tile.x, tile.y, width, height);
   }
 
   destroy(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
     const gl = this.ctx.gl;
     gl.deleteBuffer(this.instances);
     gl.deleteVertexArray(this.vao);
+    this.ctx.destroy();
     this.canvas.remove();
+    // Free the live context slot without treating intentional loss as a failure.
+    if (!gl.isContextLost())
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 }
 
